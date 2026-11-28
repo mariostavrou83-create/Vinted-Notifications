@@ -3,20 +3,50 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import time
 from urllib.parse import parse_qsl
 
-from flask import jsonify, render_template, request
+from flask import current_app, g, jsonify, redirect, render_template, request, session, url_for
+from itsdangerous import BadData, URLSafeTimedSerializer
 
 from . import buyer_access, connection, flow
 from .db import get_db, transaction
+
+
+def first_link_signer():
+    return URLSafeTimedSerializer(current_app.secret_key, salt="finder-first-private-chat",
+                                  signer_kwargs={"digest_method": hashlib.sha256})
+
+
+def chat_proof(uid, chat):
+    key = current_app.secret_key
+    return hmac.new(key.encode() if isinstance(key, str) else key, f"first:{uid}:{chat}".encode(), "sha256").hexdigest()
+
+
+def first_link(uid, chat):
+    # The URL contains no Telegram ID or marketplace credential. A signed-in Finder buyer must redeem it.
+    return first_link_signer().dumps([uid, chat_proof(uid, chat), secrets.token_urlsafe(16)])
+
+
+def first_link_owner(ticket):
+    try:
+        uid, proof, _ = first_link_signer().loads(ticket, max_age=connection.LINK_TTL)
+    except (BadData, TypeError, ValueError):
+        return None
+    if type(uid) is not int or not isinstance(proof, str):
+        return None
+    row = get_db().execute("SELECT chat_id FROM pilot_chats WHERE user_id=?", (uid,)).fetchone()
+    if row and hmac.compare_digest(proof, chat_proof(uid, row["chat_id"])) and buyer_access.active(get_db(), uid):
+        return uid, row["chat_id"]
+    return None
 
 
 def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
     origin = connection.setting("FINDER_PUBLIC_URL").rstrip("/")
     response = {"method": "sendMessage", "chat_id": chat_id}
     has_url = bool(origin and connection._origin(origin) == origin)
-    row = conn.execute("""SELECT b.username,b.revoke_pending,h.expired,h.revision FROM pilot_chats c
+    row = conn.execute("""SELECT c.user_id,b.username,b.revoke_pending,h.expired,h.revision FROM pilot_chats c
         LEFT JOIN pilot_buyer_link b USING(user_id) LEFT JOIN account_health h USING(user_id)
         WHERE c.chat_id=?""", (chat_id,)).fetchone()
     if expired_revision and (not row or row["revision"] != expired_revision or not row["expired"] or row["revoke_pending"]):
@@ -31,8 +61,10 @@ def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
     elif row["revoke_pending"]:
         message = "Finder is still removing your old Vinted connection. In Finder, open Connected accounts and choose Finish disconnecting."
     elif not row["username"]:
-        message = ("Your private Telegram chat is connected. In Finder, open step 2 and tap Connect Vinted. "
-                   "Sign in with the Vinted account you want to buy from. Finder will show Connected and your Vinted username.")
+        message = ("Your private Telegram chat is connected. Tap Connect Vinted and use your own buying account. "
+                   "Finder will show its Vinted username when you’re connected.")
+        if has_url:
+            setup_button = {"text": "Connect Vinted", "url": origin + "/connect/from-chat/" + first_link(row["user_id"], chat_id)}
     elif welcome and not row["expired"]:
         message = (f"Your private Telegram chat is connected. Finder uses @{row['username']} for Home alerts and AutoBuy. "
                    "If Vinted signs you out, send /reconnect here.")
@@ -78,6 +110,38 @@ def signed_chat(init_data, token, now):
 def register(app):
     get_db().execute("""CREATE TABLE IF NOT EXISTS telegram_reconnect_uses(
         receipt TEXT PRIMARY KEY, expires INTEGER NOT NULL)""")
+
+    @app.get("/connect/from-chat/<ticket>")
+    def open_first_chat_link(ticket):
+        if len(ticket) > 512 or not first_link_owner(ticket):
+            return render_template("telegram_first.html", state="expired"), 410
+        session["first_chat_link"] = ticket
+        return redirect(url_for("first_chat_connection") if g.user else url_for("login"), code=303)
+
+    @app.route("/connect/from-chat", methods=["GET", "POST"])
+    def first_chat_connection():
+        ticket = session.get("first_chat_link", "")
+        owner = first_link_owner(ticket) if ticket else None
+        if owner is None:
+            return render_template("telegram_first.html", state="expired"), 410
+        uid, chat = owner
+        csrf = session.get("csrf_token")
+        if g.user["id"] != uid:
+            if request.method == "POST" and request.form.get("action") == "switch":
+                session.clear()
+                session["first_chat_link"] = ticket
+                return redirect(url_for("login"), code=303)
+            return render_template("telegram_first.html", state="wrong", username=g.user["username"], csrf=csrf), 403
+        if not connection.connection_available():
+            return render_template("telegram_first.html", state="unavailable"), 503
+        if request.method == "GET":
+            return render_template("telegram_first.html", state="ready", username=g.user["username"], csrf=csrf)
+        receipt = hashlib.sha256(ticket.encode()).hexdigest()
+        result = current_app.make_response(connection.start_authorization(uid, "", False, telegram_chat=chat, receipt=receipt))
+        if result.status_code != 200:
+            return render_template("telegram_first.html", state="failed", detail=result.get_json()["error"]), result.status_code
+        session.pop("first_chat_link", None)
+        return redirect(result.get_json()["authorization_url"], code=303)
 
     @app.get("/connect/telegram")
     def telegram_reconnect_page():

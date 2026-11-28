@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from werkzeug.security import generate_password_hash
 
@@ -53,7 +54,8 @@ class MemberSetupTests(unittest.TestCase):
         first = chat("/start " + code)
         self.assertIn("Connect Vinted", first["text"])
         button = first["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button, {"text":"Open Vinted setup", "url":"https://finder.example/setup/vinted"})
+        self.assertEqual(button["text"], "Connect Vinted")
+        self.assertTrue(button["url"].startswith("https://finder.example/connect/from-chat/"))
 
         phone = self.app.test_client()
         self.assertEqual(phone.get("/setup/vinted").location, "/login")
@@ -83,6 +85,109 @@ class MemberSetupTests(unittest.TestCase):
         self.assertIn("sign-in is unavailable", chat("/reconnect")["text"])
         self.assertNotIn("web_app", chat("/reconnect")["reply_markup"]["inline_keyboard"][0][0])
         self.assertNotIn("data-setup-connect", phone.get("/setup/steps").text)
+
+    def test_each_private_chat_can_connect_its_own_account_from_a_shared_browser(self):
+        self.db.executemany("INSERT INTO pilot_chats VALUES(?,?)", [(1, 101), (2, 202)])
+        def link(chat):
+            reply = flow.telegram_update(self.db, {"message":{"chat":{"id":chat,"type":"private"},
+                "from":{"id":chat},"text":"/connect"}})
+            return urlsplit(reply["reply_markup"]["inline_keyboard"][0][0]["url"]).path
+
+        first, second = link(101), link(202)
+        phone = self.app.test_client()
+        self.assertEqual(phone.get(first).location, "/login")
+        phone.get("/login")
+        with phone.session_transaction() as saved:
+            csrf = saved["csrf_token"]
+        signed_in = phone.post("/login", data={"username":"owner", "password":self.owner_password, "csrf_token":csrf})
+        self.assertEqual(signed_in.location, "/connect/from-chat")
+        with phone.session_transaction() as saved:
+            csrf = saved["csrf_token"]
+        self.assertIn("Continue to Vinted", phone.get(signed_in.location).text)
+        self.assertEqual(phone.post(signed_in.location).status_code, 403)
+        states = []
+        def start(_, path, body):
+            self.assertEqual(path, "/v1/connections/start")
+            states.append(body["state"])
+            return {"authorization_url":"https://source.example/authorize"}
+        with patch("pilot.connection.partner_request", side_effect=start):
+            self.assertEqual(phone.post(signed_in.location, data={"csrf_token":csrf}).location, "https://source.example/authorize")
+            phone.get(first)
+            self.assertEqual(phone.post(signed_in.location, data={"csrf_token":csrf}).status_code, 409)
+            phone.get(second)
+            self.assertEqual(phone.get(signed_in.location).status_code, 403)
+            self.assertEqual(phone.post(signed_in.location, data={"csrf_token":csrf}).status_code, 403)
+            self.assertEqual(len(states), 1)
+        other = self.app.test_client()
+        with other.session_transaction() as saved:
+            saved.update(user_id=2, csrf_token="two")
+        other.get(second)
+        with patch("pilot.connection.partner_request", side_effect=start):
+            self.assertEqual(other.post(signed_in.location, data={"csrf_token":"two"}).status_code, 303)
+        for idx, (client, wrong_client) in enumerate(((phone, other), (other, phone)), start=1):
+            query = {"state":states[idx - 1], "code":"provider-fixture"}
+            with patch("pilot.connection.partner_request", return_value={"username":f"buyer{idx}", "account_ref":f"ref{idx}"}) as exchange:
+                self.assertNotIn("Vinted connected", wrong_client.get("/connect/vinted/callback", query_string=query).text)
+                exchange.assert_not_called()
+                result = client.get("/connect/vinted/callback", query_string=query)
+                self.assertIn(f"@buyer{idx}", result.text)
+                self.assertIn("Vinted connected", result.text)
+                self.assertNotIn("Vinted connected", client.get("/connect/vinted/callback", query_string=query).text)
+                exchange.assert_called_once()
+        self.assertEqual([tuple(r) for r in self.db.execute(
+            "SELECT b.user_id,b.account_ref,c.chat_id FROM pilot_buyer_link b JOIN pilot_chats c USING(user_id) ORDER BY b.user_id"
+        )], [(1, "ref1", 101), (2, "ref2", 202)])
+        from pilot.flow_worker import deliver
+        now = time.time()
+        self.app.config["PILOT_TELEGRAM_BOT_TOKEN"] = "fixture"
+        for uid in (1, 2):
+            listing = {"id":str(uid), "listing_url":f"https://www.vinted.co.uk/items/{uid}",
+                       "currency":"GBP", "price_pence":500, "listed_at":int(now), "title":f"Home item {uid}"}
+            flow.record_listing(self.db, uid, f"ref{uid}", listing, "home", settings_for(self.db, uid), now)
+        with patch("pilot.flow_worker.telegram", side_effect=[{"message_id":51}, {"message_id":52}]) as send:
+            self.assertTrue(deliver(self.db, now))
+            self.assertTrue(deliver(self.db, now))
+            self.assertFalse(deliver(self.db, now))
+        self.assertEqual({(call.args[1]["chat_id"], call.args[1]["text"].splitlines()[0])
+                          for call in send.call_args_list}, {(101,"Home item 1"), (202,"Home item 2")})
+
+    def test_first_chat_link_cannot_survive_a_changed_chat_during_exchange(self):
+        self.db.execute("INSERT INTO pilot_chats VALUES(1,101)")
+        from pilot.telegram_reconnect import first_link
+        ticket = first_link(1, 101)
+        self.member.get("/connect/from-chat/" + ticket)
+        with patch("pilot.connection.partner_request", return_value={"authorization_url":"https://source.example/authorize"}) as start:
+            self.assertEqual(self.member.post("/connect/from-chat", data={"csrf_token":"csrf"}).status_code, 303)
+        state = start.call_args.args[2]["state"]
+        def change_chat(*args):
+            self.db.execute("UPDATE pilot_chats SET chat_id=303 WHERE user_id=1")
+            return {"account_ref":"orphan", "username":"buyer"}
+        with patch("pilot.connection.partner_request", side_effect=change_chat):
+            result = self.member.get("/connect/vinted/callback", query_string={"state":state, "code":"fixture"})
+        self.assertNotIn("Vinted connected", result.text)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM pilot_buyer_link").fetchone())
+        self.assertEqual(self.db.execute("SELECT account_ref FROM hosted_revocations").fetchone()[0], "orphan")
+        self.assertEqual(self.member.get("/connect/from-chat/" + ticket).status_code, 410)
+
+    def test_test_alert_requires_the_linked_recipient_receipt_and_suppresses_repeat_taps(self):
+        path = "/setup/telegram/test"
+        self.assertEqual(self.member.post(path, headers=self.headers).status_code, 403)
+        self.assertEqual(self.member.post("/admin/buyers/2/test-telegram", headers=self.headers).status_code, 403)
+        self.db.execute("INSERT INTO pilot_chats VALUES(1,101)")
+        with patch("pilot.telegram_link.telegram", return_value={"message_id":5,"chat":{"id":202}}) as send:
+            self.assertEqual(self.member.post(path, headers=self.headers,
+                json={"chat_id":202}).status_code, 303)
+            self.member.post(path, headers=self.headers)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(send.call_args.args[1]["chat_id"], 101)
+        self.assertIn("Delivery is unconfirmed", self.member.get("/setup/telegram").text)
+        self.db.execute("UPDATE private_chat_checks SET next_try=0")
+        with patch("pilot.telegram_link.telegram", return_value={"message_id":6,"chat":{"id":101}}):
+            self.member.post(path, headers=self.headers)
+        self.assertIn("Telegram accepted your test alert", self.member.get("/setup/telegram").text)
+        self.db.execute("UPDATE pilot_chats SET chat_id=303 WHERE user_id=1")
+        self.assertNotIn("Telegram accepted your test alert", self.member.get("/setup/telegram").text)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM pilot_alerts").fetchone())
 
     def test_private_telegram_link_reuse_expiry_and_separate_buyers(self):
         self.app.config.update(PILOT_TELEGRAM_MODE="polling", PILOT_TELEGRAM_BOT_USERNAME="ExampleBot",
