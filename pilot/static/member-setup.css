@@ -1,8 +1,8 @@
 .setup-icon { display: inline-grid; place-items: center; border: 1.6px solid currentColor; border-radius: 4px; font-size: .72rem; }
 .setup-steps { margin: 0; padding: 0; list-style: none; counter-reset: steps; background: white; border: 1px solid var(--line); border-radius: 14px; }
-.setup-steps li { counter-increment: steps; display: grid; grid-template-columns: auto 1fr auto; align-items: start; gap: 16px; padding: 24px; }
-.setup-steps li + li { border-top: 1px solid var(--line); }
-.setup-steps li::before { content: counter(steps); display: grid; place-content: center; background: #e2f1e9; color: #174b3b; font-weight: 700; border-radius: 50%; width: 30px; height: 30px; }
+.setup-steps > li { counter-increment: steps; display: grid; grid-template-columns: auto 1fr auto; align-items: start; gap: 16px; padding: 24px; }
+.setup-steps > li + li { border-top: 1px solid var(--line); }
+.setup-steps > li::before { content: counter(steps); display: grid; place-content: center; background: #e2f1e9; color: #174b3b; font-weight: 700; border-radius: 50%; width: 30px; height: 30px; }
 .step-info h2 { margin: 0 0 4px; font-size: 1.1rem; }
 .step-info p { margin: 3px 0; }
 .step-note, .setup-progress { color: #4d6159; font-size: .91rem; }
@@ -10,7 +10,12 @@
 .step-action .waiting, .step-action .done { white-space: nowrap; font-size: .87rem; }
 .step-action .done { color: #1e6649; font-weight: 650; }
 .step-action .waiting { color: #735028; }
-#setup-message:empty { display: none; }
+#vinted { scroll-margin-top: 12px; }
+#vinted-feedback:empty { display: none; }
+.vinted-instructions { padding-left: 1.3em; margin: .4em 0; }
+.vinted-instructions li + li { margin-top: .3em; }
+.setup-help { margin-top: .6rem; }
+.setup-help summary { cursor: pointer; color: var(--forest); text-decoration: underline; }
 #setup .actions { align-items: center; }
 .choice-field { min-width: 0; }
 .choice-field > span { display: block; margin-bottom: 6px; font-weight: 600; }
@@ -43,7 +48,7 @@
 .button.danger { background: #862f2d; color: white; border-color: #862f2d; }
 @media (max-width: 700px) {
   .multi-choice .choice-list { position: static; margin-top: 4px; box-shadow: none; }
-  .setup-steps li { grid-template-columns: auto minmax(0,1fr); padding: 16px; gap: 9px 12px; }
+  .setup-steps > li { grid-template-columns: auto minmax(0,1fr); padding: 16px; gap: 9px 12px; }
   .step-action { grid-column: 2; justify-content: start; }
   .rail nav { flex-wrap: wrap; }
   .member-table table, .member-table tbody, .member-table tr, .member-table th, .member-table td { display: block; }

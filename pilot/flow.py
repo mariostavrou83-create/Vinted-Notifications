@@ -665,18 +665,14 @@ def telegram_update(conn, update):
         return dict(method="sendMessage", chat_id=chat_id, text=buyer_access.paused_message())
     if not cb:
         command = str(msg.get("text", "")).strip()
-        if managed and command == "/reconnect":
+        if managed:
             from .telegram_reconnect import private_reply
-            return private_reply(conn, chat_id)
-        if managed and command == "/start":
-            linked = conn.execute("SELECT 1 FROM pilot_chats WHERE chat_id=?", (chat_id,)).fetchone()
-            text = ("Your private Finder alerts are already connected." if linked else
-                    "In Finder, choose Link Telegram. Open this chat from that page and press Start, "
-                    "or copy the one-time message from Finder and send it here.")
-            return dict(method="sendMessage", chat_id=chat_id, text=text)
+            parts = command.split()
+            if len(parts) != 2 or parts[0] != "/start":
+                return private_reply(conn, chat_id, welcome=command != "/reconnect")
         message = pair_chat(conn, command, chat_id)
         if managed and message == "Your private Finder alerts are connected.":
-            message += " Use /reconnect if Vinted asks you to sign in again."
+            return private_reply(conn, chat_id, welcome=True)
         return dict(method="sendMessage", chat_id=chat_id, text=message)
     callback = re.fullmatch(r"(nbuy|ncf|buy|cf):(\d{1,16})(?::([0-9a-f]{12}))?", str(cb.get("data", "")))
     if not callback or callback[1].endswith("cf") != bool(callback[3]):

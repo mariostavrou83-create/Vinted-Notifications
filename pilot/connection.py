@@ -112,10 +112,10 @@ def connection_available():
     return bool(partner_configured() and _callback() and _trusted_auth_origin())
 
 
-def _callback_result(status):
+def _callback_result(status, username=None):
     if getattr(g, "reconnect_from_telegram", False):
-        return render_template("telegram_reconnect.html", outcome=status)
-    target = "/setup?connection=" + status if current_app.config.get("MULTIPLE_ACCOUNTS") else "/?connection=" + status + "#preferences"
+        return render_template("telegram_reconnect.html", outcome=status, username=username)
+    target = "/setup?connection=" + status + "#vinted" if current_app.config.get("MULTIPLE_ACCOUNTS") else "/?connection=" + status + "#preferences"
     response = redirect(target, code=303)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -128,7 +128,7 @@ def _state_hash(value):
 
 def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt=None):
     if not connection_available():
-        return jsonify(error="Hosted Vinted sign-in is not configured."), 503
+        return jsonify(error="Vinted sign-in is unavailable in Finder. Try again later."), 503
     conn = get_db()
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode()
@@ -180,7 +180,9 @@ def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt
         conn.execute("DELETE FROM pilot_link_attempt WHERE user_id=? AND state_hash=?",
                      (user_id, _state_hash(state)))
         conn.commit()
-        return jsonify(error="The buyer integration could not start account linking."), 502
+        return jsonify(error="Finder couldn’t open Vinted sign-in. Try again in a moment."), 502
+    if telegram_chat is not None:
+        return jsonify(authorization_url=address, username=expected)
     return jsonify(authorization_url=address)
 
 
@@ -301,7 +303,7 @@ def register_connection(app):
                 conn.execute("DELETE FROM hosted_search_baseline WHERE search_id IN (SELECT id FROM searches WHERE user_id=?)",
                              (user_id,))
             conn.commit()
-            return _callback_result("reconnected" if renewed.rowcount else "expired")
+            return _callback_result("reconnected", username) if renewed.rowcount else _callback_result("expired")
         try:
             conn.execute("INSERT INTO pilot_buyer_link(user_id,account_ref,username) VALUES(?,?,?)",
                          (user_id, ref, username))

@@ -1,18 +1,13 @@
 <ol class="setup-steps">
   <li><div class="step-info"><h2>Link your Telegram</h2>
-    <p>Tap <strong>Link Telegram</strong>, then open your private bot chat in the app or in Chrome. Press <strong>Start</strong> inside the chat.</p>
+    {% if setup.steps.telegram %}<p>Your private chat is linked to Finder.</p>
+    {% else %}<p>Tap <strong>Link Telegram</strong>, then open your private bot chat in the app or in Chrome. Press <strong>Start</strong> inside the chat.</p>{% endif %}
     {% if not services.telegram %}<p class="step-note">Your admin still needs to connect the bot. You can choose your filters now.</p>{% endif %}
     </div><div class="step-action">{% if setup.steps.telegram %}<span class="done">Linked</span>
     {% elif services.telegram %}<form action="{{ url_for('setup_telegram') }}" method="post">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button primary" type="submit">Link Telegram</button></form>
     {% else %}<span class="waiting">Awaiting Telegram</span>{% endif %}</div></li>
-  <li><div class="step-info"><h2>Connect your Vinted buying account</h2>
-    <p>Tap <strong>Connect Vinted</strong> and sign in to the Vinted account you want to buy from. Finder uses its Home page for alerts and the same account for AutoBuy.</p>
-    {% if not services.vinted %}<p class="step-note">Your admin needs to enable Vinted sign-in before you can connect.</p>{% endif %}
-    <p class="step-note">If it disconnects later, choose <strong>Reconnect Vinted</strong> here or type <strong>/reconnect</strong> in your private Finder chat. Sign in again to the same Vinted account.</p>
-    </div><div class="step-action">{% if setup.steps.vinted %}<span class="done">Connected · @{{ setup.vinted_username }}</span><a class="button secondary" href="#account">Manage connection</a>
-    {% elif services.vinted %}<button class="button primary" type="button" data-setup-connect data-renew="{{ 'yes' if setup.expired else 'no' }}">{{ 'Reconnect Vinted' if setup.expired else 'Connect Vinted' }}</button>
-    {% else %}<span class="waiting">Awaiting Vinted</span>{% endif %}</div></li>
+  {% include 'vinted_setup_step.html' %}
   <li><div class="step-info"><h2>Choose which Home alerts you want</h2>
     <p>Pick your categories and sizes, or leave them on <strong>All</strong>. Choose quiet hours if you want them, then tap <strong>Save Home filters</strong>.</p>
     </div><div class="step-action">{% if setup.steps.filters %}<span class="done">Saved</span>{% endif %}
