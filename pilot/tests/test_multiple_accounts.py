@@ -162,7 +162,7 @@ class HostedAccountsTest(unittest.TestCase):
         sent = []
         def telegram(method, body):
             sent.append(body)
-            return {"message_id": len(sent)}
+            return {"message_id": len(sent), "chat": {"id": body["chat_id"]}}
         with patch("pilot.flow_worker.telegram", side_effect=telegram):
             for _ in range(3):
                 flow_worker.deliver(self.db, time.time())
@@ -184,7 +184,7 @@ class HostedAccountsTest(unittest.TestCase):
         fail_account("ref1", {"code":"account_authorization_expired","account_ref":"ref1"}, 401)
         self.assertIsNone(connection.linked_account(self.db, 1))
         self.assertEqual(connection.linked_account(self.db, 2), "ref2")
-        with patch("pilot.flow_worker.telegram", return_value={"message_id": 25}) as send:
+        with patch("pilot.flow_worker.telegram", return_value={"message_id": 25, "chat": {"id":1001}}) as send:
             self.assertTrue(telegram_reconnect.notify(self.db, time.time()))
             self.assertFalse(telegram_reconnect.notify(self.db, time.time()))
             notice = send.call_args.args[1]
@@ -312,7 +312,7 @@ class HostedAccountsTest(unittest.TestCase):
         for uid in (1, 2):
             flow.record_listing(self.db, uid, f"ref{uid}", item(uid), "home", {}, time.time())
         now = time.time()
-        with patch("pilot.flow_worker.telegram", side_effect=[flow_worker.TelegramRetry(5), {"message_id":7}]) as send:
+        with patch("pilot.flow_worker.telegram", side_effect=[flow_worker.TelegramRetry(5), {"message_id":7,"chat":{"id":1002}}]) as send:
             self.assertTrue(flow_worker.deliver(self.db, now))
             self.assertTrue(flow_worker.deliver(self.db, now))
             self.assertFalse(flow_worker.deliver(self.db, now + 1))
@@ -340,3 +340,58 @@ class HostedAccountsTest(unittest.TestCase):
         check=hosted_feeds.status(self.db,1,time.time())["home"]
         self.assertIn("pause",check["message"])
         self.assertIsNone(check["last_checked_at"])
+
+    def test_only_a_verified_home_specific_limit_leaves_other_sources_running(self):
+        self.members(2)
+        search = self.rule(1)
+        now = time.time()
+        jobs = hosted_feeds.claim_homes(self.db, now, 2)
+        reason = {"code":"home_rate_limited", "account_ref":"ref1", "source":"home"}
+        with patch("pilot.partner.build_opener") as opener:
+            opener.return_value.open.side_effect = HTTPError("https://buyer.example",429,"",{"Retry-After":"75"},
+                                                              io.BytesIO(json.dumps(reason).encode()))
+            hosted_feeds.check_home(self.app,jobs[0])
+        self.assertIn("pause for your Home", hosted_feeds.status(self.db,1,now)["home"]["message"])
+        self.assertNotIn("pause", hosted_feeds.status(self.db,1,now)["searches"][str(search)]["message"])
+        self.assertNotIn("pause", hosted_feeds.status(self.db,2,now)["home"]["message"])
+        self.assertEqual(self.db.execute("SELECT retry_at FROM hosted_catalogue").fetchone()[0],0)
+        with patch("pilot.hosted_feeds.partner_request", return_value={"account_ref":"ref2", "source":"home",
+                "next_cursor":"next2", "listings":[item(222)]}):
+            hosted_feeds.check_home(self.app,jobs[1])
+        self.assertEqual(tuple(self.db.execute("SELECT user_id, listing_id FROM pilot_alerts").fetchone()), (2,"222"))
+        # Renewing the same grant and restarting the scheduler must honour the existing wait.
+        self.db.execute("UPDATE account_health SET revision='renewed' WHERE user_id=1")
+        self.db.execute("UPDATE pilot_sources SET next_at=0 WHERE user_id=1")
+        self.assertEqual([job["user_id"] for job in hosted_feeds.claim_homes(self.db,now+3,2)], [2])
+        self.assertIn(1, [job["user_id"] for job in hosted_feeds.claim_homes(self.db,now+76,2)])
+        reason["account_ref"] = "ref2"
+        with patch("pilot.partner.build_opener") as opener:
+            opener.return_value.open.side_effect = HTTPError("https://buyer.example",429,"",{"Retry-After":"75"},
+                                                              io.BytesIO(json.dumps(reason).encode()))
+            with self.assertRaises(partner.ProviderRetry):
+                partner.partner_request("POST","/v1/feed",{"account_ref":"ref1","source":"home"})
+        self.assertGreaterEqual(self.db.execute("SELECT retry_at FROM hosted_catalogue").fetchone()[0],now+75)
+
+    def test_private_alert_and_reconnect_notice_require_receipt_from_selected_chat(self):
+        self.members(2)
+        now = time.time()
+        aid = flow.record_listing(self.db,1,"ref1",item(41),"home",{},now)
+        with patch("pilot.flow_worker.telegram", return_value={"chat":{"id":1002},"message_id":41}):
+            self.assertTrue(flow_worker.deliver(self.db,now))
+        self.assertEqual(tuple(self.db.execute(
+            "SELECT delivery,message_id FROM pilot_alerts WHERE id=?",(aid,)).fetchone()),("unconfirmed",None))
+        self.db.execute("UPDATE account_health SET expired=1 WHERE user_id=1")
+        for receipt in ({"chat":{"id":1002},"message_id":5}, {"chat":{"id":1001},"message_id":0}, {"message_id":5}):
+            with patch("pilot.flow_worker.telegram",return_value=receipt):
+                self.assertTrue(telegram_reconnect.notify(self.db,now))
+            self.assertGreater(self.db.execute("SELECT notice_after FROM account_health WHERE user_id=1").fetchone()[0],now)
+            now += 301
+        def change_chat(*args):
+            self.db.execute("UPDATE pilot_chats SET chat_id=1003 WHERE user_id=1")
+            return {"chat":{"id":1001},"message_id":6}
+        with patch("pilot.flow_worker.telegram",side_effect=change_chat):
+            self.assertTrue(telegram_reconnect.notify(self.db,now))
+        self.assertGreater(self.db.execute("SELECT notice_after FROM account_health WHERE user_id=1").fetchone()[0],now)
+        with patch("pilot.flow_worker.telegram",return_value={"chat":{"id":1003},"message_id":7}):
+            self.assertTrue(telegram_reconnect.notify(self.db,now+301))
+        self.assertEqual(self.db.execute("SELECT notice_after FROM account_health WHERE user_id=1").fetchone()[0],-1)

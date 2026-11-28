@@ -24,22 +24,36 @@ def chat_proof(uid, chat):
     return hmac.new(key.encode() if isinstance(key, str) else key, f"first:{uid}:{chat}".encode(), "sha256").hexdigest()
 
 
-def first_link(uid, chat):
+def first_link(uid, chat, *, revision=None):
     # The URL contains no Telegram ID or marketplace credential. A signed-in Finder buyer must redeem it.
-    return first_link_signer().dumps([uid, chat_proof(uid, chat), secrets.token_urlsafe(16)])
+    fields = [uid, chat_proof(uid, chat), secrets.token_urlsafe(16)]
+    if revision:
+        fields.append(revision)
+    return first_link_signer().dumps(fields)
 
 
 def first_link_owner(ticket):
     try:
-        uid, proof, _ = first_link_signer().loads(ticket, max_age=connection.LINK_TTL)
+        fields = first_link_signer().loads(ticket, max_age=connection.LINK_TTL)
+        if not isinstance(fields, list) or len(fields) not in (3, 4):
+            return None
+        uid, proof, _ = fields[:3]
     except (BadData, TypeError, ValueError):
         return None
     if type(uid) is not int or not isinstance(proof, str):
         return None
-    row = get_db().execute("SELECT chat_id FROM pilot_chats WHERE user_id=?", (uid,)).fetchone()
-    if row and hmac.compare_digest(proof, chat_proof(uid, row["chat_id"])) and buyer_access.active(get_db(), uid):
-        return uid, row["chat_id"]
-    return None
+    db = get_db()
+    row = db.execute("""SELECT c.chat_id,b.username,b.revoke_pending,h.revision FROM pilot_chats c
+        LEFT JOIN pilot_buyer_link b USING(user_id) LEFT JOIN account_health h USING(user_id)
+        WHERE c.user_id=?""", (uid,)).fetchone()
+    if not row or not hmac.compare_digest(proof, chat_proof(uid, row["chat_id"])) or not buyer_access.active(db, uid):
+        return None
+    if len(fields) == 3:
+        return (uid, row["chat_id"], None, None) if row["revision"] is None else None
+    revision = fields[3]
+    if row["revoke_pending"] or not isinstance(revision, str) or revision != row["revision"]:
+        return None
+    return uid, row["chat_id"], revision, row["username"]
 
 
 def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
@@ -56,6 +70,7 @@ def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
                     "and press Start, or copy the one-time message from Finder and send it here.")
 
     setup_button = {"text": "Open Vinted setup", "url": origin + "/setup/vinted"}
+    browser_button = None
     if not connection.connection_available():
         message = "Your private Telegram chat is connected. Vinted sign-in is unavailable in Finder. You can choose your Home filters now."
     elif row["revoke_pending"]:
@@ -71,12 +86,17 @@ def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
     else:
         message = (f"Sign in again as @{row['username']}. " +
                    ("Your Home alerts and AutoBuy are paused. " if row["expired"] else "") +
-                   "Tap Reconnect Vinted below, then Sign in to Vinted. When Finder says Vinted reconnected, you’re done.")
+                   "Tap Reconnect Vinted, then Sign in to Vinted. If the button doesn’t open, tap Open in browser.")
         if not has_url:
             return dict(response, text=f"Open Set up Finder on your phone or computer and reconnect @{row['username']} in step 2.")
         setup_button = {"text": "Reconnect Vinted", "web_app": {"url": origin + "/connect/telegram"}}
+        ticket = first_link(row["user_id"], chat_id, revision=row["revision"])
+        browser_button = {"text": "Open in browser", "url": origin + "/connect/from-chat/" + ticket}
     if has_url:
-        response["reply_markup"] = {"inline_keyboard": [[setup_button]]}
+        buttons = [[setup_button]]
+        if browser_button:
+            buttons.append([browser_button])
+        response["reply_markup"] = {"inline_keyboard": buttons}
     return dict(response, text=message)
 
 
@@ -124,7 +144,7 @@ def register(app):
         owner = first_link_owner(ticket) if ticket else None
         if owner is None:
             return render_template("telegram_first.html", state="expired"), 410
-        uid, chat = owner
+        uid, chat, revision, vinted_username = owner
         csrf = session.get("csrf_token")
         if g.user["id"] != uid:
             if request.method == "POST" and request.form.get("action") == "switch":
@@ -135,9 +155,11 @@ def register(app):
         if not connection.connection_available():
             return render_template("telegram_first.html", state="unavailable"), 503
         if request.method == "GET":
-            return render_template("telegram_first.html", state="ready", username=g.user["username"], csrf=csrf)
+            return render_template("telegram_first.html", state="ready", username=g.user["username"],
+                                   vinted_username=vinted_username, csrf=csrf)
         receipt = hashlib.sha256(ticket.encode()).hexdigest()
-        result = current_app.make_response(connection.start_authorization(uid, "", False, telegram_chat=chat, receipt=receipt))
+        result = current_app.make_response(connection.start_authorization(
+            uid, vinted_username or "", revision is not None, telegram_chat=chat, receipt=receipt, expected_revision=revision))
         if result.status_code != 200:
             return render_template("telegram_first.html", state="failed", detail=result.get_json()["error"]), result.status_code
         session.pop("first_chat_link", None)
@@ -176,13 +198,20 @@ def notify(conn, now):
         if not row:
             return False
         conn.execute("UPDATE account_health SET notice_after=? WHERE user_id=?", (now + 300, row["user_id"]))
-    from .flow_worker import telegram
+    from .flow_worker import TelegramRetry, private_message_id, telegram
     reply = private_reply(conn, row["chat_id"], expired_revision=row["revision"])
     if not reply or "reply_markup" not in reply or not buyer_access.active(conn, row["user_id"]):
         return True
     reply.pop("method")
-    receipt = telegram("sendMessage", reply)
-    if type(receipt.get("message_id")) is int:
-        conn.execute("UPDATE account_health SET notice_after=-1 WHERE user_id=? AND revision=? AND expired=1",
-                     (row["user_id"], row["revision"]))
+    try:
+        receipt = telegram("sendMessage", reply)
+    except TelegramRetry as retry:
+        conn.execute("""UPDATE account_health SET notice_after=max(notice_after,?)
+            WHERE user_id=? AND revision=? AND expired=1 AND notice_after>=0""",
+            (time.time() + retry.seconds, row["user_id"], row["revision"]))
+        return True
+    if private_message_id(receipt, row["chat_id"]) is not None:
+        conn.execute("""UPDATE account_health SET notice_after=-1 WHERE user_id=? AND revision=? AND expired=1
+            AND EXISTS (SELECT 1 FROM pilot_chats WHERE user_id=account_health.user_id AND chat_id=?)""",
+            (row["user_id"], row["revision"], row["chat_id"]))
     return True
