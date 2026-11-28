@@ -204,6 +204,17 @@ class DeliveryTests(NoticeFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.check(2011, restarted), "quiet")
         self.bot.send_message.assert_awaited_once()
 
+    async def test_ordinary_recovery_has_no_manual_reconnect_button(self):
+        error = self.error("credentials", "identity", 401)
+        error.identity_rejected = True
+        error.awaiting_saved_renewal = True
+        self.assertTrue(self.record(error))
+        self.assertEqual(await self.check(), "sent")
+        sent = self.bot.send_message.await_args.kwargs
+        self.assertIn("Listing alerts are paused", sent["text"])
+        self.assertIsNone(sent["reply_markup"])
+        self.assertEqual(await self.check(1071), "quiet")
+
     async def test_explicit_refresh_rejection_escalates_only_once(self):
         self.record()
         self.assertEqual(await self.check(), "sent")

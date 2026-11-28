@@ -18,7 +18,8 @@ from vinted_buyer_priority import yield_to_purchase
 from vinted_http import NAVIGATION_HEADERS
 
 MAX_HTML_BYTES = 4 * 1024 * 1024
-VERIFY_SECONDS = 15
+# Every read also checks the exact saved account and session before and after use.
+VERIFY_SECONDS = 120
 
 
 class HomeReader:
@@ -210,6 +211,13 @@ def read_html(client, url):
                         reason="listing_redirect",
                     )
                 raise error
+            from vinted_home_feed import has_signin_navigation
+            if has_signin_navigation(html):
+                # A signed-out HTML page may also set guest cookies. Let the
+                # ordinary same-account check decide whether the saved login is valid.
+                raise buyer.BuyerError(
+                    "Vinted returned its signed-out page.", reason="source_unavailable", stage=page_stage
+                )
             client.update_tokens(response, {})
         token = buyer.csrf_from_html(html)
         if token:

@@ -111,6 +111,12 @@ def record_failure(error, session_fingerprint, *, checked_at=None):
                 and previous["checked"] is not None
                 and previous["checked"] >= current[2]
             )
+            if (getattr(error, "access_probe_only", False) and same_incident
+                    and previous["session_fingerprint"] == session_fingerprint
+                    and (previous["identity_rejected"] or previous["reason"] == "refresh_rejected")):
+                # Repeated Home reads cannot replace the renewal attempt's
+                # result or turn a terminal rejection back into a pending check.
+                return False
             conn.execute(
                 f"""UPDATE {account_table('vinted_connection_notice')} SET session_fingerprint=?,buyer_id=?,
                 reason=?,stage=?,http_status=?,checked=?,incident_started=?,sent_level=?,
@@ -128,7 +134,8 @@ def record_failure(error, session_fingerprint, *, checked_at=None):
                     previous["lease_until"] if same_incident else 0,
                     previous["retry_at"] if same_incident else 0,
                     previous["telegram_message_id"] if same_incident else None,
-                    int(getattr(error, "first_recovery_retry", False) is True),
+                    int(getattr(error, "first_recovery_retry", False) is True
+                        or getattr(error, "awaiting_saved_renewal", False) is True),
                     int(getattr(error, "identity_rejected", False) is True or (
                         same_incident and previous["session_fingerprint"] == session_fingerprint
                         and previous["identity_rejected"]
@@ -184,6 +191,12 @@ def warning_level(row, now):
 
 
 def warning_text(row):
+    if row.get("recovery_pending"):
+        account = "MSJ" if current_role() == "seller" else "your buying account"
+        return (
+            f"Finder is checking the saved Vinted sign-in for {account}. "
+            "Listing alerts are paused. You can wait for the result."
+        )
     if current_role() == "seller":
         status = row["http_status"]
         operation = buyer.AUTH_STAGES.get(row["stage"], buyer.AUTH_STAGES["request"])
@@ -194,10 +207,7 @@ def warning_text(row):
             + "\n\nOpen Connections → Selling account to check or reconnect the same account used for offers and messages."
         )
     reason, stage, status = row["reason"], row["stage"], row["http_status"]
-    if row.get("recovery_pending"):
-        detail = "Vinted rejected the buying account check. Autobuy is temporarily unavailable."
-        action = "Finder will try to restore your sign-in on its next maintenance check. You can wait for the result."
-    elif row.get("identity_rejected"):
+    if row.get("identity_rejected"):
         detail = "Vinted rejected the saved account check (HTTP 401), and the connection could not be restored. Autobuy cannot proceed with this connection."
         action = (
             "Open Connections → Vinted & buying and reconnect the same buyer account."
@@ -355,7 +365,9 @@ class ConnectionNotifier:
                 await asyncio.to_thread(queue, f"account:{role}:{key}", notice)
             service = "offers" if role == "seller" else "autobuy"
             url = service_url(service) if blocked or role == "seller" else dashboard_url()
-            if blocked and role in blocked:
+            if row.get("recovery_pending"):
+                markup = None
+            elif blocked and role in blocked:
                 markup = InlineKeyboardMarkup([[InlineKeyboardButton(
                     "Reconnect MSJ" if role == "seller" else "Reconnect Autobuy",
                     callback_data="finder:reconnect:" + service)]])

@@ -96,7 +96,9 @@ class PersonalConnectionsTests(DatabaseFixture, unittest.TestCase):
             url = "/connections?reconnect=" + service
             self.assertTrue(page.xpath('//a[@href=$url]', url=url))
             form = html.fromstring(self.client.get(url).data)
-            self.assertEqual(form.xpath('//main//button[@name="action"]/@value'), [role+"_recheck", role+"_signin", role+"_session_records"])
+            self.assertEqual(form.xpath('//main//button[@name="action"]/@value'), [role+"_recheck", role+"_session_records", role+"_signin"])
+            self.assertFalse(form.xpath('//input[@id="connection-records"]/ancestor::details'))
+            self.assertTrue(form.xpath('//input[@id="signin-password"]/ancestor::details[not(@open)]'))
             wrong = ("buyer" if role == "seller" else "seller") + "_recheck"
             self.assertEqual(self.client.post(url, data={"csrf":"offline-csrf","action":wrong}).status_code, 400)
         self.assertEqual(self.client.get("/connections?reconnect=other").status_code, 404)

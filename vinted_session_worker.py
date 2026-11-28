@@ -15,7 +15,13 @@ from contextlib import closing
 
 import vinted_buyer as buyer
 from search_settings import connection
-from vinted_accounts import account_scope, account_table, current_role, separated
+from vinted_accounts import (
+    account_key,
+    account_scope,
+    account_table,
+    current_role,
+    separated,
+)
 from vinted_buyer_priority import yield_to_purchase
 
 logger = logging.getLogger(__name__)
@@ -29,7 +35,9 @@ REFRESH_MARGIN = 2 * 86400
 RETRY_DELAY = 300
 AMBIGUOUS_RENEWAL_DELAY = 900
 FIRST_RECOVERY_DELAY = 60
+RECOVERY_GRACE = 2 * AMBIGUOUS_RENEWAL_DELAY
 HEALTH_INTERVAL = 300
+MAINTENANCE_LOCK_WAIT = 5
 PROBE_RESERVATION_KEY = "dedicated_buyer_identity_probe"
 COOKIE_REQUEST_PATHS = {
     "access_token_web": "/api/v2/users/current",
@@ -125,6 +133,34 @@ def session_cookie_expiry(saved, name):
     return min(known_expiries) if known_expiries else None
 
 
+def preserve_renewal_state(conn, previous_seal, new_seal, previous, current, *, identity_only):
+    """Keep renewal decisions attached to the login when only unrelated cookies change."""
+    same_login = True
+    for name in COOKIE_REQUEST_PATHS:
+        old = _session_cookie_records(previous, name)
+        if not old or old != _session_cookie_records(current, name):
+            same_login = False
+            break
+    if not same_login and not identity_only:
+        return
+    old_hash, new_hash = (hashlib.sha256(seal).hexdigest() for seal in (previous_seal, new_seal))
+    conn.execute(
+        f"UPDATE {account_table('vinted_buyer_maintenance')} SET session_fingerprint=? "
+        "WHERE id=1 AND session_fingerprint=? AND ((blocked=0 AND retry_at>?) OR (blocked=1 AND ?))",
+        (new_hash, old_hash, time.time(), same_login),
+    )
+    if same_login:
+        conn.execute(
+            f"UPDATE {account_table('vinted_connection_notice')} SET session_fingerprint=? "
+            "WHERE id=1 AND session_fingerprint=? AND checked IS NOT NULL", (new_hash, old_hash),
+        )
+        conn.execute(
+            "UPDATE parameters SET value=? || substr(value,length(?)+1) "
+            "WHERE key=? AND instr(value, ?)=1",
+            (new_hash, old_hash, account_key(PROBE_RESERVATION_KEY), old_hash + ":"),
+        )
+
+
 async def run(notifier=None):
     """Owned by Telegram's lifecycle; no buyer lock in the forking parent."""
     logger.info(
@@ -144,7 +180,7 @@ async def run(notifier=None):
         )
     while True:
         try:
-            await asyncio.to_thread(maintain_connection)
+            await asyncio.to_thread(maintain_connection, wait_seconds=MAINTENANCE_LOCK_WAIT)
             await asyncio.to_thread(check_account_health)
             if notifier is not None:
                 await notifier.check()
@@ -219,7 +255,7 @@ def check_account_health():
                     row[0]
                 ).hexdigest() and (state["blocked"] or state["retry_at"] > now):
                     if (
-                        state["blocked"] or current_role() != "buyer" or not separated(conn)
+                        state["blocked"] or not separated(conn)
                         or (access["reason"], access["stage"], access["http_status"]) != ("connected", "identity", 200)
                     ):
                         return "cooldown"
@@ -228,7 +264,7 @@ def check_account_health():
                     reservation = f"{state['session_fingerprint']}:{state['retry_at']}"
                     identity_only = conn.execute(
                         "DELETE FROM parameters WHERE key=? AND value=?",
-                        (PROBE_RESERVATION_KEY, reservation),
+                        (account_key(PROBE_RESERVATION_KEY), reservation),
                     ).rowcount == 1
                     if not identity_only:
                         return "cooldown"
@@ -243,7 +279,8 @@ def check_account_health():
                         _, delay = renewal_failure_policy(exc)
                         with closing(connection()) as conn, conn:
                             conn.execute(
-                                "UPDATE vinted_buyer_maintenance SET retry_at=MAX(retry_at,?) WHERE id=1 AND session_fingerprint=?",
+                                f"UPDATE {account_table('vinted_buyer_maintenance')} SET retry_at=MAX(retry_at,?) "
+                                "WHERE id=1 AND session_fingerprint=?",
                                 (time.time() + delay, state["session_fingerprint"]),
                             )
                     raise
@@ -296,21 +333,47 @@ def _ambiguous_renewal_failure(error):
     )
 
 
+def can_renew_saved_access(conn, saved, fingerprint, now, *, ambiguous=False):
+    """Allow normal recovery while this login is renewable and its grace period is open."""
+    if not separated(conn) or not _session_cookie_records(saved, "refresh_token_web"):
+        return False
+    expires = session_cookie_expiry(saved, "refresh_token_web")
+    if expires is not None and expires <= now:
+        return False
+    blocked = conn.execute(
+        f"SELECT 1 FROM {account_table('vinted_buyer_maintenance')} "
+        "WHERE id=1 AND session_fingerprint=? AND blocked=1", (fingerprint,)
+    ).fetchone()
+    if blocked:
+        return False
+    if ambiguous:
+        previous = conn.execute(
+            f"""SELECT n.incident_started FROM {account_table('vinted_connection_notice')} n
+                JOIN {account_table('vinted_buyer')} b ON b.id=n.id AND b.user_id=n.buyer_id
+                WHERE n.id=1 AND n.session_fingerprint=? AND n.identity_rejected=1
+                AND n.checked>=b.verified_at AND n.incident_started IS NOT NULL""",
+            (fingerprint,),
+        ).fetchone()
+        if previous and now >= previous[0] + RECOVERY_GRACE:
+            return False
+    return True
+
+
 def first_recovery_retry(conn, error, fingerprint, now):
-    """Give a recently verified buyer one earlier normal renewal after a lost login."""
+    """Give either recently verified account one earlier ordinary renewal attempt."""
     if (
-        current_role() != "buyer"
-        or not getattr(error, "identity_rejected", False)
+        not getattr(error, "identity_rejected", False)
         or not _ambiguous_renewal_failure(error)
         or error.retry_after
         or not separated(conn)
     ):
         return False
     return bool(conn.execute(
-        """SELECT 1 FROM vinted_buyer b WHERE b.id=1 AND b.verified_at BETWEEN ? AND ?
-           AND NOT EXISTS (SELECT 1 FROM vinted_connection_notice n
+        f"""SELECT 1 FROM {account_table('vinted_buyer')} b WHERE b.id=1 AND b.verified_at BETWEEN ? AND ?
+           AND NOT EXISTS (SELECT 1 FROM {account_table('vinted_connection_notice')} n
                WHERE n.buyer_id=b.user_id AND n.session_fingerprint=?
-               AND n.checked>=b.verified_at AND n.identity_rejected=1)""",
+               AND n.checked>=b.verified_at AND n.identity_rejected=1
+               AND (n.stage='renewal' OR n.recovery_pending=0))""",
         (now - 2 * HEALTH_INTERVAL, now, fingerprint),
     ).fetchone())
 
@@ -470,10 +533,10 @@ def note_ambiguous_failure(error, *, session_fingerprint):
         raise
 
 
-def maintain_connection():
-    """No purchases: renew only when due, cool down ambiguous failures."""
+def maintain_connection(*, wait_seconds=0):
+    """Run ordinary renewal when due, yielding to owner purchases."""
     try:
-        with buyer.exclusive():
+        with buyer.exclusive(wait_seconds=wait_seconds, background=True):
             yield_to_purchase()
             now = time.time()
             with closing(connection()) as conn:
@@ -550,8 +613,7 @@ def maintain_connection():
                     blocked, delay = renewal_failure_policy(deferred)
                     outcome = "cooldown"
                     schedule_identity_check = (
-                        current_role() == "buyer" and _ambiguous_renewal_failure(deferred)
-                        and not deferred.retry_after
+                        _ambiguous_renewal_failure(deferred) and not deferred.retry_after
                     )
                     logger.info(
                         "Vinted session maintenance: proactive renewal deferred; "
@@ -610,7 +672,7 @@ def maintain_connection():
                             if schedule_identity_check:
                                 conn.execute(
                                     "INSERT OR REPLACE INTO parameters(key,value) VALUES(?,?)",
-                                    (PROBE_RESERVATION_KEY, f"{result_fingerprint}:{float(retry_at)}"),
+                                    (account_key(PROBE_RESERVATION_KEY), f"{result_fingerprint}:{float(retry_at)}"),
                                 )
                     else:
                         # Keep the original reservation on its original seal.
@@ -638,5 +700,5 @@ def maintain_seller_connection():
     if not separated():
         return "shared"
     with account_scope("seller"):
-        maintain_connection()
+        maintain_connection(wait_seconds=MAINTENANCE_LOCK_WAIT)
         return check_account_health()
