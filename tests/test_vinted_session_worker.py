@@ -244,6 +244,41 @@ class MaintenanceTests(buying_tests.SessionRotationFixture, unittest.TestCase):
         self.assertEqual(self.calls, [("GET", "/api/v2/users/current")])
         self.assertEqual(self.maintenance(), state)
 
+    def rotate_preference_on_first_identity(self):
+        normal = self.native
+
+        def respond(adapter, prepared, **kwargs):
+            if not self.calls and prepared.url.endswith("/api/v2/users/current"):
+                self.calls.append((prepared.method, "/api/v2/users/current"))
+                return self.transport_response(
+                    prepared, {"user": {"id": 99}},
+                    cookies=("display_preference=compact; Domain=www.vinted.co.uk; Path=/; Secure",),
+                )
+            return normal(adapter, prepared, **kwargs)
+
+        self.native = respond
+
+    def test_due_worker_renews_when_verified_identity_changes_only_a_preference(self):
+        self.seed_separate_buyer()
+        self.rotate_preference_on_first_identity()
+        self.assertEqual(self.run_cycle(), "verified")
+        self.assertEqual(self.calls.count(("POST", "/web/api/auth/refresh")), 1)
+        self.assertEqual(self.saved()[1]["cookies"]["refresh_token_web"], self.new_refresh)
+
+    def test_unrelated_cookie_update_honours_provider_wait_for_other_callers(self):
+        self.seed_separate_buyer()
+        original = self.seed_backoff()
+        self.rotate_preference_on_first_identity()
+        with self.assertRaises(buyer.BuyerError) as failure:
+            self.foreground_connection(
+                renew_before=worker.BUYER_ACCESS_MARGIN,
+                _renewal_reservation=(original, self.now + 899),
+            )
+        self.assertEqual(failure.exception.reason, "renewal_cooldown")
+        self.assertEqual(self.maintenance()["retry_at"], self.now + 900)
+        self.assertNotEqual(self.maintenance()["session_fingerprint"], original)
+        self.assertEqual(self.calls, [("GET", "/api/v2/users/current")])
+
     def test_worker_reservation_requires_its_exact_fingerprint_and_deadline(self):
         self.expire_original_identity()
         fingerprint = self.seed_backoff()
