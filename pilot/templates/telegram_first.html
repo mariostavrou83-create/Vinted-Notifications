@@ -1,0 +1,19 @@
+{% extends 'base.html' %}
+{% block title %}Connect Vinted · Finder{% endblock %}
+{% block body %}
+<main class="auth-wrap"><div class="auth-card">
+<div class="wordmark">Finder<span>.</span></div>
+{% if state == 'ready' %}
+<h1>Connect your Vinted account</h1>
+<p>You’re signed into Finder as <strong>{{ username }}</strong>. Home alerts for the Vinted account you choose will go to your linked private Telegram chat.</p>
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="button primary">Continue to Vinted</button></form>
+{% elif state == 'wrong' %}
+<h1>Switch Finder accounts</h1><p>This browser is signed in as <strong>{{ username }}</strong>. Sign in with the Finder account you linked to this Telegram chat.</p>
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="button primary" name="action" value="switch">Switch Finder account</button></form>
+{% elif state == 'unavailable' %}
+<h1>Vinted sign-in is unavailable</h1><p>Your private Telegram chat is linked. Finder will need a working Vinted connection before Home alerts can start.</p>
+{% else %}
+<h1>Open a new connection link</h1><p>{{ detail or 'This link expired or the linked Telegram chat changed.' }} Send <strong>/connect</strong> in your private Finder chat.</p>
+{% endif %}
+</div></main>
+{% endblock %}

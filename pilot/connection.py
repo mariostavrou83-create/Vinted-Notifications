@@ -142,7 +142,7 @@ def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt
     ).fetchone()
     if telegram_chat is not None:
         paired = conn.execute("SELECT 1 FROM pilot_chats WHERE user_id=? AND chat_id=?", (user_id, telegram_chat)).fetchone()
-        if not paired or not previous:
+        if not paired or (not previous and renew):
             conn.rollback()
             return jsonify(error="Link this private chat and Vinted account in Finder first."), 409
         conn.execute("DELETE FROM telegram_reconnect_uses WHERE expires<=?", (time.time(),))
@@ -150,7 +150,7 @@ def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt
                             (receipt, int(time.time()) + LINK_TTL))
         if not used.rowcount:
             conn.rollback()
-            return jsonify(error="Reopen Reconnect Vinted in your private chat."), 409
+            return jsonify(error="This link has already been used. Open your private Finder chat for a new link."), 409
     if previous:
         if not renew or previous["revoke_pending"] or (expected and expected.casefold() != previous["username"].casefold()):
             conn.rollback()
@@ -240,6 +240,8 @@ def register_connection(app):
             g.reconnect_from_telegram = True
             owner = conn.execute("SELECT 1 FROM pilot_chats WHERE user_id=? AND chat_id=?",
                                  (attempt["user_id"], attempt["telegram_chat"])).fetchone()
+            if not attempt["renewal_ref"] and (not g.user or g.user["id"] != attempt["user_id"]):
+                owner = None
         else:
             owner = g.user and attempt and g.user["id"] == attempt["user_id"]
         if not owner:
@@ -272,10 +274,13 @@ def register_connection(app):
             "DELETE FROM pilot_link_attempt WHERE user_id=? AND state_hash=? AND expires_at>?",
             (user_id, digest, int(time.time())),
         )
-        if not current.rowcount:
-            # A grant exchange can finish just after an administrator pauses or deletes the buyer.
-            # Release the new grant only if no existing buyer owns the returned reference.
-            if current_app.config.get("MULTIPLE_ACCOUNTS") and not buyer_access.active(conn, user_id):
+        still_paired = attempt["telegram_chat"] is None or conn.execute(
+            "SELECT 1 FROM pilot_chats WHERE user_id=? AND chat_id=?", (user_id, attempt["telegram_chat"])
+        ).fetchone()
+        inactive = current_app.config.get("MULTIPLE_ACCOUNTS") and not buyer_access.active(conn, user_id)
+        if not current.rowcount or not still_paired or inactive:
+            # A chat or membership can change while the provider answers.
+            if current_app.config.get("MULTIPLE_ACCOUNTS") and (not still_paired or inactive):
                 conn.execute("""INSERT OR IGNORE INTO hosted_revocations(account_ref)
                                 SELECT ? WHERE NOT EXISTS(SELECT 1 FROM pilot_buyer_link WHERE account_ref=?)""", (ref, ref))
             conn.commit()
@@ -291,11 +296,6 @@ def register_connection(app):
             renewed = conn.execute("""UPDATE account_health SET expired=0,notice_after=0,revision=hex(randomblob(16))
                 WHERE user_id=? AND revision=? AND EXISTS (SELECT 1 FROM pilot_buyer_link
                   WHERE user_id=? AND account_ref=? AND revoke_pending=0)""", (user_id, attempt["revision"], user_id, ref))
-            if attempt["telegram_chat"] is not None and not conn.execute(
-                "SELECT 1 FROM pilot_chats WHERE user_id=? AND chat_id=?", (user_id, attempt["telegram_chat"])
-            ).fetchone():
-                conn.rollback()
-                return _callback_result("expired")
             if renewed.rowcount and current_app.config.get("MULTIPLE_ACCOUNTS"):
                 conn.execute("""INSERT INTO pilot_sources(user_id,source) VALUES(?,'home')
                     ON CONFLICT(user_id,source) DO UPDATE SET lease=NULL,cursor=NULL,fingerprint=NULL,
@@ -311,7 +311,7 @@ def register_connection(app):
         except sqlite3.IntegrityError:
             conn.rollback()
             return _callback_result("conflict")
-        return _callback_result("linked")
+        return _callback_result("linked", username)
 
     @app.post("/api/connection/disconnect")
     def connection_disconnect():

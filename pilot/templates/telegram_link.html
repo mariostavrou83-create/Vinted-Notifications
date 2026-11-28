@@ -7,6 +7,11 @@
   {% if linked %}
   <h1>Telegram linked</h1>
   <p role="status">Your private Telegram chat is connected to <strong>{{ username }}</strong>.</p>
+  <form action="{{ url_for('test_telegram_delivery') }}" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="button secondary" type="submit">Send test alert</button>
+  </form>
+  {% if check %}<p role="status">{% if check.message_id %}Telegram accepted your test alert. Open your private Finder chat to see it.{% else %}Delivery is unconfirmed. Check your private Finder chat before trying again.{% endif %}</p>{% endif %}
   <a class="button primary" href="/setup#vinted">Continue setup</a>
   {% else %}
   <h1>Link your Telegram</h1>

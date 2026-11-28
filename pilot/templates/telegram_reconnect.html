@@ -7,7 +7,10 @@
 {% block body %}
 <main class="auth-wrap"><div class="auth-card">
 <div class="wordmark">Finder<span>.</span></div>
-{% if outcome == 'reconnected' %}
+{% if outcome == 'linked' %}
+<h1>Vinted connected</h1><p role="status">You connected <strong>@{{ username }}</strong> to your Finder account. Home alerts go to your private Telegram chat.</p>
+<p><a class="button primary" href="/setup">Choose filters and delivery</a></p>
+{% elif outcome == 'reconnected' %}
 <h1>Vinted reconnected</h1><p role="status"><strong>@{{ username }}</strong> is connected again for Home alerts and AutoBuy. You can close this page and return to Telegram.</p>
 {% elif outcome %}
 <h1>Vinted sign-in didn’t finish</h1>
@@ -20,6 +23,6 @@
 <h1>Reconnect Vinted</h1><p id="reconnect-status" role="status">Checking which Vinted account to reconnect…</p>
 <a id="vinted-sign-in" class="button primary" hidden rel="noreferrer">Sign in to Vinted</a>
 {% endif %}
-{% if outcome != 'reconnected' %}<p><a href="/setup/vinted" target="_blank" rel="noopener noreferrer">Open Vinted setup in Finder</a></p>{% endif %}
+{% if outcome not in ('linked', 'reconnected') %}<p><a href="/setup/vinted" target="_blank" rel="noopener noreferrer">Open Vinted setup in Finder</a></p>{% endif %}
 </div></main>
 {% endblock %}

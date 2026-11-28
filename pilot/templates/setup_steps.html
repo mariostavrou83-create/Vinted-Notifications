@@ -1,6 +1,6 @@
 <ol class="setup-steps">
   <li><div class="step-info"><h2>Link your Telegram</h2>
-    {% if setup.steps.telegram %}<p>Your private chat is linked to Finder.</p>
+    {% if setup.steps.telegram %}<p>Your private chat is linked to Finder. <a href="{{ url_for('setup_telegram') }}">Test Telegram delivery</a></p>
     {% else %}<p>Tap <strong>Link Telegram</strong>, then open your private bot chat in the app or in Chrome. Press <strong>Start</strong> inside the chat.</p>{% endif %}
     {% if not services.telegram %}<p class="step-note">Your admin still needs to connect the bot. You can choose your filters now.</p>{% endif %}
     </div><div class="step-action">{% if setup.steps.telegram %}<span class="done">Linked</span>

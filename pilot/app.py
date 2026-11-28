@@ -96,7 +96,7 @@ def create_app(config=None):
     device_endpoints = native_order.DEVICE_ENDPOINTS | companion_endpoints
     public = {"static", "login", "signup", "health", "buyer_extension_install", "download_buyer_extension", "pilot_telegram_webhook"} | device_endpoints
     if app.config["MULTIPLE_ACCOUNTS"]:
-        public |= {"telegram_reconnect_page", "telegram_reconnect_start", "connection_callback","admin_login","admin_activate"}
+        public |= {"telegram_reconnect_page", "telegram_reconnect_start", "open_first_chat_link", "connection_callback","admin_login","admin_activate"}
 
     @app.before_request
     def authenticate():
@@ -171,12 +171,16 @@ def create_app(config=None):
 
     def sign_in(user_id):
         open_vinted = session.get("open_vinted_setup")
+        first_chat_link = session.get("first_chat_link")
         session.clear()
         session.permanent = True
         session["user_id"] = user_id
         csrf_token()
         if app.config["MULTIPLE_ACCOUNTS"] and not buyer_access.active(get_db(), user_id):
             return redirect("/account/paused")
+        if app.config["MULTIPLE_ACCOUNTS"] and first_chat_link:
+            session["first_chat_link"] = first_chat_link
+            return redirect(url_for("first_chat_connection"))
         if app.config["MULTIPLE_ACCOUNTS"] and open_vinted:
             return redirect(url_for("vinted_setup"))
         if app.config["MULTIPLE_ACCOUNTS"] and not member_setup.progress(get_db(), user_id, member_setup.services(get_db()))["complete"]:
