@@ -187,7 +187,11 @@ class HostedAccountsTest(unittest.TestCase):
         with patch("pilot.flow_worker.telegram", return_value={"message_id": 25}) as send:
             self.assertTrue(telegram_reconnect.notify(self.db, time.time()))
             self.assertFalse(telegram_reconnect.notify(self.db, time.time()))
-            self.assertEqual(send.call_args.args[1]["chat_id"], 1001)
+            notice = send.call_args.args[1]
+            self.assertEqual(notice["chat_id"], 1001)
+            self.assertIn("@buyer1", notice["text"])
+            self.assertIn("Home alerts and AutoBuy are paused", notice["text"])
+            self.assertEqual(notice["reply_markup"]["inline_keyboard"][0][0]["text"], "Reconnect Vinted")
         def signed(uid, age=0):
             fields = {"auth_date":str(int(time.time())-age), "query_id":secrets.token_hex(6),
                       "user":json.dumps({"id":uid})}
@@ -203,7 +207,9 @@ class HostedAccountsTest(unittest.TestCase):
         def start():
             init = signed(1001)
             with patch("pilot.connection.partner_request",return_value={"authorization_url":"https://buyer.example/sign-in"}) as mocked:
-                self.assertEqual(guest.post(url,json={"init_data":init}).status_code,200)
+                opened = guest.post(url,json={"init_data":init})
+                self.assertEqual(opened.status_code,200)
+                self.assertEqual(opened.json["username"],"buyer1")
                 self.assertEqual(guest.post(url,json={"init_data":init}).status_code,409)
             return mocked.call_args.args[2]["state"]
         def callback(state, who):
@@ -212,7 +218,9 @@ class HostedAccountsTest(unittest.TestCase):
         self.assertIn("different Vinted account",callback(start(),2))
         self.assertIsNone(connection.linked_account(self.db,1))
         state = start()
-        self.assertIn("Vinted reconnected",callback(state,1))
+        done = callback(state,1)
+        self.assertIn("Vinted reconnected",done)
+        self.assertIn("@buyer1",done)
         self.assertNotIn("Vinted reconnected",callback(state,1))
         self.assertEqual(connection.linked_account(self.db,1),"ref1")
         self.assertEqual(settings_for(self.db,1), before)
@@ -317,7 +325,7 @@ class HostedAccountsTest(unittest.TestCase):
         self.rule(1)
         with patch.dict(self.app.config, FINDER_PARTNER_TOKEN=""):
             client = self.client(1)
-            self.assertIn("awaiting configuration", client.get("/api/monitoring").json["home"]["message"])
+            self.assertIn("sign-in is unavailable in Finder", client.get("/api/monitoring").json["home"]["message"])
             self.assertFalse(hosted_feeds.catalogue(self.db,time.time()))
             self.assertIn("Multiple accounts method",client.get("/").get_data(as_text=True))
             self.assertEqual(client.get("/extension/install").status_code,404)

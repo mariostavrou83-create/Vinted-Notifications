@@ -297,11 +297,13 @@ def status(conn, uid, now):
     market = conn.execute("SELECT * FROM hosted_catalogue WHERE id=1").fetchone()
     home = conn.execute("SELECT * FROM pilot_sources WHERE user_id=? AND source='home'", (uid,)).fetchone()
     if not connection.connection_available():
-        common = "Hosted Vinted access is awaiting configuration."
-    elif not acct or acct["revoke_pending"]:
-        common = "Connect your Vinted account in Preferences."
+        common = "Vinted sign-in is unavailable in Finder."
+    elif acct and acct["revoke_pending"]:
+        common = "Open Connected accounts to finish disconnecting Vinted."
+    elif not acct:
+        common = "Open Set up Finder and tap Connect Vinted in step 2."
     elif acct["expired"]:
-        common = "Reconnect your Vinted account in your private Telegram chat."
+        common = "Tap Reconnect Vinted in your private Finder chat or in step 2 of Set up Finder."
     elif market["retry_at"] > now:
         common = "The provider requested a pause."
     elif flow.quiet(settings_for(conn, uid), now):

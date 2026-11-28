@@ -40,16 +40,19 @@
       const response=await fetch("/api/connection",{credentials:"same-origin"});
       if(!response.ok) throw new Error();
       const state=await response.json();
-      const baseline=state.expired?"Reconnect @"+state.username+" in your private Finder chat or here." :
-        state.linked?"Connected buyer: @"+state.username :
-        state.revoke_pending?"Disconnected in Finder. Finish disconnecting at the provider." :
-        state.configured?"Choose and authorize your Vinted buying account." :
-        hosted?"Hosted Vinted access is awaiting configuration." : "Pair your Vinted buying account under Chrome checkout.";
+      const baseline=state.revoke_pending?"Finder is still removing the old connection." :
+        hosted && !state.configured?"Vinted sign-in is unavailable in Finder." :
+        state.expired?"Sign in again as @"+state.username+" to resume Home alerts and AutoBuy." :
+        state.linked?"Connected · @"+state.username :
+        state.configured?"Sign in with the Vinted account you want to buy from." :
+        "Pair your Vinted buying account under Chrome checkout.";
       label.textContent=[message,baseline].filter(Boolean).join(" ");
       linkedBuyer = state.linked ? state.username : null;
-      connect.textContent = state.linked ? 'Reconnect buying account' : 'Connect buying account';
+      connect.textContent = hosted ? (state.linked ? 'Reconnect Vinted' : 'Connect Vinted') :
+        (state.linked ? 'Reconnect buying account' : 'Connect buying account');
       connect.hidden=state.revoke_pending||!state.configured;
       disconnect.hidden=!state.linked&&!state.revoke_pending;
+      disconnect.textContent=state.revoke_pending?'Finish disconnecting':'Disconnect';
       if(state.linked && hint && state.username.toLowerCase() !== hint.toLowerCase()){
         label.textContent += " Disconnect the current buyer before connecting the selected profile.";
       }else if(state.linked){

@@ -85,7 +85,7 @@
     const hash = location.hash.slice(1);
     if (hash.startsWith('account_hint=')) return;
     let view = hash ? 'alerts' : document.getElementById('main').dataset.initialView || 'alerts';
-    if (hosted && hash === 'setup') view = 'setup';
+    if (hosted && ['setup', 'vinted'].includes(hash)) view = 'setup';
     if (['preferences', 'delivery', 'home-filters', 'account', 'chrome-checkout', 'chrome-setup', 'limits', 'home-sharing'].includes(hash)) view = 'preferences';
     if (hash === 'searches') view = 'searches';
     if (hash === 'new-search') {
@@ -115,7 +115,7 @@
     }
     schedulePolling(true);
     if (!hosted && hash === 'chrome-setup') document.getElementById(hash).open = true;
-    if (['delivery', 'home-filters', 'account', 'chrome-checkout', 'chrome-setup', 'limits', 'home-sharing'].includes(hash)) document.getElementById(hash)?.scrollIntoView({ block: 'start' });
+    if (['vinted', 'delivery', 'home-filters', 'account', 'chrome-checkout', 'chrome-setup', 'limits', 'home-sharing'].includes(hash)) document.getElementById(hash)?.scrollIntoView({ block: 'start' });
     else window.scrollTo(0, 0);
   }
 
@@ -246,13 +246,13 @@
       const isHome = selectedSource === 'home';
       document.getElementById('filtered-empty-title').textContent = isHome ? 'No Home listings yet' : 'No saved-search matches yet';
       document.getElementById('filtered-empty-summary').textContent = hosted
-        ? (isHome ? 'Check your linked Vinted account and Home filters in Preferences.' : 'Add a saved search or check its latest feed status.')
+        ? (isHome ? 'Check your Vinted connection in Set up Finder and your Home filters in Preferences.' : 'Add a saved search or check its latest feed status.')
         : isHome
         ? 'Set up Finder in Chrome and choose “Watch this Home tab” on your Vinted Home page.'
         : 'Open one of your saved searches on Vinted and watch its catalogue tab in Chrome.';
       const action = document.getElementById('filtered-empty-action');
-      action.textContent = isHome ? (hosted ? 'Connected accounts' : 'Set up Chrome') : 'Manage searches';
-      action.href = isHome ? (hosted ? '#account' : '/extension/install') : '#searches';
+      action.textContent = isHome ? (hosted ? 'Open Vinted setup' : 'Set up Chrome') : 'Manage searches';
+      action.href = isHome ? (hosted ? '/setup#vinted' : '/extension/install') : '#searches';
     }
     updateListingTimes();
   }

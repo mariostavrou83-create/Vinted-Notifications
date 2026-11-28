@@ -2,46 +2,69 @@
   'use strict';
   const steps = document.getElementById('setup-steps');
   if (!steps) return;
-  const message = document.getElementById('setup-message');
   const resolution = new URL(location.href).searchParams.get('connection');
-  const outcomes = {linked:'Vinted account connected.', reconnected:'Vinted account reconnected.',
-    mismatch:'A different Vinted account was selected. Choose the account you linked before.',
-    expired:'Your sign-in request expired. Start again.', conflict:'This account already belongs to another buyer.',
-    cancelled:'Vinted sign-in was cancelled.', unavailable:'Finder could not verify the account. Try again later.'};
-  if (resolution) message.textContent = outcomes[resolution] || '';
+  const outcomes = {
+    mismatch:'You signed in to a different Vinted account. Try again with the username shown here.',
+    expired:'This sign-in link has expired. Start again from this step.',
+    conflict:'That Vinted account is already linked to a Finder account. Check which account you signed in to.',
+    cancelled:'You left Vinted before finishing. Use this step when you’re ready.',
+    unavailable:'Finder couldn’t confirm your Vinted sign-in. Try again from this step later.'
+  };
+  let feedback = Object.hasOwn(outcomes, resolution) ? outcomes[resolution] : '';
+  function showFeedback(text) {
+    feedback = text;
+    document.getElementById('vinted-feedback').textContent = text;
+  }
+  showFeedback(feedback);
   let checking = false;
+  let previousFragment;
+  let starting = false;
   async function refresh() {
-    if (document.hidden || checking || document.getElementById('setup').hidden) return;
+    if (document.hidden || checking || starting || document.getElementById('setup').hidden) return;
     checking = true;
     try {
       const response = await fetch('/setup/steps', {credentials:'same-origin', cache:'no-store'});
       if (response.headers.get('X-Finder-Access') === 'paused') { location.replace('/account/paused'); return; }
       if (response.ok && !response.redirected) {
         const html = (await response.text()).trim();
-        if (html !== steps.innerHTML.trim()) steps.innerHTML = html;
+        if (!starting && html !== previousFragment) {
+          previousFragment = html;
+          const openHelp = [...steps.querySelectorAll('details[open] summary')].map(el => el.textContent);
+          steps.innerHTML = html;
+          for (const help of steps.querySelectorAll('details')) {
+            help.open = openHelp.includes(help.querySelector('summary').textContent);
+          }
+          showFeedback(feedback);
+        }
       }
     } catch { /* The existing steps remain available offline. */ }
     finally { checking = false; }
   }
   window.addEventListener('focus', refresh);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) { showFeedback(''); refresh(); }
+  });
   window.addEventListener('hashchange', refresh);
   document.addEventListener('visibilitychange', refresh);
   steps.addEventListener('click', async event => {
     const control = event.target.closest('[data-setup-connect]');
-    if (!control || control.disabled) return;
+    if (!control || starting) return;
+    starting = true;
     control.disabled = true;
-    message.textContent = '';
+    showFeedback('Opening Vinted…');
     try {
       const response = await fetch('/api/connection/start', {
         method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json',
           'X-CSRF-Token':document.querySelector('meta[name="csrf-token"]').content},
         body:JSON.stringify({reconnect:control.dataset.renew === 'yes'})
       });
+      if (response.status === 401) { location.assign('/setup/vinted'); return; }
+      if (response.headers.get('X-Finder-Access') === 'paused') { location.assign('/account/paused'); return; }
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'The connection could not start.');
       location.assign(data.authorization_url);
-    } catch (error) { message.textContent = error.message; }
-    finally { control.disabled = false; }
+    } catch (error) { showFeedback(error.message || 'Finder couldn’t open Vinted. Try again.'); }
+    finally { starting = false; control.disabled = false; }
   });
 
   const fields = [...document.querySelectorAll('details[data-filter]')];

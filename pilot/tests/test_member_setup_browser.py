@@ -106,6 +106,11 @@ class MemberSetupBrowserTests(unittest.TestCase):
                                  ["Link your Telegram","Connect your Vinted buying account"])
                 expect(page.get_by_text("Awaiting Telegram",exact=True)).to_be_visible()
                 expect(page.get_by_role("button",name="Link Telegram",exact=True)).to_have_count(0)
+                step = page.locator("#vinted")
+                expect(step.get_by_text("Vinted sign-in is unavailable in Finder.")).to_be_visible()
+                expect(step.get_by_role("button", name="Connect Vinted")).to_have_count(0)
+                step.get_by_text("How will I sign in?").click()
+                expect(step.get_by_text("When sign-in is available", exact=False)).to_be_visible()
                 page.get_by_role("link",name="Choose filters").click()
                 page.locator('[data-filter="categories"] summary').click()
                 for name in ("Women / Dresses","Women / Skirts"):
@@ -129,8 +134,35 @@ class MemberSetupBrowserTests(unittest.TestCase):
                 expect(page.get_by_text("Only shops or lockers",exact=False)).to_be_hidden()
 
                 app.config.update(FINDER_PARTNER_URL="https://fixture.example",FINDER_PARTNER_TOKEN="test")
-                with app.app_context():
-                    get_db().execute("INSERT INTO pilot_buyer_link VALUES(1,'account-1','vinted-member',0)")
+                who = "vinted-member"
+                def authorize(method, path, payload):
+                    if path == "/v1/connections/start":
+                        return {"authorization_url":"https://fixture.example/sign-in?state=" + payload["state"]}
+                    self.assertEqual(path, "/v1/connections/exchange")
+                    return {"account_ref":"account-1", "username":who}
+
+                def sign_in(route):
+                    state = parse_qs(urlsplit(route.request.url).query)["state"][0]
+                    route.fulfill(content_type="text/html", body=f'<a href="{url}/connect/vinted/callback?state={state}&amp;code=test">Finish sign-in</a>')
+                page.route("https://fixture.example/sign-in?*", sign_in)
+                with patch("pilot.connection.partner_request", side_effect=authorize):
+                    page.goto(url + "/setup/vinted")
+                    step.get_by_role("button", name="Connect Vinted").click()
+                    page.get_by_role("link", name="Finish sign-in").click()
+                    expect(step.get_by_text("Connected · @vinted-member")).to_be_visible()
+                    with app.app_context():
+                        get_db().execute("UPDATE account_health SET expired=1 WHERE user_id=1")
+                    page.goto(url + "/setup#account")
+                    page.get_by_role("link", name="How to connect or reconnect Vinted").click()
+                    expect(step.get_by_text("Your Home alerts and AutoBuy are paused", exact=False)).to_be_visible()
+                    who = "wrong-account"
+                    step.get_by_role("button", name="Reconnect Vinted").click()
+                    page.get_by_role("link", name="Finish sign-in").click()
+                    expect(step.get_by_role("status")).to_contain_text("different Vinted account")
+                    who = "vinted-member"
+                    step.get_by_role("button", name="Reconnect Vinted").click()
+                    page.get_by_role("link", name="Finish sign-in").click()
+                    expect(step.get_by_text("Connected · @vinted-member")).to_be_visible()
                 page.goto(url+"/setup")
                 page.get_by_role("link",name="Delivery settings").click()
                 postcode=page.get_by_label("Find a shop or locker")

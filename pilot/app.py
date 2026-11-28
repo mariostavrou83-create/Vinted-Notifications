@@ -135,6 +135,8 @@ def create_app(config=None):
                 return redirect("/admin")
             if request.path.startswith("/api/") or request.method != "GET":
                 return jsonify(error="Sign in to Finder."), 401
+            if request.endpoint == "vinted_setup":
+                session["open_vinted_setup"] = True
             return redirect(url_for("login"))
         if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.endpoint not in (device_endpoints | {"pilot_telegram_webhook", "telegram_reconnect_start"}):
             expected = session.get("csrf_token", "")
@@ -168,12 +170,15 @@ def create_app(config=None):
         return session["csrf_token"]
 
     def sign_in(user_id):
+        open_vinted = session.get("open_vinted_setup")
         session.clear()
         session.permanent = True
         session["user_id"] = user_id
         csrf_token()
         if app.config["MULTIPLE_ACCOUNTS"] and not buyer_access.active(get_db(), user_id):
             return redirect("/account/paused")
+        if app.config["MULTIPLE_ACCOUNTS"] and open_vinted:
+            return redirect(url_for("vinted_setup"))
         if app.config["MULTIPLE_ACCOUNTS"] and not member_setup.progress(get_db(), user_id, member_setup.services(get_db()))["complete"]:
             return redirect("/setup")
         return redirect(url_for("dashboard"))
@@ -290,6 +295,10 @@ def create_app(config=None):
         @app.get("/setup")
         def setup_page():
             return render_template("dashboard.html", initial_view="setup", **state())
+
+        @app.get("/setup/vinted")
+        def vinted_setup():
+            return redirect(url_for("setup_page", _anchor="vinted"))
 
         @app.get("/setup/steps")
         def setup_steps():

@@ -8,11 +8,18 @@
 <main class="auth-wrap"><div class="auth-card">
 <div class="wordmark">Finder<span>.</span></div>
 {% if outcome == 'reconnected' %}
-<h1>Vinted reconnected</h1><p>Your Home alerts and AutoBuy can use your account again. You can return to Telegram.</p>
+<h1>Vinted reconnected</h1><p role="status"><strong>@{{ username }}</strong> is connected again for Home alerts and AutoBuy. You can close this page and return to Telegram.</p>
 {% elif outcome %}
-<h1>Reconnect Vinted</h1><p role="status">{{ 'A different Vinted account was selected.' if outcome == 'mismatch' else 'Finder could not renew this connection.' }} Open a new reconnect request in your private Finder chat.</p>
+<h1>Vinted sign-in didn’t finish</h1>
+<p role="status">{% if outcome == 'mismatch' %}You signed in to a different Vinted account. Use the username in your Finder message.
+{% elif outcome == 'cancelled' %}You left Vinted before finishing.
+{% elif outcome == 'expired' %}This sign-in link has expired.
+{% else %}Finder couldn’t confirm your Vinted sign-in.{% endif %}</p>
+<p>Return to your private Finder chat, send <strong>/reconnect</strong> and tap <strong>Reconnect Vinted</strong> to try again.</p>
 {% else %}
-<h1>Reconnect Vinted</h1><p id="reconnect-status" role="status">Checking your private Telegram connection…</p>
-<a id="vinted-sign-in" class="button primary" hidden rel="noreferrer">Continue to Vinted</a>
-{% endif %}</div></main>
+<h1>Reconnect Vinted</h1><p id="reconnect-status" role="status">Checking which Vinted account to reconnect…</p>
+<a id="vinted-sign-in" class="button primary" hidden rel="noreferrer">Sign in to Vinted</a>
+{% endif %}
+{% if outcome != 'reconnected' %}<p><a href="/setup/vinted" target="_blank" rel="noopener noreferrer">Open Vinted setup in Finder</a></p>{% endif %}
+</div></main>
 {% endblock %}

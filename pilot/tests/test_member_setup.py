@@ -43,6 +43,47 @@ class MemberSetupTests(unittest.TestCase):
     def save(self, changes):
         return self.member.post("/api/settings", headers=self.headers, json=changes)
 
+    def test_vinted_setup_follows_the_private_chat_and_saved_account(self):
+        def chat(command, cid=101):
+            return flow.telegram_update(self.db, {"message":{
+                "text":command, "chat":{"id":cid,"type":"private"}, "from":{"id":cid}}})
+
+        self.assertIn("Link Telegram", chat("/reconnect")["text"])
+        code = flow.issue_chat_code(self.db, 1)
+        first = chat("/start " + code)
+        self.assertIn("Connect Vinted", first["text"])
+        button = first["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button, {"text":"Open Vinted setup", "url":"https://finder.example/setup/vinted"})
+
+        phone = self.app.test_client()
+        self.assertEqual(phone.get("/setup/vinted").location, "/login")
+        phone.get("/login")
+        with phone.session_transaction() as state:
+            csrf = state["csrf_token"]
+        login = phone.post("/login", data={"username":"owner", "password":self.owner_password, "csrf_token":csrf})
+        self.assertEqual(login.location, "/setup/vinted")
+        self.assertEqual(phone.get(login.location).location, "/setup#vinted")
+        self.assertIn('data-renew="no"', phone.get("/setup/steps").text)
+
+        self.link()
+        good = chat("/start")
+        self.assertIn("@vinted-buyer", good["text"])
+        self.assertNotIn("paused", good["text"])
+        self.db.execute("UPDATE account_health SET expired=1 WHERE user_id=1")
+        expired = chat("/reconnect")
+        self.assertIn("Home alerts and AutoBuy are paused", expired["text"])
+        self.assertIn("@vinted-buyer", expired["text"])
+        self.assertIn("web_app", expired["reply_markup"]["inline_keyboard"][0][0])
+        self.assertNotIn("@vinted-buyer", chat("/reconnect", cid=102)["text"])
+        steps = phone.get("/setup/steps").text
+        self.assertIn("Reconnect your Vinted account", steps)
+        self.assertIn("@vinted-buyer", steps)
+        self.assertIn('data-renew="yes"', steps)
+        self.app.config["FINDER_PARTNER_TOKEN"] = ""
+        self.assertIn("sign-in is unavailable", chat("/reconnect")["text"])
+        self.assertNotIn("web_app", chat("/reconnect")["reply_markup"]["inline_keyboard"][0][0])
+        self.assertNotIn("data-setup-connect", phone.get("/setup/steps").text)
+
     def test_private_telegram_link_reuse_expiry_and_separate_buyers(self):
         self.app.config.update(PILOT_TELEGRAM_MODE="polling", PILOT_TELEGRAM_BOT_USERNAME="ExampleBot",
                                PILOT_TELEGRAM_BOT_TOKEN="1234:fixture")

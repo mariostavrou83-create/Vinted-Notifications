@@ -12,23 +12,40 @@ from . import buyer_access, connection, flow
 from .db import get_db, transaction
 
 
-def button():
+def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
     origin = connection.setting("FINDER_PUBLIC_URL").rstrip("/")
-    if not origin or connection._origin(origin) != origin:
-        return None
-    return {"inline_keyboard": [[{"text": "Reconnect Vinted", "web_app": {"url": origin + "/connect/telegram"}}]]}
-
-
-def private_reply(conn, chat_id):
     response = {"method": "sendMessage", "chat_id": chat_id}
-    linked = conn.execute("""SELECT b.username FROM pilot_chats c JOIN pilot_buyer_link b USING(user_id)
-        WHERE c.chat_id=? AND b.revoke_pending=0""", (chat_id,)).fetchone()
-    if not linked:
-        return dict(response, text="Connect your Vinted account and this private Telegram chat in Finder Preferences.")
-    keyboard = button()
-    if not keyboard or not connection.connection_available():
-        return dict(response, text="Hosted Vinted sign-in is unavailable. Your account settings are saved.")
-    return dict(response, text=f"Reconnect @{linked['username']} for your Home alerts and AutoBuy.", reply_markup=keyboard)
+    has_url = bool(origin and connection._origin(origin) == origin)
+    row = conn.execute("""SELECT b.username,b.revoke_pending,h.expired,h.revision FROM pilot_chats c
+        LEFT JOIN pilot_buyer_link b USING(user_id) LEFT JOIN account_health h USING(user_id)
+        WHERE c.chat_id=?""", (chat_id,)).fetchone()
+    if expired_revision and (not row or row["revision"] != expired_revision or not row["expired"] or row["revoke_pending"]):
+        return None
+    if not row:
+        return dict(response, text="Open Set up Finder and tap Link Telegram. Open this private chat from that page "
+                    "and press Start, or copy the one-time message from Finder and send it here.")
+
+    setup_button = {"text": "Open Vinted setup", "url": origin + "/setup/vinted"}
+    if not connection.connection_available():
+        message = "Your private Telegram chat is connected. Vinted sign-in is unavailable in Finder. You can choose your Home filters now."
+    elif row["revoke_pending"]:
+        message = "Finder is still removing your old Vinted connection. In Finder, open Connected accounts and choose Finish disconnecting."
+    elif not row["username"]:
+        message = ("Your private Telegram chat is connected. In Finder, open step 2 and tap Connect Vinted. "
+                   "Sign in with the Vinted account you want to buy from. Finder will show Connected and your Vinted username.")
+    elif welcome and not row["expired"]:
+        message = (f"Your private Telegram chat is connected. Finder uses @{row['username']} for Home alerts and AutoBuy. "
+                   "If Vinted signs you out, send /reconnect here.")
+    else:
+        message = (f"Sign in again as @{row['username']}. " +
+                   ("Your Home alerts and AutoBuy are paused. " if row["expired"] else "") +
+                   "Tap Reconnect Vinted below, then Sign in to Vinted. When Finder says Vinted reconnected, you’re done.")
+        if not has_url:
+            return dict(response, text=f"Open Set up Finder on your phone or computer and reconnect @{row['username']} in step 2.")
+        setup_button = {"text": "Reconnect Vinted", "web_app": {"url": origin + "/connect/telegram"}}
+    if has_url:
+        response["reply_markup"] = {"inline_keyboard": [[setup_button]]}
+    return dict(response, text=message)
 
 
 def signed_chat(init_data, token, now):
@@ -88,7 +105,7 @@ def notify(conn, now):
     if not connection.connection_available() or not flow.tg_config("TELEGRAM_BOT_TOKEN"):
         return False
     with transaction(conn):
-        row = conn.execute("""SELECT h.user_id,h.revision,c.chat_id,b.username FROM account_health h
+        row = conn.execute("""SELECT h.user_id,h.revision,c.chat_id FROM account_health h
             JOIN pilot_buyer_link b USING(user_id) JOIN pilot_chats c USING(user_id) JOIN hosted_members m USING(user_id)
             WHERE m.paused=0 AND b.revoke_pending=0 AND h.expired=1 AND h.notice_after BETWEEN 0 AND ?
             ORDER BY h.notice_after,h.user_id LIMIT 1""", (now,)).fetchone()
@@ -96,11 +113,10 @@ def notify(conn, now):
             return False
         conn.execute("UPDATE account_health SET notice_after=? WHERE user_id=?", (now + 300, row["user_id"]))
     from .flow_worker import telegram
-    reply = private_reply(conn, row["chat_id"])
-    if "reply_markup" not in reply or not buyer_access.active(conn, row["user_id"]):
+    reply = private_reply(conn, row["chat_id"], expired_revision=row["revision"])
+    if not reply or "reply_markup" not in reply or not buyer_access.active(conn, row["user_id"]):
         return True
     reply.pop("method")
-    reply["text"] = f"Vinted needs you to sign in again to @{row['username']}. Your Home alerts and AutoBuy are paused."
     receipt = telegram("sendMessage", reply)
     if type(receipt.get("message_id")) is int:
         conn.execute("UPDATE account_health SET notice_after=-1 WHERE user_id=? AND revision=? AND expired=1",
