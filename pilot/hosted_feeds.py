@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import buyer_access, connection, flow
 from .catalogue_rules import CatalogueMatcher, catalogue_filter, digest
 from .db import get_db, settings_for, transaction
-from .partner import PartnerError, partner_configured, partner_request
+from .partner import PartnerError, ProviderRetry, partner_configured, partner_request
 from .team import MAX_MEMBERS
 
 log = logging.getLogger(__name__)
@@ -52,6 +52,9 @@ def init(conn):
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(pilot_sources)")}
         if "status" not in columns:
             conn.execute("ALTER TABLE pilot_sources ADD COLUMN status TEXT NOT NULL DEFAULT 'waiting'")
+        health_columns = {r["name"] for r in conn.execute("PRAGMA table_info(account_health)")}
+        if "home_retry_at" not in health_columns:
+            conn.execute("ALTER TABLE account_health ADD COLUMN home_retry_at REAL NOT NULL DEFAULT 0")
 
 
 def following_slot(due, period, finished):
@@ -64,12 +67,12 @@ def claim_homes(conn, now, limit):
     criteria = """FROM pilot_sources s JOIN pilot_buyer_link b USING(user_id) JOIN account_health h USING(user_id)
         JOIN hosted_members m USING(user_id)
         WHERE m.paused=0 AND s.source='home' AND b.revoke_pending=0 AND h.expired=0 AND s.next_at<=?
-        AND (SELECT retry_at FROM hosted_catalogue WHERE id=1)<=?"""
-    if not conn.execute("SELECT 1 " + criteria + " LIMIT 1", (now, now)).fetchone():
+        AND h.home_retry_at<=? AND (SELECT retry_at FROM hosted_catalogue WHERE id=1)<=?"""
+    if not conn.execute("SELECT 1 " + criteria + " LIMIT 1", (now, now, now)).fetchone():
         return []
     with transaction(conn):
         rows = conn.execute("SELECT s.*,b.account_ref,h.revision " + criteria +
-                            " ORDER BY s.next_at,s.user_id LIMIT ?", (now, now, limit)).fetchall()
+                            " ORDER BY s.next_at,s.user_id LIMIT ?", (now, now, now, limit)).fetchall()
         jobs = []
         for row in rows:
             lease = secrets.token_hex(12)
@@ -87,6 +90,7 @@ def check_home(app, job):
         uid, ref, revision = job["user_id"], job["account_ref"], job["revision"]
         cursor = job["cursor"] if job["fingerprint"] == revision else None
         state = "quiet"
+        retry_at = 0
         try:
             if buyer_access.active(conn, uid) and not flow.quiet(settings_for(conn, uid), time.time()):
                 result = partner_request("POST", "/v1/feed", {
@@ -110,13 +114,16 @@ def check_home(app, job):
                     conn.execute("""UPDATE pilot_sources SET cursor=?,fingerprint=?,last_ok=? WHERE user_id=? AND source='home'""",
                                  (result["next_cursor"], revision, now, uid))
                 state = "checked"
+        except ProviderRetry as retry:
+            state = "throttled"
+            retry_at = retry.until
         except (PartnerError, ValueError, TypeError):
             state = "unavailable"
         finally:
             finished = time.time()
             due = finished + 30 if state == "unavailable" else following_slot(job["due"], HOME_SECONDS, finished)
             conn.execute("""UPDATE pilot_sources SET lease=NULL,next_at=?,status=?
-                WHERE user_id=? AND source='home' AND lease=?""", (due, state, uid, job["lease"]))
+                WHERE user_id=? AND source='home' AND lease=?""", (max(due, retry_at), state, uid, job["lease"]))
 
 
 def home_loop(app, stop):
@@ -292,7 +299,7 @@ def catalogue_loop(app, stop):
 
 
 def status(conn, uid, now):
-    acct = conn.execute("""SELECT h.expired,b.revoke_pending FROM account_health h JOIN pilot_buyer_link b USING(user_id)
+    acct = conn.execute("""SELECT h.expired,h.home_retry_at,b.revoke_pending FROM account_health h JOIN pilot_buyer_link b USING(user_id)
                            WHERE user_id=?""", (uid,)).fetchone()
     market = conn.execute("SELECT * FROM hosted_catalogue WHERE id=1").fetchone()
     home = conn.execute("SELECT * FROM pilot_sources WHERE user_id=? AND source='home'", (uid,)).fetchone()
@@ -338,4 +345,7 @@ def status(conn, uid, now):
         elif not row["baselined"] and check["last_checked_at"] is not None:
             check.update(message=common or "Waiting for this search’s first verified check.",last_checked_at=None)
         checks[str(row["id"])] = check
-    return {"home": source(home, HOME_SECONDS), "searches": checks}
+    home_check = source(home, HOME_SECONDS)
+    if not common and acct and acct["home_retry_at"] > now:
+        home_check["message"] = "The provider requested a pause for your Home."
+    return {"home": home_check, "searches": checks}

@@ -16,6 +16,12 @@ class PartnerError(RuntimeError):
     pass
 
 
+class ProviderRetry(PartnerError):
+    def __init__(self, until):
+        super().__init__("The buyer service requested a pause.")
+        self.until = until
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -90,12 +96,29 @@ def partner_request(method, path, payload=None, *, config=None):
         if managed and exc.code == 429:
             from .db import get_db
             retry = (exc.headers or {}).get("Retry-After", "")
+            now = time.time()
             try:
-                until = time.time() + max(1, int(retry)) if retry.isdecimal() else parsedate_to_datetime(retry).timestamp()
-            except (ValueError, TypeError, OverflowError):
-                until = time.time() + 30
-            get_db().execute("UPDATE hosted_catalogue SET retry_at=max(retry_at,?) WHERE id=1",
-                             (max(time.time()+1, until),))
+                until = max(now + 1, now + int(retry) if retry.isdecimal() else parsedate_to_datetime(retry).timestamp())
+            except (ValueError, TypeError, OSError, OverflowError):
+                until = now + 30
+            reason = None
+            if identity and path == "/v1/feed" and payload.get("source") == "home":
+                try:
+                    raw = exc.read(4097)
+                    reason = json.loads(raw) if len(raw) <= 4096 else None
+                except (OSError, ValueError, TypeError):
+                    pass
+            exc.close()
+            if (isinstance(reason, dict) and reason.get("code") == "home_rate_limited"
+                    and reason.get("account_ref") == payload["account_ref"] and reason.get("source") == "home"):
+                get_db().execute("""UPDATE account_health SET home_retry_at=max(home_retry_at,?)
+                    WHERE user_id=? AND EXISTS (SELECT 1 FROM pilot_buyer_link b
+                    WHERE b.user_id=account_health.user_id AND b.account_ref=?)""",
+                    (until, identity["user_id"], payload["account_ref"]))
+            else:
+                # Without an explicit account-specific limit the entire integration must wait.
+                get_db().execute("UPDATE hosted_catalogue SET retry_at=max(retry_at,?) WHERE id=1", (until,))
+            raise ProviderRetry(until) from exc
         if identity is not None and exc.code in (401, 403):
             try:
                 reason = json.loads(exc.read(4096))

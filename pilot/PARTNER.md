@@ -12,6 +12,8 @@ Listings need a UK item ID and URL, title, GBP item price in integer pence and v
 
 For personal Home, `POST /v1/feed` uses `source: "home"`, the private buyer reference, its independent cursor and an empty `searches` list. Return the same account and source, a cursor and its personalised listings. On an expired or revoked buyer grant return HTTP 401 or 403 and JSON with that exact `account_ref` and `code` equal to `account_authorization_expired` or `account_authorization_revoked`. A generic service error must not invalidate the buyer. Return HTTP 429 with `Retry-After` on throttling. Finder pauses scheduled polling for the requested interval.
 
+For a rate limit that applies only to one personal Home, the adapter can return HTTP 429 with `Retry-After` and JSON containing `code: "home_rate_limited"`, `source: "home"` and the exact `account_ref` from the request. Finder remembers that wait across restarts and renewal of the same account. A missing or ambiguous scope pauses polling across the service.
+
 Home category filters use the UK department and garment path. Supply `category_path` as an array of verified labels in hierarchy order, for example `["Women","Clothing","Coats & jackets","Biker jackets"]`, plus the display `size` such as `S / UK 8–10`. A department alone qualifies for broad department filters. A narrower selection requires evidence of that category.
 
 ## User authorisation

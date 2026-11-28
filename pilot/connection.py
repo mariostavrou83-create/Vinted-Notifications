@@ -46,6 +46,8 @@ def init_connection(conn):
         columns = {row[1] for row in conn.execute("PRAGMA table_info(pilot_link_attempt)")}
         if "telegram_chat" not in columns:
             conn.execute("ALTER TABLE pilot_link_attempt ADD COLUMN telegram_chat INTEGER")
+        if "browser_bound" not in columns:
+            conn.execute("ALTER TABLE pilot_link_attempt ADD COLUMN browser_bound INTEGER NOT NULL DEFAULT 0")
         if "revision" not in columns:
             conn.execute("ALTER TABLE pilot_link_attempt ADD COLUMN revision TEXT")
         if "renewal_ref" not in columns:
@@ -126,7 +128,7 @@ def _state_hash(value):
     return hashlib.sha256(value.encode("ascii")).hexdigest()
 
 
-def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt=None):
+def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt=None, expected_revision=None):
     if not connection_available():
         return jsonify(error="Vinted sign-in is unavailable in Finder. Try again later."), 503
     conn = get_db()
@@ -140,6 +142,9 @@ def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt
         """SELECT b.username,b.account_ref,b.revoke_pending,h.revision FROM pilot_buyer_link b
            JOIN account_health h USING(user_id) WHERE user_id=?""", (user_id,)
     ).fetchone()
+    if expected_revision is not None and (not previous or previous["revision"] != expected_revision):
+        conn.rollback()
+        return jsonify(error="This connection changed. Send /reconnect in your private Finder chat for a new link."), 409
     if telegram_chat is not None:
         paired = conn.execute("SELECT 1 FROM pilot_chats WHERE user_id=? AND chat_id=?", (user_id, telegram_chat)).fetchone()
         if not paired or (not previous and renew):
@@ -161,9 +166,11 @@ def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt
         return jsonify(error="This buying account is no longer linked. Refresh the dashboard."), 409
     conn.execute("""
         INSERT OR REPLACE INTO pilot_link_attempt
-        (user_id,state_hash,verifier,expected_name,expires_at,claimed,renewal_ref,telegram_chat,revision) VALUES(?,?,?,?,?,0,?,?,?)
+        (user_id,state_hash,verifier,expected_name,expires_at,claimed,renewal_ref,telegram_chat,revision,browser_bound)
+        VALUES(?,?,?,?,?,0,?,?,?,?)
     """, (user_id, _state_hash(state), verifier, expected, int(time.time()) + LINK_TTL,
-          previous["account_ref"] if previous else None, telegram_chat, previous["revision"] if previous else None))
+          previous["account_ref"] if previous else None, telegram_chat, previous["revision"] if previous else None,
+          int(expected_revision is not None)))
     conn.commit()
     try:
         result = partner_request("POST", "/v1/connections/start", {
@@ -240,7 +247,8 @@ def register_connection(app):
             g.reconnect_from_telegram = True
             owner = conn.execute("SELECT 1 FROM pilot_chats WHERE user_id=? AND chat_id=?",
                                  (attempt["user_id"], attempt["telegram_chat"])).fetchone()
-            if not attempt["renewal_ref"] and (not g.user or g.user["id"] != attempt["user_id"]):
+            require_browser = not attempt["renewal_ref"] or attempt["browser_bound"]
+            if require_browser and (not g.user or g.user["id"] != attempt["user_id"]):
                 owner = None
         else:
             owner = g.user and attempt and g.user["id"] == attempt["user_id"]

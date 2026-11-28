@@ -7,7 +7,7 @@ from flask import abort, flash, g, jsonify, redirect, render_template, request, 
 
 from . import buyer_access, flow, telegram_poll
 from .db import get_db, transaction
-from .flow_worker import TelegramRetry, telegram
+from .flow_worker import TelegramRetry, private_message_id, telegram
 
 
 PAIR_COOKIE = "finder_telegram_pairing"
@@ -58,9 +58,7 @@ def register(app, csrf):
             message_id, next_try = None, now + 60
             try:
                 result = telegram("sendMessage", {"chat_id":chat, "text":"Finder test alert. Your private Telegram chat is connected."})
-                if (isinstance(result, dict) and type(result.get("message_id")) is int and result["message_id"] > 0
-                        and isinstance(result.get("chat"), dict) and result["chat"].get("id") == chat):
-                    message_id = result["message_id"]
+                message_id = private_message_id(result, chat)
             except TelegramRetry as retry:
                 next_try = max(next_try, time.time() + retry.seconds)
             except ValueError:

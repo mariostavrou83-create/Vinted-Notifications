@@ -144,12 +144,45 @@ class MemberSetupTests(unittest.TestCase):
             listing = {"id":str(uid), "listing_url":f"https://www.vinted.co.uk/items/{uid}",
                        "currency":"GBP", "price_pence":500, "listed_at":int(now), "title":f"Home item {uid}"}
             flow.record_listing(self.db, uid, f"ref{uid}", listing, "home", settings_for(self.db, uid), now)
-        with patch("pilot.flow_worker.telegram", side_effect=[{"message_id":51}, {"message_id":52}]) as send:
+        with patch("pilot.flow_worker.telegram", side_effect=[
+                {"message_id":51, "chat":{"id":101}}, {"message_id":52, "chat":{"id":202}}]) as send:
             self.assertTrue(deliver(self.db, now))
             self.assertTrue(deliver(self.db, now))
             self.assertFalse(deliver(self.db, now))
         self.assertEqual({(call.args[1]["chat_id"], call.args[1]["text"].splitlines()[0])
                           for call in send.call_args_list}, {(101,"Home item 1"), (202,"Home item 2")})
+        self.assertEqual([tuple(r) for r in self.db.execute(
+            "SELECT user_id,sent_chat,message_id FROM pilot_alerts ORDER BY user_id")], [(1,101,51),(2,202,52)])
+
+    def test_browser_reconnect_stays_with_the_linked_buyer_and_original_account(self):
+        self.db.executemany("INSERT INTO pilot_chats VALUES(?,?)", [(1,101),(2,202)])
+        self.link()
+        self.db.execute("INSERT INTO pilot_buyer_link VALUES(2,'ref2','vinted-two',0)")
+        self.db.execute("UPDATE account_health SET expired=1 WHERE user_id=1")
+        reply = flow.telegram_update(self.db, {"message":{"text":"/reconnect",
+            "chat":{"id":101,"type":"private"},"from":{"id":101}}})
+        buttons = reply["reply_markup"]["inline_keyboard"]
+        self.assertEqual([r[0]["text"] for r in buttons], ["Reconnect Vinted", "Open in browser"])
+        address = urlsplit(buttons[1][0]["url"]).path
+        other = self.app.test_client()
+        with other.session_transaction() as session:
+            session.update(user_id=2, csrf_token="other")
+        other.get(address)
+        self.assertEqual(other.post("/connect/from-chat", data={"csrf_token":"other"}).status_code, 403)
+        self.member.get(address)
+        self.assertIn("@vinted-buyer", self.member.get("/connect/from-chat").text)
+        with patch("pilot.connection.partner_request", return_value={"authorization_url":"https://source.example/auth"}) as start:
+            self.assertEqual(self.member.post("/connect/from-chat", data={"csrf_token":"csrf"}).status_code,303)
+        callback = {"state":start.call_args.args[2]["state"], "code":"one-use"}
+        with patch("pilot.connection.partner_request", return_value={"account_ref":"buyerref", "username":"vinted-buyer"}) as exchange:
+            self.assertNotIn("Vinted reconnected", other.get("/connect/vinted/callback", query_string=callback).text)
+            exchange.assert_not_called()
+            self.assertIn("Vinted reconnected", self.member.get("/connect/vinted/callback", query_string=callback).text)
+            exchange.assert_called_once()
+        self.assertEqual(self.member.get(address).status_code,410)
+        self.assertEqual([tuple(r) for r in self.db.execute(
+            "SELECT b.account_ref,h.expired FROM pilot_buyer_link b JOIN account_health h USING(user_id) ORDER BY b.user_id")],
+            [("buyerref",0),("ref2",0)])
 
     def test_first_chat_link_cannot_survive_a_changed_chat_during_exchange(self):
         self.db.execute("INSERT INTO pilot_chats VALUES(1,101)")

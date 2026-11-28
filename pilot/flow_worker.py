@@ -27,6 +27,16 @@ class TelegramRetry(ValueError):
         self.seconds = seconds
 
 
+def private_message_id(result, chat_id):
+    if type(chat_id) is not int or chat_id <= 0 or not isinstance(result, dict):
+        return None
+    message_id, chat = result.get("message_id"), result.get("chat")
+    if (type(message_id) is int and message_id > 0 and isinstance(chat, dict)
+            and type(chat.get("id")) is int and chat["id"] == chat_id):
+        return message_id
+    return None
+
+
 def telegram(method, payload, *, token=None):
     token = flow.tg_config("TELEGRAM_BOT_TOKEN") if token is None else token
     if not re.fullmatch(r"\d+:[\w-]+", token):
@@ -257,8 +267,13 @@ def deliver(conn, now):
         conn.execute("UPDATE pilot_alerts SET delivery='sending',updated=? WHERE id=?", (int(now), aid))
     try:
         if managed and not conn.execute("""SELECT 1 FROM pilot_alerts a JOIN hosted_members m USING(user_id)
-                    WHERE a.id=? AND a.attempt_key=? AND a.delivery='sending' AND m.paused=0""",
-                    (aid, row["attempt_key"])).fetchone():
+                    JOIN pilot_chats c USING(user_id) JOIN pilot_buyer_link b USING(user_id)
+                    JOIN account_health h USING(user_id)
+                    WHERE a.id=? AND a.attempt_key=? AND a.delivery='sending' AND m.paused=0
+                    AND c.chat_id=? AND b.account_ref=a.account_ref AND b.revoke_pending=0 AND h.expired=0""",
+                    (aid, row["attempt_key"], row["chat_id"])).fetchone():
+            conn.execute("""UPDATE pilot_alerts SET delivery='new' WHERE id=? AND attempt_key=? AND delivery='sending'""",
+                         (aid, row["attempt_key"]))
             return True
         out = telegram(
             "sendMessage",
@@ -268,7 +283,7 @@ def deliver(conn, now):
                 "reply_markup": listing_keyboard(row),
             },
         )
-        msg_id = out["message_id"]
+        msg_id = private_message_id(out, row["chat_id"]) if managed else out["message_id"]
         if type(msg_id) is not int or msg_id <= 0:
             raise ValueError("Missing Telegram receipt.")
     except TelegramRetry as exc:
