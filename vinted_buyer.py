@@ -2955,6 +2955,18 @@ def connected_client(
             ):
                 from vinted_session_worker import _ambiguous_renewal_failure, reserve_renewal
 
+                # The identity read may have saved a different encrypted copy of
+                # this login. Carry this worker's reservation to that exact copy.
+                # Admission still verifies the saved account, deadline and any block.
+                verified_seal = client._verified_session[1]
+                if (
+                    _renewal_reservation
+                    and verified_seal != row[0]
+                    and _renewal_reservation[0] == hashlib.sha256(row[0]).hexdigest()
+                ):
+                    _renewal_reservation = (
+                        hashlib.sha256(verified_seal).hexdigest(), _renewal_reservation[1]
+                    )
                 reserve_renewal(client, reservation=_renewal_reservation)
                 renewal_started = True
                 try:
