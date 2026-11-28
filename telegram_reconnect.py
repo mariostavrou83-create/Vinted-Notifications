@@ -55,7 +55,10 @@ async def check(update, context):
     try:
         await asyncio.to_thread(account.check_saved_connection, solve_challenges=False)
     except ValueError as error:
-        busy = getattr(error, "reason", None) in {"busy", "rate_limited"}
+        if getattr(error, "awaiting_saved_renewal", False) or getattr(error, "first_recovery_retry", False):
+            await query.message.reply_text("Finder is checking the saved sign-in. Listing alerts are paused while it checks.")
+            return
+        busy = getattr(error, "reason", None) in {"busy", "rate_limited", "renewal_cooldown"}
         text = (f"{title}: Finder is waiting to check this account." if busy else
                 f"{title}: Finder could not verify the saved sign-in.")
         if not busy:

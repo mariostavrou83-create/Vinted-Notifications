@@ -834,21 +834,23 @@ def migrate(conn):
 
 
 @contextmanager
-def exclusive(*, wait_seconds=0):
+def exclusive(*, wait_seconds=0, background=False):
     # Seller calls use the buyer scope until the original account is separated.
     # A busy Home feed must never hold the independent buyer's session lock.
     role = current_role()
     path = Path(db.DB_PATH).resolve().parent / f"vinted-{role}.lock"
-    from vinted_buyer_priority import purchase_waiter
+    from vinted_buyer_priority import purchase_waiter, yield_to_purchase
     from vinted_purchase_control import checkpoint
 
-    with purchase_waiter() if wait_seconds > 0 and role == "buyer" else nullcontext():
+    with purchase_waiter() if wait_seconds > 0 and role == "buyer" and not background else nullcontext():
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             started = time.perf_counter()
             deadline = time.monotonic() + wait_seconds
             while True:
                 checkpoint()
+                if background:
+                    yield_to_purchase()
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
@@ -1045,7 +1047,7 @@ def connection_health(sealed, verified_at, access, renewal, maintenance, rejecte
                     state="cooldown", retry_at=retry_at, retry_time=retry_time
                 )
     if identity_rejected and dict(rejected_identity).get("recovery_pending"):
-        result.update(state="recovering", message="Autobuy is temporarily unavailable. Finder is retrying your buying account sign-in automatically.")
+        result.update(state="recovering", message="Finder is checking the saved sign-in for this account. Listing alerts are paused during recovery.")
     elif identity_rejected:
         result.update(
             state="reconnect_required",
@@ -1443,13 +1445,11 @@ class Client:
                     f"UPDATE {account_table('vinted_buyer')} SET session=? WHERE id=1 AND user_id=? AND session=?",
                     (sealed, user_id, previous_sealed),
                 ).rowcount
-                if updated and getattr(self, "_identity_only_probe", False):
-                    # An identity-only GET may rotate the accepted session. Keep
-                    # its existing renewal deadline in the same commit as the seal.
-                    conn.execute(
-                        f"UPDATE {account_table('vinted_buyer_maintenance')} SET session_fingerprint=? "
-                        "WHERE id=1 AND session_fingerprint=? AND blocked=0 AND retry_at>?",
-                        (hashlib.sha256(sealed).hexdigest(), hashlib.sha256(previous_sealed).hexdigest(), time.time()),
+                if updated:
+                    from vinted_session_worker import preserve_renewal_state
+                    preserve_renewal_state(
+                        conn, previous_sealed, sealed, previous, current,
+                        identity_only=getattr(self, "_identity_only_probe", False),
                     )
                 written_at = _session_storage_clock()
             committed_at = _session_storage_clock()
@@ -2960,12 +2960,10 @@ def connected_client(
                 try:
                     renew_saved_client(client)
                 except BuyerError as exc:
-                    # The separate buyer already supplied a verified identity
-                    # in this maintenance cycle. A generic refresh refusal can
-                    # wait without replacing that proof with a disconnect.
+                    # The same account was verified in this maintenance cycle.
+                    # An unexplained proactive refusal can wait while access is valid.
                     if (
                         _renewal_reservation is None
-                        or current_role() != "buyer"
                         or not separated()
                         or not _ambiguous_renewal_failure(exc)
                         or (expiry is not None and expiry <= time.time())
@@ -3039,9 +3037,25 @@ def connected_client(
                         f"SELECT session,user_id FROM {account_table('vinted_buyer')} WHERE id=1"
                     ).fetchone()
                     if (current and current[0] == expected_sealed and current[1] == expected_user):
-                        from vinted_session_worker import first_recovery_retry
+                        from vinted_session_worker import (
+                            _ambiguous_renewal_failure,
+                            can_renew_saved_access,
+                            first_recovery_retry,
+                        )
                         exc.session_fingerprint = hashlib.sha256(expected_sealed).hexdigest()
-                        exc.first_recovery_retry = first_recovery_retry(
+                        exc.access_probe_only = not allow_refresh and identity_rejected
+                        ambiguous = _ambiguous_renewal_failure(exc)
+                        temporary = exc.reason in {"network", "rate_limited"} or (
+                            type(exc.status) is int and exc.status >= 500
+                        )
+                        exc.awaiting_saved_renewal = bool(
+                            identity_rejected and (exc.access_probe_only or temporary or ambiguous)
+                            and can_renew_saved_access(
+                                conn, saved, exc.session_fingerprint, failure_checked_at,
+                                ambiguous=ambiguous and not exc.retry_after,
+                            )
+                        )
+                        exc.first_recovery_retry = exc.awaiting_saved_renewal and first_recovery_retry(
                             conn, exc, exc.session_fingerprint, failure_checked_at
                         )
             except (sqlite3.Error, OSError):

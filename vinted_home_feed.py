@@ -468,16 +468,26 @@ def _visible_home_links(tree, seen):
         }
 
 
+def signed_out_navigation(links):
+    return any(urlsplit(href).path.startswith(("/member/signup", "/member/login")) for href in links)
+
+
+def has_signin_navigation(body):
+    # Most pages contain neither route. Parse the DOM only on a possible
+    # sign-in link; an auth URL in a script or listing description is not evidence.
+    if "/member/signup" not in body and "/member/login" not in body:
+        return False
+    tree = _tree(body)
+    return tree is not None and signed_out_navigation(tree.xpath('//header//a/@href | //*[@role="banner"]//a/@href'))
+
+
 def parse_home(body):
     """Return only visible Home feed cards with a valid UK item URL and GBP price."""
     tree = _tree(body)
     if tree is None:
         return {"items": [], "reason": "invalid_document"}
     navigation = tree.xpath('//header//a/@href | //*[@role="banner"]//a/@href')
-    if any(
-        urlsplit(href).path.startswith(("/member/signup", "/member/login"))
-        for href in navigation
-    ):
+    if signed_out_navigation(navigation):
         return {"items": [], "reason": "home_not_authenticated", "authenticated": False}
     if not any(
         href.startswith("/inbox")

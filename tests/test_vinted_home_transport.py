@@ -41,6 +41,18 @@ class HomeTransportTests(unittest.TestCase):
         client.solve_challenge.assert_not_called()
         client.request.assert_not_called()
 
+    def test_signed_out_header_never_replaces_the_saved_session(self):
+        client = self.client(b'<header><a href="/member/login">Log in</a></header>')
+        with self.assertRaises(BuyerError) as failure:
+            self.read(client)
+        self.assertEqual(failure.exception.reason, "source_unavailable")
+        client.update_tokens.assert_not_called()
+        client.persist_session.assert_not_called()
+
+        client = self.client(b'<header><a href="/inbox">Inbox</a></header><main><a href="/member/login">Example</a></main>')
+        self.read(client)
+        client.persist_session.assert_called_once()
+
     def test_home_reader_reuses_only_recent_verified_seller_connections(self):
         clock = Mock(return_value=1000)
         first = self.client()

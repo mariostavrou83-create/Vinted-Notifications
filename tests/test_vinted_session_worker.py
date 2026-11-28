@@ -416,10 +416,14 @@ class MaintenanceTests(buying_tests.SessionRotationFixture, unittest.TestCase):
         self.assertEqual(self.run_cycle(self.now + 59), "cooldown")
         with patch.object(worker, "due", return_value=False):
             self.assertEqual(self.run_cycle(self.now + 60), "cooldown")
-        self.assertEqual(buyer.settings()["connection_health"]["state"], "reconnect_required")
+        self.assertEqual(buyer.settings()["connection_health"]["state"], "recovering")
         self.assertEqual(self.maintenance()["retry_at"], self.now + 960)
+        self.assertEqual(self.run_cycle(self.now + 960), "cooldown")
+        self.assertEqual(buyer.settings()["connection_health"]["state"], "recovering")
+        self.assertEqual(self.run_cycle(self.now + 1860), "cooldown")
+        self.assertEqual(buyer.settings()["connection_health"]["state"], "reconnect_required")
         self.renew_status = 200
-        self.assertEqual(self.run_cycle(self.now + 960), "verified")
+        self.assertEqual(self.run_cycle(self.now + 2760), "verified")
 
     def test_pending_buyer_recovers_when_expiry_would_otherwise_skip_renewal(self):
         self.seed_separate_buyer()
@@ -787,8 +791,9 @@ class MaintenanceTests(buying_tests.SessionRotationFixture, unittest.TestCase):
             conn.execute("UPDATE vinted_buyer SET session=?", (buyer.encrypt(saved),))
         events = []
 
-        async def thread_call(function):
+        async def thread_call(function, **kwargs):
             if function is worker.maintain_connection:
+                self.assertEqual(kwargs, {"wait_seconds": worker.MAINTENANCE_LOCK_WAIT})
                 events.append(self.run_cycle())
             else:
                 self.assertIs(function, worker.check_account_health)
@@ -818,7 +823,7 @@ class MaintenanceTests(buying_tests.SessionRotationFixture, unittest.TestCase):
     def test_unexpected_tick_failure_does_not_stop_the_background_worker(self):
         calls = []
 
-        async def thread_call(function):
+        async def thread_call(function, **kwargs):
             calls.append(function)
             if len(calls) == 1:
                 raise RuntimeError("private-error")
@@ -941,6 +946,102 @@ class MaintenanceTests(buying_tests.SessionRotationFixture, unittest.TestCase):
             )
         self.assertEqual(self.maintenance_state(), before)
         self.assertEqual(self.calls, [])
+
+    def assert_access_probe_recovers(self, role):
+        from finder_connections import gate
+        from vinted_accounts import account_scope, account_table, preserve_seller
+        from vinted_connection_notices import warning_level
+
+        with closing(search_settings.connection()) as conn, conn:
+            preserve_seller(conn)
+            other = "seller" if role == "buyer" else "buyer"
+            conn.execute(f"UPDATE vinted_{other} SET user_id='100' WHERE id=1")
+            conn.execute(f"UPDATE vinted_{role} SET verified_at=? WHERE id=1", (self.now - 10,))
+        self.expire_original_identity()
+        controls = self.controls()
+        with account_scope(role), closing(search_settings.connection()) as conn:
+            def notice():
+                return dict(conn.execute(f"SELECT * FROM {account_table('vinted_connection_notice')}").fetchone())
+
+            with self.assertRaises(buyer.BuyerError):
+                self.foreground_connection(allow_refresh=False, solve_challenges=False)
+            self.assertEqual(self.calls, [("GET", "/api/v2/users/current")])
+            self.assertIn(role, gate(conn)[0])
+            self.assertEqual(buyer.settings()["connection_health"]["state"], "recovering")
+            self.renew_status = 400
+            self.assertEqual(self.run_cycle(self.now + 1), "cooldown")
+            self.assertEqual((notice()["stage"], warning_level(notice(), self.now + 1)), ("renewal", 1))
+            with self.assertRaises(buyer.BuyerError):
+                self.foreground_connection(self.now + 10, allow_refresh=False, solve_challenges=False)
+            self.assertEqual((notice()["stage"], notice()["checked"]), ("renewal", self.now + 1))
+            self.assertEqual(self.run_cycle(self.now + 60), "cooldown")
+            self.renew_status = 200
+            self.assertEqual(self.run_cycle(self.now + 61), "verified")
+            self.assertEqual(buyer.settings()["connection_health"]["state"], "verified")
+            self.assertNotIn(role, gate(conn)[0])
+        self.assertEqual(self.controls(), controls)
+        self.assertEqual(self.calls.count(("POST", "/web/api/auth/refresh")), 2)
+
+    def test_buyer_home_read_waits_for_ordinary_renewal(self):
+        self.assert_access_probe_recovers("buyer")
+
+    def test_seller_home_read_waits_for_ordinary_renewal(self):
+        self.assert_access_probe_recovers("seller")
+
+    def test_background_wait_yields_to_an_owner_and_does_not_register_as_a_purchase(self):
+        from vinted_buyer_priority import purchase_waiter, purchase_waiting
+        with buyer.exclusive(wait_seconds=worker.MAINTENANCE_LOCK_WAIT, background=True):
+            self.assertFalse(purchase_waiting())
+        with purchase_waiter():
+            self.assertEqual(worker.maintain_connection(wait_seconds=worker.MAINTENANCE_LOCK_WAIT), "busy")
+        self.assertFalse(self.calls)
+
+    def test_seller_proactive_refusal_keeps_verified_identity_and_its_own_probe(self):
+        from vinted_accounts import account_key, account_scope, preserve_seller
+        with closing(search_settings.connection()) as conn, conn:
+            preserve_seller(conn)
+        self.renew_status = 400
+        with account_scope("seller"), closing(search_settings.connection()) as conn:
+            self.assertEqual(self.run_cycle(), "cooldown")
+            self.assertEqual(buyer.settings()["connection_health"]["state"], "verified")
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM parameters WHERE key=?",
+                                              (account_key(worker.PROBE_RESERVATION_KEY),)).fetchone())
+            self.assertIsNone(conn.execute("SELECT 1 FROM parameters WHERE key=?",
+                                           (worker.PROBE_RESERVATION_KEY,)).fetchone())
+
+    def test_terminal_refusal_survives_unrelated_cookie_changes(self):
+        from vinted_connection_notices import record_failure
+
+        self.seed_separate_buyer()
+        old_hash = self.seed_backoff(blocked=True)
+        row, saved = self.saved()
+        record_failure(buyer.BuyerError("Rejected", 401, reason="refresh_rejected", stage="renewal"), old_hash)
+        client = buyer.Client(saved)
+        try:
+            client.bind_verified_session(row["user_id"], row["session"], saved)
+            client.session.cookies.set("offline_preference", "1", domain="www.vinted.co.uk", path="/")
+            client.persist_session()
+        finally:
+            client.session.close()
+        new_hash = hashlib.sha256(self.saved()[0]["session"]).hexdigest()
+        self.assertNotEqual(old_hash, new_hash)
+        self.assertEqual(self.maintenance()["session_fingerprint"], new_hash)
+        with closing(search_settings.connection()) as conn:
+            self.assertEqual(conn.execute("SELECT session_fingerprint FROM vinted_connection_notice").fetchone()[0], new_hash)
+        self.assertEqual(self.run_cycle(self.now + 1000), "blocked")
+        self.assertFalse(self.calls)
+
+    def test_accepted_rotations_survive_three_days_with_no_new_login(self):
+        self.seed_separate_buyer()
+        controls = self.controls()
+        for half_hour in range(145):
+            at = self.now + half_hour * 1800
+            self.new_access = token(at + 3600, f"access-{half_hour}")
+            self.new_refresh = token(at + 7 * 86400, f"refresh-{half_hour}")
+            self.assertEqual(self.run_cycle(at), "verified")
+            self.assertEqual(self.saved()[1]["cookies"]["refresh_token_web"], self.new_refresh)
+        self.assertEqual(self.calls.count(("POST", "/web/api/auth/refresh")), 145)
+        self.assertEqual(self.controls(), controls)
 
     def test_rotations_use_latest_saved_tokens_over_simulated_hour(self):
         self.assertEqual(self.run_cycle(), "verified")
