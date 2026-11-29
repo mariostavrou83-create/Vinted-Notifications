@@ -115,8 +115,10 @@ def connection_available():
 
 
 def _callback_result(status, username=None):
-    if getattr(g, "reconnect_from_telegram", False):
-        return render_template("telegram_reconnect.html", outcome=status, username=username)
+    telegram_mode = getattr(g, "telegram_link_mode", None)
+    if telegram_mode:
+        return render_template("telegram_reconnect.html", outcome=status, username=username,
+                               renewal=telegram_mode == "reconnect")
     target = "/setup?connection=" + status + "#vinted" if current_app.config.get("MULTIPLE_ACCOUNTS") else "/?connection=" + status + "#preferences"
     response = redirect(target, code=303)
     response.headers["Cache-Control"] = "no-store"
@@ -184,9 +186,11 @@ def start_authorization(user_id, expected, renew, *, telegram_chat=None, receipt
                 or _origin(address) != _trusted_auth_origin()):
             raise ValueError("Unexpected authorization destination")
     except (PartnerError, ValueError):
-        conn.execute("DELETE FROM pilot_link_attempt WHERE user_id=? AND state_hash=?",
-                     (user_id, _state_hash(state)))
-        conn.commit()
+        with transaction(conn):
+            removed = conn.execute("DELETE FROM pilot_link_attempt WHERE user_id=? AND state_hash=?",
+                                   (user_id, _state_hash(state)))
+            if removed.rowcount and receipt is not None:
+                conn.execute("DELETE FROM telegram_reconnect_uses WHERE receipt=?", (receipt,))
         return jsonify(error="Finder couldn’t open Vinted sign-in. Try again in a moment."), 502
     if telegram_chat is not None:
         return jsonify(authorization_url=address, username=expected)
@@ -244,7 +248,7 @@ def register_connection(app):
         conn.execute("BEGIN IMMEDIATE")
         attempt = conn.execute("SELECT * FROM pilot_link_attempt WHERE state_hash=?", (digest,)).fetchone()
         if attempt and attempt["telegram_chat"] is not None:
-            g.reconnect_from_telegram = True
+            g.telegram_link_mode = "reconnect" if attempt["renewal_ref"] else "connect"
             owner = conn.execute("SELECT 1 FROM pilot_chats WHERE user_id=? AND chat_id=?",
                                  (attempt["user_id"], attempt["telegram_chat"])).fetchone()
             require_browser = not attempt["renewal_ref"] or attempt["browser_bound"]

@@ -1,4 +1,4 @@
-"""Renew only the Vinted account already bound to a verified private Telegram chat."""
+"""Connect or renew a buyer account from its verified private Telegram chat."""
 import hashlib
 import hmac
 import json
@@ -70,7 +70,6 @@ def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
                     "and press Start, or copy the one-time message from Finder and send it here.")
 
     setup_button = {"text": "Open Vinted setup", "url": origin + "/setup/vinted"}
-    browser_button = None
     if not connection.connection_available():
         message = "Your private Telegram chat is connected. Vinted sign-in is unavailable in Finder. You can choose your Home filters now."
     elif row["revoke_pending"]:
@@ -80,23 +79,17 @@ def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
                    "Finder will show its Vinted username when you’re connected.")
         if has_url:
             setup_button = {"text": "Connect Vinted", "url": origin + "/connect/from-chat/" + first_link(row["user_id"], chat_id)}
-    elif welcome and not row["expired"]:
-        message = (f"Your private Telegram chat is connected. Finder uses @{row['username']} for Home alerts and AutoBuy. "
-                   "If Vinted signs you out, send /reconnect here.")
     else:
-        message = (f"Sign in again as @{row['username']}. " +
-                   ("Your Home alerts and AutoBuy are paused. " if row["expired"] else "") +
-                   "Tap Reconnect Vinted, then Sign in to Vinted. If the button doesn’t open, tap Open in browser.")
-        if not has_url:
-            return dict(response, text=f"Open Set up Finder on your phone or computer and reconnect @{row['username']} in step 2.")
-        setup_button = {"text": "Reconnect Vinted", "web_app": {"url": origin + "/connect/telegram"}}
+        if welcome and not row["expired"]:
+            message = (f"Your private Telegram chat is connected. Finder uses @{row['username']} for Home alerts and AutoBuy. "
+                       "If Vinted signs you out, tap Reconnect Vinted here.")
+        else:
+            message = (f"Tap Reconnect Vinted and sign in again as @{row['username']}. " +
+                       ("Your Home alerts and AutoBuy are paused until you sign in again." if row["expired"] else "")).strip()
         ticket = first_link(row["user_id"], chat_id, revision=row["revision"])
-        browser_button = {"text": "Open in browser", "url": origin + "/connect/from-chat/" + ticket}
+        setup_button = {"text": "Reconnect Vinted", "url": origin + "/connect/from-chat/" + ticket}
     if has_url:
-        buttons = [[setup_button]]
-        if browser_button:
-            buttons.append([browser_button])
-        response["reply_markup"] = {"inline_keyboard": buttons}
+        response["reply_markup"] = {"inline_keyboard": [[setup_button]]}
     return dict(response, text=message)
 
 
@@ -154,14 +147,15 @@ def register(app):
             return render_template("telegram_first.html", state="wrong", username=g.user["username"], csrf=csrf), 403
         if not connection.connection_available():
             return render_template("telegram_first.html", state="unavailable"), 503
+        page = {"username": g.user["username"], "vinted_username": vinted_username, "csrf": csrf}
         if request.method == "GET":
-            return render_template("telegram_first.html", state="ready", username=g.user["username"],
-                                   vinted_username=vinted_username, csrf=csrf)
+            return render_template("telegram_first.html", state="ready", **page)
         receipt = hashlib.sha256(ticket.encode()).hexdigest()
         result = current_app.make_response(connection.start_authorization(
             uid, vinted_username or "", revision is not None, telegram_chat=chat, receipt=receipt, expected_revision=revision))
         if result.status_code != 200:
-            return render_template("telegram_first.html", state="failed", detail=result.get_json()["error"]), result.status_code
+            state = "ready" if result.status_code == 502 else "failed"
+            return render_template("telegram_first.html", state=state, detail=result.get_json()["error"], **page), result.status_code
         session.pop("first_chat_link", None)
         return redirect(result.get_json()["authorization_url"], code=303)
 

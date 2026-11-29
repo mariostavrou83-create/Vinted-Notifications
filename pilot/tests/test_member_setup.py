@@ -75,7 +75,8 @@ class MemberSetupTests(unittest.TestCase):
         expired = chat("/reconnect")
         self.assertIn("Home alerts and AutoBuy are paused", expired["text"])
         self.assertIn("@vinted-buyer", expired["text"])
-        self.assertIn("web_app", expired["reply_markup"]["inline_keyboard"][0][0])
+        self.assertTrue(expired["reply_markup"]["inline_keyboard"][0][0]["url"].startswith(
+            "https://finder.example/connect/from-chat/"))
         self.assertNotIn("@vinted-buyer", chat("/reconnect", cid=102)["text"])
         steps = phone.get("/setup/steps").text
         self.assertIn("Reconnect your Vinted account", steps)
@@ -83,7 +84,7 @@ class MemberSetupTests(unittest.TestCase):
         self.assertIn('data-renew="yes"', steps)
         self.app.config["FINDER_PARTNER_TOKEN"] = ""
         self.assertIn("sign-in is unavailable", chat("/reconnect")["text"])
-        self.assertNotIn("web_app", chat("/reconnect")["reply_markup"]["inline_keyboard"][0][0])
+        self.assertEqual(chat("/reconnect")["reply_markup"]["inline_keyboard"][0][0]["text"], "Open Vinted setup")
         self.assertNotIn("data-setup-connect", phone.get("/setup/steps").text)
 
     def test_each_private_chat_can_connect_its_own_account_from_a_shared_browser(self):
@@ -162,8 +163,8 @@ class MemberSetupTests(unittest.TestCase):
         reply = flow.telegram_update(self.db, {"message":{"text":"/reconnect",
             "chat":{"id":101,"type":"private"},"from":{"id":101}}})
         buttons = reply["reply_markup"]["inline_keyboard"]
-        self.assertEqual([r[0]["text"] for r in buttons], ["Reconnect Vinted", "Open in browser"])
-        address = urlsplit(buttons[1][0]["url"]).path
+        self.assertEqual([r[0]["text"] for r in buttons], ["Reconnect Vinted"])
+        address = urlsplit(buttons[0][0]["url"]).path
         other = self.app.test_client()
         with other.session_transaction() as session:
             session.update(user_id=2, csrf_token="other")
@@ -183,6 +184,30 @@ class MemberSetupTests(unittest.TestCase):
         self.assertEqual([tuple(r) for r in self.db.execute(
             "SELECT b.account_ref,h.expired FROM pilot_buyer_link b JOIN account_health h USING(user_id) ORDER BY b.user_id")],
             [("buyerref",0),("ref2",0)])
+
+    def test_temporary_provider_error_allows_retrying_the_same_private_chat_link(self):
+        self.db.execute("INSERT INTO pilot_chats VALUES(1,101)")
+        reply = flow.telegram_update(self.db, {"message": {"text": "/connect",
+            "chat": {"id": 101, "type": "private"}, "from": {"id": 101}}})
+        link = urlsplit(reply["reply_markup"]["inline_keyboard"][0][0]["url"]).path
+        self.member.get(link)
+        path = "/connect/from-chat"
+        with patch("pilot.connection.partner_request", side_effect=[
+            PartnerError("fixture timeout"), {"authorization_url": "https://source.example/authorize"}
+        ]) as provider:
+            failed = self.member.post(path, data={"csrf_token": "csrf"})
+            self.assertEqual(failed.status_code, 502)
+            self.assertIn('role="alert"', failed.text)
+            self.assertIn("Continue to Vinted", failed.text)
+            self.assertEqual(self.member.post(path, data={"csrf_token": "csrf"}).status_code, 303)
+            self.member.get(link)
+            self.assertEqual(self.member.post(path, data={"csrf_token": "csrf"}).status_code, 409)
+            self.assertEqual(provider.call_count, 2)
+        state = provider.call_args.args[2]["state"]
+        cancelled = self.member.get("/connect/vinted/callback", query_string={"state": state, "error": "access_denied"})
+        self.assertIn("/connect</strong>", cancelled.text)
+        self.assertIn("Connect Vinted</strong>", cancelled.text)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM pilot_buyer_link").fetchone())
 
     def test_first_chat_link_cannot_survive_a_changed_chat_during_exchange(self):
         self.db.execute("INSERT INTO pilot_chats VALUES(1,101)")

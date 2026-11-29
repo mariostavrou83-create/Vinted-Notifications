@@ -26,8 +26,7 @@
     {% if not setup.disconnect_pending %}
     <details class="setup-help"><summary>{{ 'How to reconnect from Telegram' if setup.expired else 'What if Vinted signs me out?' }}</summary>
       <p>Open your private Finder chat and tap <strong>Reconnect Vinted</strong> in the alert. If you can’t find it, send <strong>/reconnect</strong> in that chat.</p>
-      {% if setup.vinted_username %}<p>If Telegram won’t open the sign-in screen, tap <strong>Open in browser</strong> in the same message and sign in to your own Finder account.</p>{% endif %}
-      <p>Tap <strong>Sign in to Vinted</strong> and use {% if setup.vinted_username %}<strong>@{{ setup.vinted_username }}</strong>{% else %}the same Vinted account{% endif %}. When Finder says <strong>Vinted reconnected</strong>, you can close the page.</p>
+      <p>Sign in to Finder if prompted. Tap <strong>Continue to Vinted</strong> and use {% if setup.vinted_username %}<strong>@{{ setup.vinted_username }}</strong>{% else %}the same Vinted account{% endif %}. When Finder says <strong>Vinted reconnected</strong>, you can return to Telegram.</p>
       {% if setup.steps.vinted %}<p>To sign in again here, use the button below.</p>
       <button class="button secondary" type="button" data-setup-connect data-renew="yes">Reconnect Vinted</button>{% endif %}
     </details>

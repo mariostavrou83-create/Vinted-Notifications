@@ -669,7 +669,8 @@ def telegram_update(conn, update):
             from .telegram_reconnect import private_reply
             parts = command.split()
             if len(parts) != 2 or parts[0] != "/start":
-                return private_reply(conn, chat_id, welcome=command != "/reconnect")
+                action = parts[0].partition("@")[0] if parts else ""
+                return private_reply(conn, chat_id, welcome=action not in {"/connect", "/reconnect"})
         message = pair_chat(conn, command, chat_id)
         if managed and message == "Your private Finder alerts are connected.":
             return private_reply(conn, chat_id, welcome=True)

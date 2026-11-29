@@ -6,6 +6,7 @@
 {% if state == 'ready' %}
 <h1>{{ 'Reconnect your Vinted account' if vinted_username else 'Connect your Vinted account' }}</h1>
 <p>You’re signed into Finder as <strong>{{ username }}</strong>. {% if vinted_username %}Sign in to Vinted again as <strong>@{{ vinted_username }}</strong>.{% else %}Home alerts for the Vinted account you choose will go to your linked private Telegram chat.{% endif %}</p>
+{% if detail %}<p role="alert">{{ detail }}</p>{% endif %}
 <form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="button primary">Continue to Vinted</button></form>
 {% elif state == 'wrong' %}
 <h1>Switch Finder accounts</h1><p>This browser is signed in as <strong>{{ username }}</strong>. Sign in with the Finder account you linked to this Telegram chat.</p>
