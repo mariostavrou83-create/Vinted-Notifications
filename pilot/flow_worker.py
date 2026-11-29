@@ -214,15 +214,19 @@ def deliver(conn, now):
                 ORDER BY coalesce((SELECT last_at FROM hosted_deliveries WHERE chat_id=c.chat_id),0),a.id LIMIT 1"""
         row = conn.execute(
             """SELECT a.*,c.chat_id FROM pilot_alerts a JOIN pilot_chats c ON c.user_id=a.user_id
-                     WHERE delivery='new' AND deliver_after<=? AND ((?=0 AND a.origin IN ('public_search','browser_home','browser_search')) OR
+                     WHERE delivery='new' AND deliver_after<=? AND
+                       ((?=0 AND a.origin IN ('public_search','browser_home','browser_search')) OR
+                        (?=1 AND a.origin='browser_home' AND a.account_ref LIKE 'chrome-home:%') OR
                         (a.origin='connected' AND EXISTS (SELECT 1 FROM pilot_buyer_link b JOIN account_health h USING(user_id)
                           WHERE b.user_id=a.user_id AND b.account_ref=a.account_ref AND b.revoke_pending=0 AND h.expired=0)))""" + queue_order,
-            (now, int(managed), now - 1) if managed else (now, 0),
+            (now, 1, 1, now - 1) if managed else (now, 0, 0),
         ).fetchone()
         if not row:
             return False
         uid, aid = row["user_id"], row["id"]
         l = json.loads(row["listing"])
+        chrome_home = managed and row["origin"] == "browser_home"
+        from .chrome_home import active as chrome_home_active
         from .home_watch import active
         from .home_routes import routed_active
         from .catalog_watch import eligible
@@ -232,6 +236,7 @@ def deliver(conn, now):
             flow.quiet(prefs, now)
             or (managed and not flow.current_hosted_search(conn, uid, l))
             or (managed and row["source"] == "home" and not flow.home_matches(prefs, l))
+            or (chrome_home and not chrome_home_active(conn, uid, row["account_ref"], row["chat_id"], now))
             or (
                 row["origin"] == "browser_search"
                 and (
@@ -240,7 +245,7 @@ def deliver(conn, now):
                 )
             )
             or (
-                row["origin"] == "browser_home"
+                row["origin"] == "browser_home" and not managed
                 and (
                     not (routed_active(conn, uid, row["listing_id"], now)
                          if row["account_ref"] == "routed-home"
@@ -257,7 +262,7 @@ def deliver(conn, now):
             return True
         # Freeze the native purchase principal when this alert's button is issued.
         # A subsequently paired browser cannot inherit an existing alert's authority.
-        if row["origin"] in {"public_search", "browser_home", "browser_search"}:
+        if not managed and row["origin"] in {"public_search", "browser_home", "browser_search"}:
             bound = flow.native_button_binding(conn, row)
             conn.execute("UPDATE pilot_alerts SET native_binding=? WHERE id=?", (bound, aid))
             row = {**dict(row), "native_binding": bound}
@@ -266,7 +271,10 @@ def deliver(conn, now):
                          (row["chat_id"], now))
         conn.execute("UPDATE pilot_alerts SET delivery='sending',updated=? WHERE id=?", (int(now), aid))
     try:
-        if managed and not conn.execute("""SELECT 1 FROM pilot_alerts a JOIN hosted_members m USING(user_id)
+        if chrome_home and not chrome_home_active(conn, uid, row["account_ref"], row["chat_id"], time.time()):
+            conn.execute("UPDATE pilot_alerts SET delivery='expired' WHERE id=? AND delivery='sending'", (aid,))
+            return True
+        if managed and not chrome_home and not conn.execute("""SELECT 1 FROM pilot_alerts a JOIN hosted_members m USING(user_id)
                     JOIN pilot_chats c USING(user_id) JOIN pilot_buyer_link b USING(user_id)
                     JOIN account_health h USING(user_id)
                     WHERE a.id=? AND a.attempt_key=? AND a.delivery='sending' AND m.paused=0

@@ -215,9 +215,15 @@ def register(app):
         archive = io.BytesIO()
         with ZipFile(archive, "w", ZIP_DEFLATED) as packaged:
             packaged.writestr("finder-site.json", json.dumps({"origin": origin}))
-            for name in ("manifest.json", "popup.html", "popup.js"):
+            manifest = json.loads((directory / "manifest.json").read_text())
+            manifest["optional_host_permissions"] = [
+                origin + "/*", "https://www.vinted.co.uk/*", "https://vinted.co.uk/*"
+            ]
+            packaged.writestr("manifest.json", json.dumps(manifest))
+            for name in ("popup.html", "popup.js", "home-popup.js", "home-worker.js"):
                 packaged.write(directory / name, name)
-            packaged.write(directory.parent / "extension" / "profile.js", "profile.js")
+            for name in ("profile.js", "capture.js", "home-observer.js", "home-watcher.js"):
+                packaged.write(directory.parent / "extension" / name, name)
         archive.seek(0)
         return send_file(archive, mimetype="application/zip", as_attachment=True,
                          download_name="finder-vinted-chrome.zip")

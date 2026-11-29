@@ -51,6 +51,11 @@ def _item(raw, captured, now):
         val = raw.get(field)
         if isinstance(val, str) and 0 < len(val.strip()) <= 80:
             item[field] = val.strip()
+    path = raw.get("category_path")
+    if isinstance(path, list) and 0 < len(path) <= 8 and all(
+        isinstance(label, str) and 0 < len(label.strip()) <= 80 for label in path
+    ):
+        item["category_path"] = [label.strip() for label in path]
     return item
 
 

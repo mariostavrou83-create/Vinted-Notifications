@@ -5,14 +5,15 @@
     <p>Finder is still removing your old connection. Open <a href="#account">Connected accounts</a> and choose <strong>Finish disconnecting</strong>.</p>
     {% elif not services.vinted and not setup.vinted_username %}
     {% if setup.chrome_username %}
-    <p><strong>Chrome linked · @{{ setup.chrome_username }}</strong></p>
+    <p data-finder-chrome-home><strong>Chrome linked · @{{ setup.chrome_username }}</strong></p>
+    <p>Download or update the <a href="{{ url_for('chrome_download') }}">Finder Vinted extension</a>. Open it on this page and select <strong>Enable Home alerts</strong>. On Vinted Home, use <strong>Watch this Home tab</strong>.</p>
     <p>To sign in again, send <strong>/reconnect</strong> in your private Finder chat and open the link in desktop Chrome.</p>
     {% elif setup.telegram_linked %}
     <p>Send <strong>/connect</strong> in your private Finder chat and open <strong>Connect Vinted</strong> in desktop Chrome.</p>
     {% else %}
     <p>Link Telegram first, then use <strong>Connect Vinted</strong> from your private Finder chat in desktop Chrome.</p>
     {% endif %}
-    <p>Live alerts and AutoBuy require a hosted Vinted connection.</p>
+    <p>Keep your computer awake and Vinted Home visible for Chrome alerts. Hosted alerts and AutoBuy need a hosted Vinted connection.</p>
     {% elif not services.vinted %}
     <p><strong>Vinted sign-in is unavailable in Finder.</strong>
       {% if setup.expired %}You can reconnect @{{ setup.vinted_username }} here when sign-in is available again.

@@ -346,6 +346,9 @@ def status(conn, uid, now):
             check.update(message=common or "Waiting for this search’s first verified check.",last_checked_at=None)
         checks[str(row["id"])] = check
     home_check = source(home, HOME_SECONDS)
+    if not acct or not connection.connection_available():
+        from .chrome_home import home_status
+        home_check = home_status(conn, uid, now) or home_check
     if not common and acct and acct["home_retry_at"] > now:
         home_check["message"] = "The provider requested a pause for your Home."
     return {"home": home_check, "searches": checks}

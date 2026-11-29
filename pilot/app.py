@@ -74,11 +74,12 @@ def create_app(config=None):
             public_feed.init_app(app)
         board_changes.init_board_changes(app)
         if app.config["MULTIPLE_ACCOUNTS"]:
-            from . import hosted_feeds, telegram_reconnect
+            from . import chrome_home, hosted_feeds, telegram_reconnect
             conn.execute(admin.SCHEMA)
             buyer_access.init(conn)
             hosted_feeds.init(conn)
             telegram_reconnect.register(app)
+            chrome_home.register(app)
 
     @app.cli.command("invite")
     def invite_command():
@@ -94,6 +95,8 @@ def create_app(config=None):
 
     from .home_companion import DEVICE_ENDPOINTS as companion_endpoints
     device_endpoints = native_order.DEVICE_ENDPOINTS | companion_endpoints
+    if app.config["MULTIPLE_ACCOUNTS"]:
+        device_endpoints |= chrome_home.DEVICE_ENDPOINTS
     public = {"static", "login", "signup", "health", "buyer_extension_install", "download_buyer_extension", "pilot_telegram_webhook"} | device_endpoints
     if app.config["MULTIPLE_ACCOUNTS"]:
         public |= {"telegram_reconnect_page", "telegram_reconnect_start", "open_first_chat_link", "connection_callback","admin_login","admin_activate"}

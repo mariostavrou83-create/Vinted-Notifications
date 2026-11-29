@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Finder Vinted connection",
-  "version": "1.0.0",
-  "description": "Connect the Vinted UK account open in Chrome to your private Finder chat.",
+  "version": "1.1.0",
+  "description": "Connect your Vinted UK account and watch the Home listings visible in Chrome.",
   "permissions": ["activeTab", "scripting", "storage"],
   "action": {
     "default_title": "Connect Vinted to Finder",
     "default_popup": "popup.html"
   },
-  "minimum_chrome_version": "120"
+  "minimum_chrome_version": "120",
+  "background": {"service_worker": "home-worker.js"}
 }

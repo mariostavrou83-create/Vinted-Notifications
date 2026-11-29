@@ -3,6 +3,9 @@
 // Worker-side. Only a paired browser may send captures. Vinted pages never
 // receive the Finder device credential.
 (() => {
+  const privateHome = globalThis.finderPrivateHome === true;
+  const homeWatchPath = privateHome ? "/connect/chrome/home/watch" : "/api/native/home-watch";
+  const homeItemsPath = privateHome ? "/connect/chrome/home/items" : "/api/native/home";
   const homeKey="finderHomeWatch", searchIndex="finderSearchTabs", detailKey="finderInspectionTab";
   const searchKey=id=>"finderCatalogueWatch"+id;
   const keyOf=s=>s.url?searchKey(s.tabId):homeKey;
@@ -61,8 +64,8 @@
     }catch{/* The selected document may already have closed. */}
     const p=await localState();
     if(samePair(state,p)){
-      try{await api(p.origin,state.url?"/api/native/search-watch":"/api/native/home-watch",p.token,
-        {username:p.vinted_username,enabled:false,...(state.url?{url:state.url,watch_id:state.watchId}:{})});}
+      try{await api(p.origin,state.url?"/api/native/search-watch":homeWatchPath,p.token,
+        {username:p.vinted_username,enabled:false,...(state.url?{url:state.url,watch_id:state.watchId}:privateHome?{watch_id:state.watchId}:{})});}
       catch{/* Once local consent is removed the worker cannot submit another capture. */}
     }
   }
@@ -92,18 +95,19 @@
     if(!await isPaired(p))return {ok:false,error:"Your paired account changed. Check your pairing."};
     let consent;
     try{
-      consent=await api(p.origin,catalogue?"/api/native/search-watch":"/api/native/home-watch",p.token,
+      consent=await api(p.origin,catalogue?"/api/native/search-watch":homeWatchPath,p.token,
         {username:p.vinted_username,enabled:true,...(catalogue?{url:tab.url}:{})});
     }catch{return {ok:false,error:catalogue?"Save this exact Vinted catalogue in your Finder dashboard and enable its alerts before watching it.":"Finder could not enable these alerts. Check your device pairing."};}
-    if(catalogue && (!consent || typeof consent.watch_id!=="string" || !consent.watch_id))
-      return {ok:false,error:"Finder did not confirm this saved search."};
-    const state={watchId:catalogue?consent.watch_id:null,runId:crypto.randomUUID(),tabId:tab.id,documentId:loaded.documentId,
+    if((catalogue || privateHome) && (!consent || typeof consent.watch_id!=="string" || !consent.watch_id))
+      return {ok:false,error:"Finder did not confirm this watch."};
+    const state={watchId:catalogue||privateHome?consent.watch_id:null,runId:crypto.randomUUID(),tabId:tab.id,documentId:loaded.documentId,
       username:p.vinted_username,origin:p.origin,pilot:p.pilot_username,accepted:0,allowDetails,showNew,detailTab:null,url:catalogue?tab.url:null};
     await save(state);
     if(catalogue)await chrome.storage.session.set({[searchIndex]:[...await list(),tab.id]});
     try{
       const [enabled]=await chrome.scripting.executeScript({target,
-        func:(name,id,detail,url,show)=>beginFinderHomeObserver(name,id,detail,url,show),args:[state.username,state.runId,allowDetails,state.url,state.showNew]});
+        func:(name,id,detail,url,show,heartbeat)=>beginFinderHomeObserver(name,id,detail,url,show,heartbeat),
+        args:[state.username,state.runId,allowDetails,state.url,state.showNew,privateHome]});
       if(!enabled.result)throw new Error();
       if(remember && !catalogue)await chrome.storage.local.set({[resumeKey]:{
         origin:state.origin,pilot:state.pilot,username:state.username
@@ -121,9 +125,13 @@
     }catch{return false;}
   }
   async function submit(s,p,items,extra={}){
-    const res=await fetch(p.origin+(s.url?"/api/native/search-items":"/api/native/home"),{method:"POST",redirect:"error",cache:"no-store",
+    if(privateHome){
+      const fields=["id","listing_url","title","price_pence","currency","listed_at","age_text","category","category_path","size"];
+      items=items.map(item=>Object.fromEntries(fields.filter(key=>Object.hasOwn(item,key)).map(key=>[key,item[key]])));
+    }
+    const res=await fetch(p.origin+(s.url?"/api/native/search-items":homeItemsPath),{method:"POST",redirect:"error",cache:"no-store",
       credentials:"omit",headers:{"Content-Type":"application/json",Authorization:"Bearer "+p.token},
-      body:JSON.stringify({username:s.username,items,...(s.url?{url:s.url,watch_id:s.watchId,...extra}:{})}),signal:AbortSignal.timeout(10000)});
+      body:JSON.stringify({username:s.username,items,...(s.url?{url:s.url,watch_id:s.watchId,...extra}:privateHome?{watch_id:s.watchId}:{})}),signal:AbortSignal.timeout(10000)});
     if([401,403,409].includes(res.status)){await disable(s);return {stop:true};}
     if(!res.ok)return {ok:false};
     const result=await res.json();
@@ -213,6 +221,7 @@
   }
   async function handle(msg,sender) {
     const catalogue=msg.type.startsWith("finder-search-");
+    if(privateHome && catalogue)return {stop:true};
     const action=msg.type.slice(catalogue?"finder-search-".length:"finder-home-".length);
     if(sender.url===chrome.runtime.getURL("popup.html") && !sender.tab){
       if(action==="start")return start(msg.allowDetails===true,catalogue,catalogue&&msg.showNew===true,!catalogue&&msg.remember===true);
@@ -243,7 +252,7 @@
       !sourceMatches(s,sender.url) || s.runId!==msg.runId)return {stop:true};
     if(action==="ended"){await disable(s);return {ok:true};}
     if(msg.username!==s.username || !["detail","items",...(catalogue?["baseline","new-results"]:[])].includes(action))return {stop:true};
-    if(action==="items" && (!Array.isArray(msg.items)||(!catalogue&&!msg.items.length)||msg.items.length>12))return {stop:true};
+    if(action==="items" && (!Array.isArray(msg.items)||(!catalogue&&!privateHome&&!msg.items.length)||msg.items.length>12))return {stop:true};
     const p=await localState();
     if(!samePair(s,p)){await disable(s);return {stop:true};}
     if(!await verifyHome(s,p)){

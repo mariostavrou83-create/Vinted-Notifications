@@ -53,7 +53,8 @@ def buyers(db, available):
         (SELECT count(*) FROM searches s WHERE s.user_id=u.id AND enabled=1) AS active_searches,
         (SELECT last_ok FROM pilot_sources ps WHERE ps.user_id=u.id AND source='home') AS last_home,
         (SELECT max(sent_at) FROM pilot_alerts a WHERE a.user_id=u.id AND delivery='sent'
-            AND origin='connected' AND message_id IS NOT NULL) AS last_sent
+            AND (origin='connected' OR (origin='browser_home' AND account_ref LIKE 'chrome-home:%'))
+            AND message_id IS NOT NULL) AS last_sent
         FROM users u JOIN hosted_members m ON m.user_id=u.id ORDER BY username COLLATE NOCASE""")
     def stamp(timestamp):
         return datetime.fromtimestamp(timestamp, ZoneInfo("Europe/London")).strftime("%d %b, %H:%M:%S") if timestamp else "None recorded"

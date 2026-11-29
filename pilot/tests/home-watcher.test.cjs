@@ -4,7 +4,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,"../extension/home-watcher.js"),"utf8");
-function harness(){
+function harness(privateHome=false){
   const origin="https://pilot.example";
   const pair={origin,pilot_username:"tester",vinted_username:"buyer",token:"fixture-device-only"};
   const values={},posted=[];
@@ -25,9 +25,9 @@ function harness(){
       return [{result:true}];
     }}
   };
-  const globals={chrome,URL,crypto,AbortSignal,localState:async()=>pair,isPaired:async()=>true,
-    api:async(o,path,token,body)=>{assert.equal(o,origin);assert.equal(token,pair.token);posted.push([path,body]);},
-    fetch:async(u,opts)=>{assert.equal(u,origin+"/api/native/home");assert.equal(opts.headers.Authorization,"Bearer "+pair.token);
+  const globals={chrome,URL,crypto,AbortSignal,finderPrivateHome:privateHome,localState:async()=>pair,isPaired:async()=>true,
+    api:async(o,path,token,body)=>{assert.equal(o,origin);assert.equal(token,pair.token);posted.push([path,body]);return {watch_id:"fixture-watch"};},
+    fetch:async(u,opts)=>{assert.equal(u,origin+(privateHome?"/connect/chrome/home/items":"/api/native/home"));assert.equal(opts.headers.Authorization,"Bearer "+pair.token);
       assert.equal(opts.credentials,"omit");posted.push(["home",JSON.parse(opts.body)]);return {ok:true,status:200,json:async()=>({accepted:1})};}
   };
   vm.createContext(globals);vm.runInContext(source,globals);
@@ -53,6 +53,21 @@ test("requires deliberate popup, device binding, exact document and matching acc
  assert.equal((await h.send(h.homeItems(),h.page)).stop,true);
  assert.equal(h.posted.at(-1)[1].enabled,false);
  assert.equal((await h.send({type:"finder-home-state"})).watching,false);
+});
+test("private Home reports with its watch ID and sends only the required listing details",async()=>{
+ const h=harness(true);
+ assert.equal((await h.send({type:"finder-home-start"})).ok,true);
+ assert.equal(h.posted[0][0],"/connect/chrome/home/watch");
+ const batch=h.homeItems();
+ batch.items=[{id:"3",title:"Fixture",size:"UK 10",description:"unneeded",seller_id:"777"}];
+ assert.equal((await h.send(batch,h.page)).ok,true);
+ assert.deepEqual(h.posted[1],["home",{username:"buyer",watch_id:"fixture-watch",items:[{id:"3",title:"Fixture",size:"UK 10"}]}]);
+ assert.equal((await h.send({...batch,items:[]},h.page)).ok,true);
+ assert.equal((await h.send({type:"finder-search-start"})).stop,true);
+ await h.send({type:"finder-home-stop"});
+ assert.equal(h.posted.at(-1)[0],"/connect/chrome/home/watch");
+ assert.equal(h.posted.at(-1)[1].enabled,false);
+ assert.equal(h.posted.at(-1)[1].watch_id,"fixture-watch");
 });
 test("foreign site and unconfirmed username cannot enable Home",async()=>{
  const h=harness();h.tab.url="https://other.example/";

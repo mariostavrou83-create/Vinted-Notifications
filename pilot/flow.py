@@ -65,10 +65,12 @@ def alerts_for_user(conn, user_id):
     search_names = dict(conn.execute("SELECT id,name FROM searches WHERE user_id=?", (user_id,)))
     managed = current_app.config.get("MULTIPLE_ACCOUNTS")
     if managed:
+        from .chrome_home import ACCOUNT_PREFIX
         from .connection import linked_account
         account = linked_account(conn, user_id)
     for r in rows:
-        if managed and (r["origin"] != "connected" or r["account_ref"] != account):
+        if managed and not ((r["origin"] == "connected" and r["account_ref"] == account) or
+                            (r["origin"] == "browser_home" and r["account_ref"].startswith(ACCOUNT_PREFIX))):
             continue
         l = json.loads(r["listing"])
         if r["source"] == "search" and not l.get("search_name") and type(l.get("search_id")) is int:
@@ -194,7 +196,11 @@ def record_manual_home_listing(conn, uid, item, settings, now):
 
 def record_watched_home(conn, uid, binding, item, settings, now):
     """Called in the same write transaction that authenticated this observation."""
-    return _record(conn, uid, "home:" + binding, item, "home", settings, now, "browser_home")
+    prefix = "home:"
+    if current_app.config.get("MULTIPLE_ACCOUNTS"):
+        from .chrome_home import ACCOUNT_PREFIX
+        prefix = ACCOUNT_PREFIX
+    return _record(conn, uid, prefix + binding, item, "home", settings, now, "browser_home")
 
 
 def record_observed_search(conn, uid, binding, item, settings, now):
