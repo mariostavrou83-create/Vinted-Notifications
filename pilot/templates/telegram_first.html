@@ -15,7 +15,7 @@
 <p><a href="{{ url_for('chrome_download') }}">Download the Finder Vinted extension</a>, then extract the ZIP.</p>
 <p>In Chrome, open <code>chrome://extensions</code>, turn on <strong>Developer mode</strong>, choose <strong>Load unpacked</strong> and select the extracted folder. Return here and open the extension from Chrome’s Extensions menu.</p>
 </details>
-<p>This links your buying profile for setup. Live alerts and AutoBuy require a hosted Vinted connection.</p>
+<p>Once linked, enable Home alerts in the extension from Set up Finder. Hosted alerts and AutoBuy need a hosted Vinted connection.</p>
 </div>
 {% elif state == 'ready' %}
 <h1>{{ 'Reconnect your Vinted account' if vinted_username else 'Connect your Vinted account' }}</h1>

@@ -11,9 +11,17 @@
 </head>
 <body>
   <h1>Connect Vinted to Finder</h1>
-  <p id="status" role="status">Checking this tab…</p>
-  <button id="connect" type="button" hidden>Connect account</button>
+  <section id="account-link">
+    <p id="status" role="status">Checking this tab…</p>
+    <button id="connect" type="button" hidden>Connect account</button>
+  </section>
+  <section id="home-controls" hidden>
+    <p id="home-status" role="status"></p>
+    <label id="detail-option" hidden><input id="check-details" type="checkbox"> Check upload times on visible listings’ item pages</label>
+    <button id="home-action" type="button"></button>
+  </section>
   <script src="profile.js"></script>
   <script src="popup.js"></script>
+  <script src="home-popup.js"></script>
 </body>
 </html>

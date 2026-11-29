@@ -50,6 +50,7 @@ def set_paused(db, uid, paused):
                   WHERE user_id=?""", (uid,))
     db.execute("DELETE FROM hosted_search_baseline WHERE search_id IN (SELECT id FROM searches WHERE user_id=?)", (uid,))
     if paused:
+        db.execute("UPDATE chrome_home_watches SET run_id=NULL,last_seen=NULL WHERE user_id=?", (uid,))
         db.execute("DELETE FROM pilot_link_attempt WHERE user_id=?", (uid,))
         db.execute("DELETE FROM pilot_link_codes WHERE user_id=?", (uid,))
         db.execute("UPDATE pilot_buy_jobs SET finished=1 WHERE user_id=? AND finished=0", (uid,))

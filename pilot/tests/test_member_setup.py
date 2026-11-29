@@ -263,8 +263,62 @@ class MemberSetupTests(unittest.TestCase):
             manifest = json.loads(extension.read("manifest.json"))
             self.assertEqual(set(manifest["permissions"]), {"activeTab", "scripting", "storage"})
             self.assertNotIn("host_permissions", manifest)
+            self.assertEqual(set(manifest["optional_host_permissions"]),
+                             {"https://finder.example/*", "https://www.vinted.co.uk/*", "https://vinted.co.uk/*"})
             self.assertEqual(json.loads(extension.read("finder-site.json"))["origin"], "https://finder.example")
             self.assertIn("profile.js", extension.namelist())
+
+    def test_chrome_home_receipt_is_scoped_to_the_buyer_chat_and_current_watch(self):
+        from pilot.flow_worker import deliver
+
+        self.app.config.update(FINDER_PARTNER_TOKEN="", PILOT_TELEGRAM_BOT_TOKEN="fixture",
+                               PILOT_TELEGRAM_BOT_USERNAME="FinderFixtureBot", PILOT_TELEGRAM_MODE="polling")
+        self.db.executemany("INSERT INTO pilot_chats VALUES(?,?)", [(1, 101), (2, 202)])
+        self.db.execute("INSERT INTO chrome_buyer_links VALUES(1,'first-vinted','revision-1')")
+        self.db.execute("INSERT INTO settings VALUES(1,?)", (json.dumps({
+            "categories": ["Women / Dresses"], "sizes": ["UK 10"]
+        }),))
+        pair_url = "/api/chrome/home/pair"
+        self.assertEqual(self.member.post(pair_url).status_code, 403)
+        pair = self.member.post(pair_url, headers=self.headers).json
+        self.assertEqual(pair["vinted_username"], "first-vinted")
+        self.assertNotIn(pair["token"], repr(tuple(self.db.execute("SELECT * FROM chrome_home_watches").fetchone())))
+        reader = self.app.test_client()
+        auth = {"Authorization": "Bearer " + pair["token"]}
+        watch_url = "/connect/chrome/home/watch"
+        item_url = "/connect/chrome/home/items"
+        self.assertEqual(reader.post(watch_url, json={"enabled":True, "username":"second-vinted"}, headers=auth).status_code, 401)
+        started = reader.post(watch_url, json={"enabled":True, "username":"first-vinted"}, headers=auth).json
+        run = started["watch_id"]
+        now = time.time()
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 30))
+        item = {"id":"808", "currency":"GBP", "title":"Fresh Home dress", "price_pence":1200,
+                "listing_url":"https://www.vinted.co.uk/items/808-linen-dress", "listed_at":int(now - 30),
+                "age_text":stamp, "category_path":["Women", "Clothing", "Dresses"], "size":"UK 10"}
+        body = {"watch_id":run, "items":[item, {**item, "size":"UK 16"}], "username":"first-vinted"}
+        self.assertEqual(reader.post(item_url, json={**body, "watch_id":"old"}, headers=auth).status_code, 409)
+        self.assertEqual(reader.post(item_url, json=body, headers=auth).json, {"accepted":1})
+        with patch("pilot.flow_worker.telegram", return_value={"message_id":17, "chat":{"id":101}}) as send:
+            self.assertTrue(deliver(self.db, time.time()))
+            payload = send.call_args.args[1]
+            self.assertEqual(payload["chat_id"], 101)
+            self.assertIn(item["title"], payload["text"])
+            button = payload["reply_markup"]["inline_keyboard"][0][0]
+            self.assertEqual(button, {"text":"Buy on Vinted", "url":"https://www.vinted.co.uk/items/808"})
+        self.assertIn("last match reached Telegram", self.member.get("/api/monitoring").json["home"]["message"])
+        self.assertEqual(self.member.get("/api/state").json["alerts"][0]["checkout_mode"], "vinted")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pilot_alerts WHERE user_id=2").fetchone()[0], 0)
+
+        self.db.execute("UPDATE chrome_home_watches SET last_seen=? WHERE user_id=1", (now - 3,))
+        self.assertEqual(reader.post(item_url, json=body, headers=auth).json, {"accepted":0})
+        next_item = {**item, "id":"809", "listing_url":"https://www.vinted.co.uk/items/809"}
+        self.db.execute("UPDATE chrome_home_watches SET last_seen=? WHERE user_id=1", (now - 3,))
+        self.assertEqual(reader.post(item_url, json={**body, "items":[next_item]}, headers=auth).json, {"accepted":1})
+        self.db.execute("UPDATE pilot_chats SET chat_id=303 WHERE user_id=1")
+        with patch("pilot.flow_worker.telegram") as send:
+            self.assertTrue(deliver(self.db, time.time() + 2))
+            send.assert_not_called()
+        self.assertEqual(reader.post(item_url, json=body, headers=auth).status_code, 401)
 
     def test_first_chat_link_cannot_survive_a_changed_chat_during_exchange(self):
         self.db.execute("INSERT INTO pilot_chats VALUES(1,101)")

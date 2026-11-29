@@ -140,6 +140,17 @@ function captureVisibleListings(includeCandidates=false, catalogue=false) {
   function collect(scope,id,a) {
     if(!scope||!id||seen.has(id)||items.length>=12)return;
     seen.add(id);inspected++;
+    if (detail) {
+      const summary = main.querySelector('[data-testid="item-page-summary-plugin"]');
+      const sidebar = summary?.closest("aside");
+      if (sidebar && summary.querySelector("h1")) {
+        const banners = sidebar.querySelectorAll('[role="presentation"]');
+        for (const banner of banners) {
+          const beforeSummary = banner.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING;
+          if (beforeSummary && /^(?:sold|reserved|removed!?|unavailable)$/i.test(compact(text(banner)))) return;
+        }
+      }
+    }
     if (!detail && (scope.matches('[data-testid*="sponsor"],[data-testid*="promoted"],[data-testid*="advert"]') ||
           scope.querySelector('[data-testid*="sponsor"],[data-testid*="promoted"],[data-testid*="advert"]') ||
           /^(?:sponsored|promoted|advertisement|ad)$/im.test(text(scope))))return;
@@ -231,15 +242,22 @@ function captureVisibleListings(includeCandidates=false, catalogue=false) {
         }
       }
       if(sellers.size===1)item.seller_id=[...sellers][0];
-      if(!item.category){
-        const crumb=main.querySelector('[aria-label*="readcrumb"],[data-testid*="breadcrumb"]') ||
-          document.querySelector('[data-testid="breadcrumbs"]');
-        const labels=crumb ? [...crumb.querySelectorAll('a[href*="/catalog/"]')].filter(rendered).map(a=>compact(text(a))).filter(Boolean) : [];
-        if(labels.length && labels[0].length<=80)item.category=labels[0];
+      const crumb=main.querySelector('[aria-label*="readcrumb"],[data-testid*="breadcrumb"]') ||
+        document.querySelector('[data-testid="breadcrumbs"]');
+      const labels=crumb ? [...crumb.querySelectorAll('a[href*="/catalog/"]')].filter(rendered)
+        .map(a=>compact(text(a))).filter(label=>label && label.length<=80).slice(0,8) : [];
+      if(labels.length){
+        item.category_path=labels;
+        if(!item.category)item.category=labels[0];
       }
     }
     items.push(item);
   }
+  const homeGrid = '[data-testid="homepage-blocks"] > [data-testid="grid-item"] > [data-testid="feed-item"]';
+  const hasHomeGrid = !detail && !search && Boolean(main.querySelector(homeGrid));
+  const sourceLinks = [...main.querySelectorAll('a[href*="/items/"]')].filter(link =>
+    !hasHomeGrid || (link.matches('[data-testid="feed-item--overlay-link"]') && link.closest(homeGrid) &&
+      !link.closest('aside,nav,[data-testid*="popular"],[data-testid*="recently-viewed"],[data-testid*="sponsor"]')));
   if(detail){
     const detailRegion=main.querySelector('[data-testid="item-info"],[data-testid="item-page-summary"]');
     let scope=detailRegion?.querySelector("h1") ? detailRegion : main.querySelector("h1");
@@ -252,7 +270,7 @@ function captureVisibleListings(includeCandidates=false, catalogue=false) {
     }
     collect(scope,detail[1],null);
   }else{
-    for(const a of main.querySelectorAll('a[href*="/items/"]')){
+    for(const a of sourceLinks){
       if(!visible(a))continue;
       const id=memberItem(a);
       if(!id||seen.has(id))continue;
@@ -269,6 +287,6 @@ function captureVisibleListings(includeCandidates=false, catalogue=false) {
     }
   }
   const extras=includeCandidates&&!detail?{candidates,rendered_ids:[...new Set(
-    [...main.querySelectorAll('a[href*="/items/"]')].map(memberItem).filter(Boolean))]}:{};
+    sourceLinks.map(memberItem).filter(Boolean))]}:{};
   return {items,...extras,observed_at:Math.floor(observedAt/1000),source:detail?"listing":search?"catalogue":"home",missingAge,incomplete,inspected};
 }

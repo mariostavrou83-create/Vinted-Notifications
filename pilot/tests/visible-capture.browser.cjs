@@ -53,6 +53,15 @@ const src=fs.readFileSync(path.join(__dirname,"../extension/capture.js"),"utf8")
  assert.equal(book.price_pence,450);assert.equal(book.seller_id,"193012");assert.equal(book.condition,"Very good");assert.equal(book.category,"Books & Media");assert.equal(book.model,"0723243441");
  result=await capture("/items/777-book",realShape.replaceAll("1 min ago","18 min ago"));
  assert.equal(result.items.length,0);
+ const sold=realShape.replace("<aside>",'<aside><div role="presentation">Sold</div>');
+ assert.equal((await capture("/items/777-book",sold)).items.length,0);
+ const row=id=>'<div data-testid="grid-item"><div data-testid="feed-item">'+
+   '<a data-testid="feed-item--overlay-link" href="/items/'+id+'-jacket" title="Linen jacket">Linen jacket</a>'+
+   '<span data-testid="item-price">£8.00</span><div data-testid="uploaded-date">Uploaded <time datetime="'+
+   fresh+'">recently</time></div></div></div>';
+ result=await capture("/",header+'<main><div data-testid="homepage-blocks">'+row(801)+'</div>'+
+   '<div data-testid="recently-viewed"><div data-testid="homepage-blocks">'+row(802)+'</div></div></main>');
+ assert.deepEqual(result.items.map(item=>item.id),["801"]);
  console.log("UK detail shape: actual item ask, age abbreviation, public seller ID, condition, ISBN and marketplace category.");
  console.log("Chromium Home watcher: paired profile, initial and naturally appended listings, missing-age rejection, dedup, account-switch stop passed.");
  console.log("Chromium fixtures: viewport Home, mixed ages, opened item, stale/ambiguous/signed-out/catalogue exclusions passed");

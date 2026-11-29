@@ -2,7 +2,7 @@
 
 // This document is chosen by the buyer. Only the extension worker holds the
 // paired Finder device credential. Reading the DOM never requests a fresh feed.
-function beginFinderHomeObserver(expectedUsername, runId, allowDetails=false, catalogueUrl=null, showNew=false) {
+function beginFinderHomeObserver(expectedUsername, runId, allowDetails=false, catalogueUrl=null, showNew=false, heartbeat=false) {
   const catalogue=Boolean(catalogueUrl), period=catalogue?5000:1000;
   const matches=()=>readOwnProfile(true)?.toLowerCase()===expectedUsername.toLowerCase();
   const isSource=()=>location.protocol==="https:" && !location.port &&
@@ -16,6 +16,10 @@ function beginFinderHomeObserver(expectedUsername, runId, allowDetails=false, ca
   if(initial.error)return false;
   const baseline=new Set(initial.rendered_ids||[]), sent=new Map(), inspected=new Set();
   let ready=baseline.size>0, registered=!catalogue, active=true, busy=false, interval;
+  // The buyer who starts private Home alerts can get one fresh match from
+  // the current view. Subsequent reports exclude the rest of this baseline.
+  const firstMatch = heartbeat && (initial.items[0] || (allowDetails && initial.candidates[0]));
+  if (firstMatch) baseline.delete(firstMatch.id);
   let fingerprint=initial.rendered_ids?.join(",")??null,lastChanged=0,lastReport=0,backoff=0;
   let lastActivated = null;
   function bannerLabel(button) {
@@ -79,7 +83,8 @@ function beginFinderHomeObserver(expectedUsername, runId, allowDetails=false, ca
       for(const [key,expiry] of sent)if(expiry<=now)sent.delete(key);
       const items=captured.items.filter(i=>!baseline.has(i.id)&&!sent.has(i.id));
       const status={...(lastChanged?{last_changed:Math.floor(lastChanged/1000)}:{}),rendered_count:ids.length};
-      if(items.length || (catalogue && Date.now()-lastReport>=60000)){
+      const idleReport = catalogue ? 60000 : heartbeat ? 30000 : Infinity;
+      if(items.length || Date.now()-lastReport>=idleReport){
         const reply=await emit("items",{items,...status});
         if(reply?.stop){stop();return;}
         if(!reply?.ok){backoff=Date.now()+30000;return;}
