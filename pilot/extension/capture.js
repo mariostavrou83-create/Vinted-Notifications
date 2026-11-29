@@ -140,6 +140,19 @@ function captureVisibleListings(includeCandidates=false, catalogue=false) {
   function collect(scope,id,a) {
     if(!scope||!id||seen.has(id)||items.length>=12)return;
     seen.add(id);inspected++;
+    if (detail) {
+      const summary = main.querySelector('[data-testid="item-page-summary-plugin"]');
+      const sidebar = summary?.closest("aside");
+      if (sidebar && summary.querySelector("h1")) {
+        // The listing's status banner precedes its summary. The photo gallery
+        // has a separate "Removed!" announcement for the favourites button.
+        const banners = sidebar.querySelectorAll('[role="presentation"]');
+        for (const banner of banners) {
+          const beforeSummary = banner.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING;
+          if (beforeSummary && /^(?:sold|reserved|removed!?|unavailable)$/i.test(compact(text(banner)))) return;
+        }
+      }
+    }
     if (!detail && (scope.matches('[data-testid*="sponsor"],[data-testid*="promoted"],[data-testid*="advert"]') ||
           scope.querySelector('[data-testid*="sponsor"],[data-testid*="promoted"],[data-testid*="advert"]') ||
           /^(?:sponsored|promoted|advertisement|ad)$/im.test(text(scope))))return;

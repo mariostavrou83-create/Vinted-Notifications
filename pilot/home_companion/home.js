@@ -50,11 +50,14 @@
   }
   function allowedRegion(card, main) {
     const names = /^(?:recommended for you|recommendations for you|your (?:feed|recommendations|newsfeed)|newsfeed|for you|picked for you|items for you|you might also like)$/i;
+    if (card.closest('aside,nav,[data-testid*="sponsor"],[data-testid*="popular"],[data-testid*="recently-viewed"]')) return false;
+    // The UK Home also renders an unlabelled grid with a direct tile for each
+    // listing. Other homepage blocks may contain separate carousels.
+    if (card.matches('[data-testid="homepage-blocks"] > [data-testid="grid-item"] > [data-testid="feed-item"]') &&
+        card.querySelector('a[data-testid="feed-item--overlay-link"]')) return true;
     const grid = card.closest('[data-testid="homepage-feed"],[data-testid="recommended-items"],[data-testid="recommended-for-you"],[data-testid="newsfeed"],[data-testid="feed-grid"],[data-testid="feed-grid-wrapper"],[aria-label]');
     if (grid && (names.test(clean(grid.getAttribute("aria-label"))) ||
-        /^(?:homepage-feed|recommended-items|recommended-for-you|newsfeed|feed-grid|feed-grid-wrapper)$/.test(grid.dataset.testid || ""))) {
-      if (!grid.closest('aside,nav,[data-testid*="sponsor"],[data-testid*="popular"],[data-testid*="recently-viewed"]')) return true;
-    }
+        /^(?:homepage-feed|recommended-items|recommended-for-you|newsfeed|feed-grid|feed-grid-wrapper)$/.test(grid.dataset.testid || ""))) return true;
     // A Home page can contain several unrelated carousels. Its own closest
     // preceding section heading takes precedence over an earlier Home heading.
     const headings = [...main.querySelectorAll("h1,h2,h3,[role=heading]")].filter(h =>

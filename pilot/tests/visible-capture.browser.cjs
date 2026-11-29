@@ -53,6 +53,30 @@ const src=fs.readFileSync(path.join(__dirname,"../extension/capture.js"),"utf8")
  assert.equal(book.price_pence,450);assert.equal(book.seller_id,"193012");assert.equal(book.condition,"Very good");assert.equal(book.category,"Books & Media");assert.equal(book.model,"0723243441");
  result=await capture("/items/777-book",realShape.replaceAll("1 min ago","18 min ago"));
  assert.equal(result.items.length,0);
+ const galleryNotice='<section><button data-testid="favourite-button">Favourite</button><span class="u-visually-hidden">Removed!</span></section>';
+ const withGallery=realShape.replace("<main>","<main>"+galleryNotice);
+ const badge=label=>'<div role="presentation"><div>'+label+'</div></div>';
+ assert.equal((await capture("/items/777-book",withGallery)).items.length,1);
+ for(const status of ["Sold","Reserved"]){
+   const listing=withGallery.replace("<aside>","<aside>"+badge(status));
+   assert.equal((await capture("/items/777-book",listing)).items.length,0,"Item is "+status);
+ }
+ const otherSale=withGallery.replace("</aside>",'</aside><aside>'+badge("Sold")+'</aside>');
+ assert.equal((await capture("/items/777-book",otherSale)).items.length,1);
+
+ const gridTile=(id,stamp="")=>`<div data-testid="grid-item"><div data-testid="feed-item" ${stamp}>
+   <a data-testid="feed-item--overlay-link" href="/items/${id}-jacket" title="Linen jacket">Open jacket</a>
+   <span data-testid="item-price">£8.00</span></div></div>`;
+ const exactTime=`data-uploaded-at="${fresh}"`;
+ contents=header+`<main><div data-testid="homepage-blocks">${gridTile(801,exactTime)}${gridTile(802)}</div>
+   <div data-testid="recently-viewed"><div data-testid="homepage-blocks">${gridTile(803,exactTime)}</div></div></main>`;
+ await page.goto(originForHome());
+ const companionSrc=fs.readFileSync(path.join(__dirname,"../home_companion/home.js"),"utf8");
+ await page.addScriptTag({content:companionSrc});
+ const observed=await page.evaluate(()=>finderHomeCompanion.capture());
+ assert.deepEqual(observed.items.map(item=>item.id),["801"]);
+ assert.equal(observed.visible,2);
+ assert.equal(observed.noTime,1);
  console.log("UK detail shape: actual item ask, age abbreviation, public seller ID, condition, ISBN and marketplace category.");
  console.log("Chromium Home watcher: paired profile, initial and naturally appended listings, missing-age rejection, dedup, account-switch stop passed.");
  console.log("Chromium fixtures: viewport Home, mixed ages, opened item, stale/ambiguous/signed-out/catalogue exclusions passed");
