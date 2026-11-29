@@ -181,10 +181,9 @@ class MemberSetupBrowserTests(unittest.TestCase):
                 expect(page.get_by_text("Awaiting Telegram",exact=True)).to_be_visible()
                 expect(page.get_by_role("button",name="Link Telegram",exact=True)).to_have_count(0)
                 step = page.locator("#vinted")
-                expect(step.get_by_text("Vinted sign-in is unavailable in Finder.")).to_be_visible()
+                expect(step.get_by_text("Link Telegram first", exact=False)).to_be_visible()
                 expect(step.get_by_role("button", name="Connect Vinted")).to_have_count(0)
-                step.get_by_text("How will I sign in?").click()
-                expect(step.get_by_text("When sign-in is available", exact=False)).to_be_visible()
+                expect(step.get_by_text("Live alerts and AutoBuy require a hosted Vinted connection.")).to_be_visible()
                 page.get_by_role("link",name="Choose filters").click()
                 page.locator('[data-filter="categories"] summary').click()
                 for name in ("Women / Dresses","Women / Skirts"):

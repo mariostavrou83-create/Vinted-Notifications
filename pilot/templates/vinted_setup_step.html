@@ -3,6 +3,16 @@
     <h2>{{ 'Reconnect your Vinted account' if setup.expired else 'Your Vinted buying account' if setup.steps.vinted else 'Connect your Vinted buying account' }}</h2>
     {% if setup.disconnect_pending %}
     <p>Finder is still removing your old connection. Open <a href="#account">Connected accounts</a> and choose <strong>Finish disconnecting</strong>.</p>
+    {% elif not services.vinted and not setup.vinted_username %}
+    {% if setup.chrome_username %}
+    <p><strong>Chrome linked · @{{ setup.chrome_username }}</strong></p>
+    <p>To sign in again, send <strong>/reconnect</strong> in your private Finder chat and open the link in desktop Chrome.</p>
+    {% elif setup.telegram_linked %}
+    <p>Send <strong>/connect</strong> in your private Finder chat and open <strong>Connect Vinted</strong> in desktop Chrome.</p>
+    {% else %}
+    <p>Link Telegram first, then use <strong>Connect Vinted</strong> from your private Finder chat in desktop Chrome.</p>
+    {% endif %}
+    <p>Live alerts and AutoBuy require a hosted Vinted connection.</p>
     {% elif not services.vinted %}
     <p><strong>Vinted sign-in is unavailable in Finder.</strong>
       {% if setup.expired %}You can reconnect @{{ setup.vinted_username }} here when sign-in is available again.
@@ -23,7 +33,7 @@
       <li>You’re done when Finder shows <strong>Connected</strong> next to your Vinted username.</li>
     </ol>
     {% endif %}
-    {% if not setup.disconnect_pending %}
+    {% if not setup.disconnect_pending and (services.vinted or setup.vinted_username) %}
     <details class="setup-help"><summary>{{ 'How to reconnect from Telegram' if setup.expired else 'What if Vinted signs me out?' }}</summary>
       <p>Open your private Finder chat and tap <strong>Reconnect Vinted</strong> in the alert. If you can’t find it, send <strong>/reconnect</strong> in that chat.</p>
       <p>Sign in to Finder if prompted. Tap <strong>Continue to Vinted</strong> and use {% if setup.vinted_username %}<strong>@{{ setup.vinted_username }}</strong>{% else %}the same Vinted account{% endif %}. When Finder says <strong>Vinted reconnected</strong>, you can return to Telegram.</p>

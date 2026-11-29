@@ -21,6 +21,7 @@ def progress(db, uid, available, settings=None):
     account = db.execute("""SELECT b.account_ref,b.username,b.revoke_pending,h.expired FROM pilot_buyer_link b
                            JOIN account_health h USING(user_id) WHERE user_id=?""", (uid,)).fetchone()
     linked = bool(account and not account["revoke_pending"])
+    chrome = db.execute("SELECT username FROM chrome_buyer_links WHERE user_id=?", (uid,)).fetchone()
     expired = bool(linked and account["expired"])
     active = linked and not expired
     telegram = flow.telegram_linked(db, uid)
@@ -42,7 +43,7 @@ def progress(db, uid, available, settings=None):
         "steps": steps, "count": sum(steps.values()), "complete": all(steps.values()),
         "vinted_state": vinted_state, "vinted_username": account["username"] if linked else "",
         "disconnect_pending": bool(account and account["revoke_pending"]),
-        "expired": expired, "telegram_linked": telegram,
+        "expired": expired, "telegram_linked": telegram, "chrome_username": chrome["username"] if chrome else "",
     }
 
 
