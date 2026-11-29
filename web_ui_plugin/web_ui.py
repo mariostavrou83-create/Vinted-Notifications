@@ -1401,6 +1401,30 @@ def create_app(test_config=None):
             pages=max(1, (total + 35) // 36),
         )
 
+    @app.get("/worth-a-look")
+    def worth_a_look():
+        from finder_shortlist import FILTERS, PREP_ALLOWANCE, review
+
+        zone = ZoneInfo("Europe/London")
+        today = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        day = min(6, max(0, request.args.get("day", 0, type=int)))
+        date = today - timedelta(days=day)
+        selected = request.args.get("view", "all")
+        if selected not in dict(FILTERS):
+            selected = "all"
+        page = max(1, request.args.get("page", 1, type=int))
+        with closing(search_settings.connection()) as conn:
+            cards, counts, page, pages = review(
+                conn, date.timestamp(), (date + timedelta(days=1)).timestamp(), selected, page,
+            )
+        for card in cards:
+            card["seen_label"] = datetime.fromtimestamp(card["seen"], zone).strftime("%H:%M")
+        return render_template(
+            "msj_worth_a_look.html", cards=cards, counts=counts, filters=FILTERS, selected=selected,
+            day=day, day_label=date.strftime("%a %d %b"), page=page, pages=pages,
+            prep=PREP_ALLOWANCE,
+        )
+
     @app.get("/finds/updates")
     def find_updates():
         filters = find_filters(request.args)

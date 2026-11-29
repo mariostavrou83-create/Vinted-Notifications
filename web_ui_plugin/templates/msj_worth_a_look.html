@@ -1,0 +1,77 @@
+{% extends 'msj_base.html' %}
+{% block content %}
+<div class="page-heading">
+  <div>
+    <h1>Worth a look</h1>
+    <p class="muted">Promising buys from your Home and saved-search alerts. Open any you like and favourite them in Vinted.</p>
+  </div>
+</div>
+
+<div class="shortlist-toolbar">
+  <nav class="shortlist-filters" aria-label="Shortlist filters">
+    {% for key, label in filters %}
+    <a href="{{url_for('worth_a_look', day=day, view=key)}}" {% if selected==key %}aria-current="page"{% endif %}>{{label}} <span>{{counts[key]}}</span></a>
+    {% endfor %}
+  </nav>
+  <nav class="shortlist-days" aria-label="Days in alert history">
+    {% if day < 6 %}<a href="{{url_for('worth_a_look', day=day+1, view=selected)}}">Older</a>{% endif %}
+    <strong>{{'Today' if day==0 else 'Yesterday' if day==1 else day_label}}</strong>
+    {% if day > 0 %}<a href="{{url_for('worth_a_look', day=day-1, view=selected)}}">Newer</a><a href="{{url_for('worth_a_look', view=selected)}}">Today</a>{% endif %}
+  </nav>
+</div>
+
+{% if cards %}
+<div class="finds-grid shortlist-grid">
+  {% for card in cards %}
+  <article class="search-card find-card shortlist-card">
+    {% if card.photo %}
+    <a class="find-photo" href="{{card.url}}" target="_blank" rel="noopener noreferrer" aria-label="Open {{card.title}} on Vinted">
+      <img src="{{card.photo}}" alt="" loading="lazy">
+    </a>
+    {% endif %}
+    <div class="card-body">
+      <div class="shortlist-meta">{{card.source}} · {{card.seen_label}}</div>
+      <h2><a href="{{card.url}}" target="_blank" rel="noopener noreferrer">{{card.title}}</a></h2>
+      {% if card.brand or card.size %}<p class="shortlist-meta">{{card.brand}}{% if card.brand and card.size %} · {% endif %}{{card.size}}</p>{% endif %}
+      <div class="shortlist-tags">
+        {% if card.profit_band %}<span class="margin">Est. £{{card.profit_band//100}}+ profit</span>{% endif %}
+        {% if card.vintage %}<span>{{card.vintage_label}}</span>{% endif %}
+        {% if card.stock %}<span>Good stock</span>{% endif %}
+      </div>
+      {% if card.reason %}<p class="shortlist-reason">{{card.reason}}</p>{% endif %}
+      {% if card.guide_name %}<p class="shortlist-meta">{{card.guide_name}}</p>{% endif %}
+      <dl class="shortlist-prices">
+        <div><dt>Listed</dt><dd>£{{money(card.price)}}</dd></div>
+        <div><dt>Est. all-in</dt><dd>£{{money(card.total)}}</dd></div>
+        {% if card.profit is not none and card.profit_band %}
+        <div><dt>Est. resale</dt><dd>£{{money(card.resale)}}</dd></div>
+        <div><dt>Est. profit</dt><dd>£{{money(card.profit)}}</dd></div>
+        {% else %}
+        <div><dt>Resale needed for £15 profit</dt><dd>£{{money(card.needed)}}</dd></div>
+        {% endif %}
+      </dl>
+      {% if card.basis and card.profit_band %}<p class="shortlist-meta">{{card.basis}}</p>{% endif %}
+      <div class="shortlist-actions">
+        <a class="primary" href="{{card.url}}" target="_blank" rel="noopener noreferrer">Open on Vinted</a>
+        {% if card.reference_id %}<a href="{{url_for('reference',media_id=card.reference_id)}}" target="_blank" rel="noopener noreferrer">Your reference photos</a>{% endif %}
+      </div>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">
+  <h2>{% if selected=='profit' %}No £15+ estimates for this day{% else %}No picks in this view for {{day_label}}{% endif %}</h2>
+  {% if selected!='all' %}<p><a href="{{url_for('worth_a_look',day=day)}}">Show all picks for this day</a></p>
+  {% elif day < 6 %}<p><a href="{{url_for('worth_a_look',day=day+1)}}">Browse the previous day</a></p>{% endif %}
+</div>
+{% endif %}
+{% if pages > 1 %}
+<nav class="pagination" aria-label="Shortlist pages">
+  {% if page > 1 %}<a href="{{url_for('worth_a_look',day=day,view=selected,page=page-1)}}">Previous</a>{% endif %}
+  <span>Page {{page}} of {{pages}}</span>
+  {% if page < pages %}<a href="{{url_for('worth_a_look',day=day,view=selected,page=page+1)}}">Next</a>{% endif %}
+</nav>
+{% endif %}
+<p class="shortlist-note muted">Profit estimates deduct fees, estimated postage and £{{prep//100}} for prep. Check the label, condition and availability when you open a listing.</p>
+{% endblock %}

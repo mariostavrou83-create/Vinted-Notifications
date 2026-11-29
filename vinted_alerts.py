@@ -218,6 +218,13 @@ def snapshot(item, search):
         guide.append("Your resale target: " + target)
     if search.get("must_have"):
         guide.append("Must have: " + escape(search["must_have"][:400]))
+    raw = getattr(item, "raw_data", None) or {}
+    size = getattr(item, "size_title", None)
+    condition = raw.get("condition")
+    box = raw.get("item_box")
+    if not isinstance(condition, str) and isinstance(box, dict):
+        label = box.get("second_line")
+        condition = label.rsplit(" · ", 1)[-1] if isinstance(label, str) else None
     result = {
         "version": 1,
         "single_message": enabled(),
@@ -226,6 +233,8 @@ def snapshot(item, search):
         "name": (search.get("query_name") or search.get("visual_guide_name") or keyword or "Filtered search")[:100],
         "buying_advice": search.get("buying_advice") or "",
         "brand": (getattr(item, "brand_title", None) or "Not specified")[:120],
+        "size_title": size[:80] if isinstance(size, str) else "",
+        "condition": condition[:60] if isinstance(condition, str) else "",
         "photos": alert_images.photo_urls(item),
         "guide": "\n".join(guide),
         "reminder": escape((search.get("reminder") or "")[:800]),
