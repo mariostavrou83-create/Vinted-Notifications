@@ -13,7 +13,7 @@
         <label>Quiet hours start<input type="time" name="quiet_start" {% if not multiple_accounts %}required{% endif %} value="{{ settings.quiet_start if multiple_accounts else settings.quiet_start|default('23:00', true) }}"></label>
         <label>Quiet hours end<input type="time" name="quiet_end" {% if not multiple_accounts %}required{% endif %} value="{{ settings.quiet_end if multiple_accounts else settings.quiet_end|default('07:00', true) }}"></label>
       </div>
-      {% endif %}<p class="field-note">Quiet hours follow UK local time. Home alerts require a verified upload time under three minutes. {% if multiple_accounts %}Choose Off for both times to receive alerts around the clock. Your Home is checked on the server while your devices are off.{% else %}In Chrome, open Vinted Home and choose <b>Watch this Home tab</b>. Finder checks the visible Home cards every second while Chrome keeps the tab active.{% endif %}</p>
+      {% endif %}<p class="field-note">Quiet hours follow UK local time. Home alerts require a verified upload time under three minutes. {% if multiple_accounts %}Choose Off for both times to receive alerts around the clock once hosted Vinted is connected.{% else %}In Chrome, open Vinted Home and choose <b>Watch this Home tab</b>. Finder checks the visible Home cards every second while Chrome keeps the tab active.{% endif %}</p>
       {% if multiple_accounts %}<div><button type="submit" class="button secondary" data-save-filters formnovalidate>Save Home filters</button></div>
       <p class="form-error" role="alert" id="filter-error" hidden></p><p role="status" id="filter-saved" hidden>Home filters saved.</p>{% endif %}
     </section>
@@ -100,7 +100,8 @@
     </div>
     {% if not multiple_accounts %}<details class="extension-install" id="chrome-setup"><summary>Set up the Chrome extension</summary><p><a href="/extension/install">Open the Chrome installation guide</a>, then <a href="#chrome-checkout">pair your buying profile</a> to Finder. For a one-off import, use <a href="/import/vinted">Add from Chrome</a>.</p></details>{% endif %}
     <div class="account-line"><div><h3>Telegram</h3><p class="muted">{{ 'Your administrator needs to connect Finder’s Telegram bot first.' if multiple_accounts and not services.telegram else 'Linked for private buying alerts.' if links else 'Link your own chat for buying alerts and AutoBuy.' }}</p></div>
-    {% if not links and multiple_accounts and services.telegram %}
+    {% if links and multiple_accounts %}<a href="{{ url_for('setup_telegram') }}">Test Telegram delivery</a>
+    {% elif not links and multiple_accounts and services.telegram %}
     <form method="post" action="{{ url_for('setup_telegram') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="button secondary">Link Telegram</button></form>
     {% elif not links and not multiple_accounts %}<button type="button" id="link-telegram" class="button secondary">Link Telegram</button>{% endif %}</div>
     {% if not multiple_accounts %}

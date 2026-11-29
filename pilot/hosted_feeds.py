@@ -304,7 +304,7 @@ def status(conn, uid, now):
     market = conn.execute("SELECT * FROM hosted_catalogue WHERE id=1").fetchone()
     home = conn.execute("SELECT * FROM pilot_sources WHERE user_id=? AND source='home'", (uid,)).fetchone()
     if not connection.connection_available():
-        common = "Vinted sign-in is unavailable in Finder."
+        common = "Waiting for a hosted Vinted connection."
     elif acct and acct["revoke_pending"]:
         common = "Open Connected accounts to finish disconnecting Vinted."
     elif not acct:

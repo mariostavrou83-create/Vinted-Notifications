@@ -45,6 +45,8 @@ class MemberSetupTests(unittest.TestCase):
         return self.member.post("/api/settings", headers=self.headers, json=changes)
 
     def test_vinted_setup_follows_the_private_chat_and_saved_account(self):
+        self.app.config.update(PILOT_TELEGRAM_MODE="polling", PILOT_TELEGRAM_BOT_USERNAME="ExampleBot",
+                               PILOT_TELEGRAM_BOT_TOKEN="1234:fixture")
         def chat(command, cid=101):
             return flow.telegram_update(self.db, {"message":{
                 "text":command, "chat":{"id":cid,"type":"private"}, "from":{"id":cid}}})
@@ -79,12 +81,12 @@ class MemberSetupTests(unittest.TestCase):
             "https://finder.example/connect/from-chat/"))
         self.assertNotIn("@vinted-buyer", chat("/reconnect", cid=102)["text"])
         steps = phone.get("/setup/steps").text
-        self.assertIn("Reconnect your Vinted account", steps)
+        self.assertIn("Reconnect Vinted", steps)
         self.assertIn("@vinted-buyer", steps)
         self.assertIn('data-renew="yes"', steps)
         self.app.config["FINDER_PARTNER_TOKEN"] = ""
-        self.assertIn("sign-in is unavailable", chat("/reconnect")["text"])
-        self.assertEqual(chat("/reconnect")["reply_markup"]["inline_keyboard"][0][0]["text"], "Open Vinted setup")
+        self.assertIn("hosted Vinted connection", chat("/reconnect")["text"])
+        self.assertNotIn("reply_markup", chat("/reconnect"))
         self.assertNotIn("data-setup-connect", phone.get("/setup/steps").text)
 
     def test_each_private_chat_can_connect_its_own_account_from_a_shared_browser(self):
@@ -213,19 +215,16 @@ class MemberSetupTests(unittest.TestCase):
         from io import BytesIO
         from zipfile import ZipFile
 
+        from pilot.telegram_reconnect import first_link
+
         self.app.config["FINDER_PARTNER_TOKEN"] = ""
         self.db.executemany("INSERT INTO pilot_chats VALUES(?,?)", [(1, 101), (2, 202)])
         second = self.app.test_client()
         with second.session_transaction() as session:
             session.update(user_id=2, csrf_token="other")
 
-        def link(command, chat):
-            response = flow.telegram_update(self.db, {"message": {
-                "text": command, "chat": {"id": chat, "type": "private"}, "from": {"id": chat}}})
-            button = response["reply_markup"]["inline_keyboard"][0][0]
-            expected = "Reconnect Vinted" if command == "/reconnect" else "Connect Vinted"
-            self.assertEqual(button["text"], expected)
-            return urlsplit(button["url"]).path
+        def link(uid, chat, revision=""):
+            return "/connect/from-chat/" + first_link(uid, chat, revision="chrome:" + revision)
 
         def receipt(client, path):
             self.assertEqual(client.get(path).status_code, 303)
@@ -237,18 +236,25 @@ class MemberSetupTests(unittest.TestCase):
             return client.post("/connect/chrome/finish", headers={"X-CSRF-Token": csrf},
                                json={"receipt": proof, "username": name})
 
-        first = link("/connect", 101)
+        first = link(1, 101)
         first_receipt = receipt(self.member, first)
         second.get(first)
         self.assertEqual(confirm(second, first_receipt, "first-buyer", "other").status_code, 403)
         self.assertEqual(confirm(self.member, first_receipt, "first-buyer", "").status_code, 403)
         self.assertEqual(confirm(self.member, first_receipt, "first-buyer", "csrf").json, {"username": "first-buyer"})
         self.assertEqual(self.member.get(first).status_code, 410)
-        self.assertIn("Chrome linked · @first-buyer", self.member.get("/setup/steps").text)
+        step = self.member.get("/setup/steps").text
+        self.assertIn("hosted Vinted connection", step)
+        self.assertIn("data-finder-chrome-home", step)
+        self.assertNotIn("Finder Vinted extension", step)
+        message = flow.telegram_update(self.db, {"message": {
+            "text": "/reconnect", "chat": {"id": 101, "type": "private"}, "from": {"id": 101}}})
+        self.assertNotIn("reply_markup", message)
 
-        second_receipt = receipt(second, link("/connect", 202))
+        second_receipt = receipt(second, link(2, 202))
         self.assertEqual(confirm(second, second_receipt, "second-buyer", "other").status_code, 200)
-        reconnect = link("/reconnect", 101)
+        revision = self.db.execute("SELECT revision FROM chrome_buyer_links WHERE user_id=1").fetchone()[0]
+        reconnect = link(1, 101, revision)
         renew_receipt = receipt(self.member, reconnect)
         self.assertEqual(confirm(self.member, renew_receipt, "second-buyer", "csrf").status_code, 409)
         self.assertEqual(confirm(self.member, renew_receipt, "First-Buyer", "csrf").status_code, 200)
@@ -574,7 +580,7 @@ class MemberSetupTests(unittest.TestCase):
                                               "csrf_token":csrf()})
         self.assertEqual(joined.location, "/setup")
         steps = client.get("/setup/steps").text
-        self.assertIn("0 of 4 steps complete", steps)
+        self.assertIn("0 of 2 steps complete", steps)
         self.assertIn("Awaiting Telegram", steps)
         self.assertNotIn("data-setup-telegram", steps)
         self.assertNotIn("second-buyer", client.get("/setup").text)
@@ -590,7 +596,7 @@ class MemberSetupTests(unittest.TestCase):
         admin_page = client.get("/admin").text
         self.assertIn("3 of 10 buyer places used", admin_page)
         self.assertIn("second-buyer", admin_page)
-        self.assertIn("0 of 4 complete", admin_page)
+        self.assertIn("0 of 2 complete", admin_page)
         self.assertIn("None recorded", admin_page)
         self.assertNotIn("buyerref", admin_page)
         self.assertEqual(client.get("/api/state").status_code, 401)

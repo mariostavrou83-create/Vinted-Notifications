@@ -85,34 +85,22 @@ def chrome_origin():
 def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
     origin = chrome_origin()
     response = {"method": "sendMessage", "chat_id": chat_id}
-    row = conn.execute("""SELECT c.user_id,b.username,b.revoke_pending,h.expired,h.revision,
-        chrome.username AS chrome_username,chrome.revision AS chrome_revision FROM pilot_chats c
+    row = conn.execute("""SELECT c.user_id,b.username,b.revoke_pending,h.expired,h.revision FROM pilot_chats c
         LEFT JOIN pilot_buyer_link b USING(user_id) LEFT JOIN account_health h USING(user_id)
-        LEFT JOIN chrome_buyer_links chrome USING(user_id)
         WHERE c.chat_id=?""", (chat_id,)).fetchone()
     if expired_revision and (not row or row["revision"] != expired_revision or not row["expired"] or row["revoke_pending"]):
         return None
     if not row:
-        return dict(response, text="Open Set up Finder and tap Link Telegram. Open this private chat from that page "
-                    "and press Start, or copy the one-time message from Finder and send it here.")
+        return dict(response, text="Tap Link Telegram in Set up Finder, then press Start in your private chat.")
 
+    if not connection.connection_available():
+        return dict(response, text="Telegram is linked. Alerts are waiting for Finder’s hosted Vinted connection.")
     if not origin:
         if row["username"] and welcome and not row["expired"] and not row["revoke_pending"]:
             return dict(response, text=f"Your private Telegram chat is connected. Finder uses @{row['username']} for Home alerts and AutoBuy.")
         return dict(response, text="Your private Telegram chat is connected. Open Set up Finder and choose Vinted in step 2.")
     setup_button = {"text": "Open Vinted setup", "url": origin + "/setup/vinted"}
-    if not connection.connection_available():
-        if row["username"]:
-            message = "Your private Telegram chat is connected. Vinted sign-in is unavailable in Finder. You can choose your Home filters now."
-        else:
-            action = "Reconnect Vinted" if row["chrome_username"] else "Connect Vinted"
-            ticket = first_link(row["user_id"], chat_id, revision="chrome:" + (row["chrome_revision"] or ""))
-            setup_button = {"text": action, "url": origin + "/connect/from-chat/" + ticket}
-            if row["chrome_username"]:
-                message = f"Tap {action} in desktop Chrome and use your Vinted account @{row['chrome_username']}."
-            else:
-                message = "Your private Telegram chat is connected. Tap Connect Vinted in desktop Chrome and sign in on Vinted."
-    elif row["revoke_pending"]:
+    if row["revoke_pending"]:
         message = "Finder is still removing your old Vinted connection. In Finder, open Connected accounts and choose Finish disconnecting."
     elif not row["username"]:
         message = ("Your private Telegram chat is connected. Tap Connect Vinted and use your own buying account. "

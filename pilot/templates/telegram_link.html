@@ -7,12 +7,14 @@
   {% if linked %}
   <h1>Telegram linked</h1>
   <p role="status">Your private Telegram chat is connected to <strong>{{ username }}</strong>.</p>
-  <form action="{{ url_for('test_telegram_delivery') }}" method="post">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button class="button secondary" type="submit">Send test alert</button>
-  </form>
-  {% if check %}<p role="status">{% if check.message_id %}Telegram accepted your test alert. Open your private Finder chat to see it.{% else %}Delivery is unconfirmed. Check your private Finder chat before trying again.{% endif %}</p>{% endif %}
   <a class="button primary" href="/setup#vinted">Continue setup</a>
+  <details{% if check %} open{% endif %}><summary>Test Telegram delivery</summary>
+    <form action="{{ url_for('test_telegram_delivery') }}" method="post">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="button secondary" type="submit">Send test alert</button>
+    </form>
+    {% if check %}<p role="status">{% if check.message_id %}Telegram accepted your test alert. Open your private Finder chat to see it.{% else %}Delivery is unconfirmed. Check your private Finder chat before trying again.{% endif %}</p>{% endif %}
+  </details>
   {% else %}
   <h1>Link your Telegram</h1>
   <p>Finder account <strong>{{ username }}</strong></p>
@@ -20,12 +22,10 @@
   <p role="alert">{{ unavailable }}</p>
   {% elif app_url %}
   <p>Open <strong>@{{ bot_name }}</strong> with the Telegram account you want to receive alerts. Press <strong>Start</strong> inside the private chat.</p>
-  <div class="actions">
-    <a class="button primary" href="{{ web_url }}" target="_blank" rel="noopener noreferrer">Open Telegram Web</a>
-    <a class="button secondary" href="{{ app_url }}" target="_blank" rel="noopener noreferrer">Open Telegram app</a>
-  </div>
+  <a class="button primary" href="{{ app_url }}" target="_blank" rel="noopener noreferrer">Open Telegram app</a>
   <p id="link-status" role="status" data-link="{{ tag }}">Waiting for you to press Start.{% if listening %} The bot is listening.{% endif %}</p>
   <details><summary>Chat didn’t open or no reply?</summary>
+    <p><a href="{{ web_url }}" target="_blank" rel="noopener noreferrer">Open Telegram Web</a></p>
     <p>In Telegram, search for <strong>@{{ bot_name }}</strong> and open its private chat. Copy the whole message below, paste it into that chat and press Send.</p>
     <label>One-time message<input id="link-command" type="text" readonly autocomplete="off" spellcheck="false" value="/start {{ code }}"></label>
     <button class="button secondary" type="button" id="copy-link-command">Copy message</button>

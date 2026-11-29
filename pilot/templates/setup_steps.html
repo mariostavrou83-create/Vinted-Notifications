@@ -1,21 +1,12 @@
 <ol class="setup-steps">
   <li><div class="step-info"><h2>Link your Telegram</h2>
-    {% if setup.steps.telegram %}<p>Your private chat is linked to Finder. <a href="{{ url_for('setup_telegram') }}">Test Telegram delivery</a></p>
-    {% else %}<p>Tap <strong>Link Telegram</strong>, then open your private bot chat in the app or in Chrome. Press <strong>Start</strong> inside the chat.</p>{% endif %}
-    {% if not services.telegram %}<p class="step-note">Your admin still needs to connect the bot. You can choose your filters now.</p>{% endif %}
+    {% if setup.steps.telegram %}<p>Your private chat is ready for alerts.</p>
+    {% elif services.telegram %}<p>Open your private Finder chat and tap <strong>Start</strong>.</p>
+    {% else %}<p>Your admin needs to connect Finder’s Telegram bot.</p>{% endif %}
     </div><div class="step-action">{% if setup.steps.telegram %}<span class="done">Linked</span>
     {% elif services.telegram %}<form action="{{ url_for('setup_telegram') }}" method="post">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button primary" type="submit">Link Telegram</button></form>
     {% else %}<span class="waiting">Awaiting Telegram</span>{% endif %}</div></li>
   {% include 'vinted_setup_step.html' %}
-  <li><div class="step-info"><h2>Choose which Home alerts you want</h2>
-    <p>Pick your categories and sizes, or leave them on <strong>All</strong>. Choose quiet hours if you want them, then tap <strong>Save Home filters</strong>.</p>
-    </div><div class="step-action">{% if setup.steps.filters %}<span class="done">Saved</span>{% endif %}
-    <a href="#home-filters" class="button secondary" data-setup-edit>{{ 'Edit filters' if setup.steps.filters else 'Choose filters' }}</a></div></li>
-  <li><div class="step-info"><h2>Choose delivery for AutoBuy</h2>
-    <p>Choose a pickup point or a saved home address. Pick your preferred courier, check your spending limits, then tap <strong>Save preferences</strong>.</p>
-    {% if not setup.steps.vinted %}<p class="step-note">Connect Vinted first to see locations for your buying account.</p>{% endif %}
-    </div><div class="step-action">{% if setup.steps.delivery %}<span class="done">Saved</span>{% endif %}
-    <a href="#delivery" class="button secondary" data-setup-edit>Delivery settings</a></div></li>
 </ol>
-<p class="setup-progress" data-count="{{ setup.count }}">{{ setup.count }} of 4 steps complete</p>
+<p class="setup-progress" data-count="{{ setup.count }}">{{ setup.count }} of 2 steps complete</p>
