@@ -327,7 +327,7 @@ class HostedAccountsTest(unittest.TestCase):
         self.rule(1)
         with patch.dict(self.app.config, FINDER_PARTNER_TOKEN=""):
             client = self.client(1)
-            self.assertIn("sign-in is unavailable in Finder", client.get("/api/monitoring").json["home"]["message"])
+            self.assertIn("Waiting for a hosted Vinted connection", client.get("/api/monitoring").json["home"]["message"])
             self.assertFalse(hosted_feeds.catalogue(self.db,time.time()))
             self.assertIn("Multiple accounts method",client.get("/").get_data(as_text=True))
             self.assertEqual(client.get("/extension/install").status_code,404)

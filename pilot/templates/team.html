@@ -20,8 +20,8 @@
 <thead><tr><th scope="col">Buyer</th><th scope="col">Setup</th><th scope="col">Connections</th><th scope="col">Saved searches</th><th scope="col">Last activity · UK time</th><th scope="col">Manage access</th></tr></thead>
 <tbody>{% for buyer in members %}<tr>
 <th scope="row">{{ buyer.username }}<span class="buyer-state{{ ' paused' if buyer.paused else '' }}">{{ 'Paused' if buyer.paused else 'Active' }}</span></th>
-<td data-label="Setup"><strong>{{ buyer.setup.count }} of 4 complete</strong><span>Filters · {{ 'Saved' if buyer.setup.steps.filters else 'To review' }}</span><span>Delivery · {{ 'Saved' if buyer.setup.steps.delivery else 'To set up' }}</span></td>
-<td data-label="Connections"><span>Vinted · {{ buyer.setup.vinted_state if services.vinted else 'Chrome linked' if buyer.setup.chrome_username else 'Awaiting service' }}</span><span>Telegram · {{ ('Linked' if buyer.setup.telegram_linked else 'To link') if services.telegram else 'Awaiting bot' }}</span>
+<td data-label="Setup"><strong>{{ buyer.setup.count }} of 2 complete</strong></td>
+<td data-label="Connections"><span>Vinted · {{ buyer.setup.vinted_state if services.vinted else 'Awaiting hosted connection' }}</span><span>Telegram · {{ ('Linked' if buyer.setup.telegram_linked else 'To link') if services.telegram else 'Awaiting bot' }}</span>
 {% if services.telegram and buyer.setup.telegram_linked and not buyer.paused %}
 <form action="{{ url_for('admin_telegram_check', uid=buyer.id) }}" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button secondary" type="submit">Send test alert</button></form>
 {% endif %}</td>

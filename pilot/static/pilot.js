@@ -7,12 +7,6 @@
   const preferences = document.getElementById('settings-form');
   const status = document.getElementById('global-status');
   let currentSearch = null;
-  let editingSetup = false;
-  document.addEventListener('click', event => {
-    if (event.target.closest('[data-setup-edit]')) editingSetup = true;
-    else if (event.target.closest('[data-nav]')) editingSetup = false;
-  });
-
   function notice(text) {
     status.textContent = text;
     clearTimeout(notice.timeout);
@@ -181,7 +175,6 @@
       const payload = filtersOnly ? {categories:values.categories, sizes:values.sizes,
         quiet_start:values.quiet_start, quiet_end:values.quiet_end} : values;
       await request('/api/settings', { method: 'POST', body: JSON.stringify(payload), headers: { 'Content-Type': 'application/json' } });
-      if (editingSetup) { location.assign('/setup'); return; }
       if (filtersOnly) filterSaved.hidden = false;
       else notice('Preferences saved.');
     } catch (err) {

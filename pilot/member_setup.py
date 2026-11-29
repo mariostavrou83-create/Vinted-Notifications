@@ -39,8 +39,9 @@ def progress(db, uid, available, settings=None):
         "filters": bool(prefs.get("filters_reviewed")),
         "delivery": delivery and available["vinted"],
     }
+    required = (steps["telegram"], steps["vinted"])
     return {
-        "steps": steps, "count": sum(steps.values()), "complete": all(steps.values()),
+        "steps": steps, "count": sum(required), "complete": all(required),
         "vinted_state": vinted_state, "vinted_username": account["username"] if linked else "",
         "disconnect_pending": bool(account and account["revoke_pending"]),
         "expired": expired, "telegram_linked": telegram, "chrome_username": chrome["username"] if chrome else "",
