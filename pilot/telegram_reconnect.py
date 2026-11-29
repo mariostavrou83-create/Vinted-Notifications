@@ -1,13 +1,26 @@
 """Connect or renew a buyer account from its verified private Telegram chat."""
 import hashlib
 import hmac
+import io
 import json
 import re
 import secrets
 import time
+from pathlib import Path
 from urllib.parse import parse_qsl
+from zipfile import ZIP_DEFLATED, ZipFile
 
-from flask import current_app, g, jsonify, redirect, render_template, request, session, url_for
+from flask import (
+    current_app,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
 from itsdangerous import BadData, URLSafeTimedSerializer
 
 from . import buyer_access, connection, flow
@@ -43,25 +56,39 @@ def first_link_owner(ticket):
     if type(uid) is not int or not isinstance(proof, str):
         return None
     db = get_db()
-    row = db.execute("""SELECT c.chat_id,b.username,b.revoke_pending,h.revision FROM pilot_chats c
+    row = db.execute("""SELECT c.chat_id,b.username,b.revoke_pending,h.revision,
+        chrome.username AS chrome_username,chrome.revision AS chrome_revision FROM pilot_chats c
         LEFT JOIN pilot_buyer_link b USING(user_id) LEFT JOIN account_health h USING(user_id)
+        LEFT JOIN chrome_buyer_links chrome USING(user_id)
         WHERE c.user_id=?""", (uid,)).fetchone()
     if not row or not hmac.compare_digest(proof, chat_proof(uid, row["chat_id"])) or not buyer_access.active(db, uid):
         return None
     if len(fields) == 3:
-        return (uid, row["chat_id"], None, None) if row["revision"] is None else None
+        return (uid, row["chat_id"], None, None, False) if row["revision"] is None else None
     revision = fields[3]
-    if row["revoke_pending"] or not isinstance(revision, str) or revision != row["revision"]:
+    if not isinstance(revision, str):
         return None
-    return uid, row["chat_id"], revision, row["username"]
+    if revision.startswith("chrome:"):
+        if row["revision"] is not None or revision != "chrome:" + (row["chrome_revision"] or ""):
+            return None
+        return uid, row["chat_id"], row["chrome_revision"], row["chrome_username"], True
+    if row["revoke_pending"] or revision != row["revision"]:
+        return None
+    return uid, row["chat_id"], revision, row["username"], False
+
+
+def chrome_origin():
+    origin = connection.setting("FINDER_PUBLIC_URL").rstrip("/")
+    return origin if origin and connection._origin(origin) == origin else None
 
 
 def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
-    origin = connection.setting("FINDER_PUBLIC_URL").rstrip("/")
+    origin = chrome_origin()
     response = {"method": "sendMessage", "chat_id": chat_id}
-    has_url = bool(origin and connection._origin(origin) == origin)
-    row = conn.execute("""SELECT c.user_id,b.username,b.revoke_pending,h.expired,h.revision FROM pilot_chats c
+    row = conn.execute("""SELECT c.user_id,b.username,b.revoke_pending,h.expired,h.revision,
+        chrome.username AS chrome_username,chrome.revision AS chrome_revision FROM pilot_chats c
         LEFT JOIN pilot_buyer_link b USING(user_id) LEFT JOIN account_health h USING(user_id)
+        LEFT JOIN chrome_buyer_links chrome USING(user_id)
         WHERE c.chat_id=?""", (chat_id,)).fetchone()
     if expired_revision and (not row or row["revision"] != expired_revision or not row["expired"] or row["revoke_pending"]):
         return None
@@ -69,16 +96,28 @@ def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
         return dict(response, text="Open Set up Finder and tap Link Telegram. Open this private chat from that page "
                     "and press Start, or copy the one-time message from Finder and send it here.")
 
+    if not origin:
+        if row["username"] and welcome and not row["expired"] and not row["revoke_pending"]:
+            return dict(response, text=f"Your private Telegram chat is connected. Finder uses @{row['username']} for Home alerts and AutoBuy.")
+        return dict(response, text="Your private Telegram chat is connected. Open Set up Finder and choose Vinted in step 2.")
     setup_button = {"text": "Open Vinted setup", "url": origin + "/setup/vinted"}
     if not connection.connection_available():
-        message = "Your private Telegram chat is connected. Vinted sign-in is unavailable in Finder. You can choose your Home filters now."
+        if row["username"]:
+            message = "Your private Telegram chat is connected. Vinted sign-in is unavailable in Finder. You can choose your Home filters now."
+        else:
+            action = "Reconnect Vinted" if row["chrome_username"] else "Connect Vinted"
+            ticket = first_link(row["user_id"], chat_id, revision="chrome:" + (row["chrome_revision"] or ""))
+            setup_button = {"text": action, "url": origin + "/connect/from-chat/" + ticket}
+            if row["chrome_username"]:
+                message = f"Tap {action} in desktop Chrome and use your Vinted account @{row['chrome_username']}."
+            else:
+                message = "Your private Telegram chat is connected. Tap Connect Vinted in desktop Chrome and sign in on Vinted."
     elif row["revoke_pending"]:
         message = "Finder is still removing your old Vinted connection. In Finder, open Connected accounts and choose Finish disconnecting."
     elif not row["username"]:
         message = ("Your private Telegram chat is connected. Tap Connect Vinted and use your own buying account. "
                    "Finder will show its Vinted username when you’re connected.")
-        if has_url:
-            setup_button = {"text": "Connect Vinted", "url": origin + "/connect/from-chat/" + first_link(row["user_id"], chat_id)}
+        setup_button = {"text": "Connect Vinted", "url": origin + "/connect/from-chat/" + first_link(row["user_id"], chat_id)}
     else:
         if welcome and not row["expired"]:
             message = (f"Your private Telegram chat is connected. Finder uses @{row['username']} for Home alerts and AutoBuy. "
@@ -88,8 +127,7 @@ def private_reply(conn, chat_id, *, welcome=False, expired_revision=None):
                        ("Your Home alerts and AutoBuy are paused until you sign in again." if row["expired"] else "")).strip()
         ticket = first_link(row["user_id"], chat_id, revision=row["revision"])
         setup_button = {"text": "Reconnect Vinted", "url": origin + "/connect/from-chat/" + ticket}
-    if has_url:
-        response["reply_markup"] = {"inline_keyboard": [[setup_button]]}
+    response["reply_markup"] = {"inline_keyboard": [[setup_button]]}
     return dict(response, text=message)
 
 
@@ -121,8 +159,13 @@ def signed_chat(init_data, token, now):
 
 
 def register(app):
-    get_db().execute("""CREATE TABLE IF NOT EXISTS telegram_reconnect_uses(
-        receipt TEXT PRIMARY KEY, expires INTEGER NOT NULL)""")
+    get_db().executescript("""
+        CREATE TABLE IF NOT EXISTS telegram_reconnect_uses(
+            receipt TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS chrome_buyer_links(
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            username TEXT NOT NULL, revision TEXT NOT NULL);
+    """)
 
     @app.get("/connect/from-chat/<ticket>")
     def open_first_chat_link(ticket):
@@ -137,7 +180,7 @@ def register(app):
         owner = first_link_owner(ticket) if ticket else None
         if owner is None:
             return render_template("telegram_first.html", state="expired"), 410
-        uid, chat, revision, vinted_username = owner
+        uid, chat, revision, vinted_username, chrome = owner
         csrf = session.get("csrf_token")
         if g.user["id"] != uid:
             if request.method == "POST" and request.form.get("action") == "switch":
@@ -145,12 +188,16 @@ def register(app):
                 session["first_chat_link"] = ticket
                 return redirect(url_for("login"), code=303)
             return render_template("telegram_first.html", state="wrong", username=g.user["username"], csrf=csrf), 403
+        page = {"username": g.user["username"], "vinted_username": vinted_username, "csrf": csrf}
+        receipt = hashlib.sha256(ticket.encode()).hexdigest()
+        if chrome:
+            if request.method != "GET":
+                return jsonify(error="Open the Finder extension on this page to connect in Chrome."), 405
+            return render_template("telegram_first.html", state="chrome", receipt=receipt, **page)
         if not connection.connection_available():
             return render_template("telegram_first.html", state="unavailable"), 503
-        page = {"username": g.user["username"], "vinted_username": vinted_username, "csrf": csrf}
         if request.method == "GET":
             return render_template("telegram_first.html", state="ready", **page)
-        receipt = hashlib.sha256(ticket.encode()).hexdigest()
         result = current_app.make_response(connection.start_authorization(
             uid, vinted_username or "", revision is not None, telegram_chat=chat, receipt=receipt, expected_revision=revision))
         if result.status_code != 200:
@@ -158,6 +205,47 @@ def register(app):
             return render_template("telegram_first.html", state=state, detail=result.get_json()["error"], **page), result.status_code
         session.pop("first_chat_link", None)
         return redirect(result.get_json()["authorization_url"], code=303)
+
+    @app.get("/connect/chrome/download")
+    def chrome_download():
+        origin = chrome_origin()
+        if not origin:
+            return jsonify(error="Chrome setup is unavailable."), 503
+        directory = Path(__file__).with_name("chrome_extension")
+        archive = io.BytesIO()
+        with ZipFile(archive, "w", ZIP_DEFLATED) as packaged:
+            packaged.writestr("finder-site.json", json.dumps({"origin": origin}))
+            for name in ("manifest.json", "popup.html", "popup.js"):
+                packaged.write(directory / name, name)
+            packaged.write(directory.parent / "extension" / "profile.js", "profile.js")
+        archive.seek(0)
+        return send_file(archive, mimetype="application/zip", as_attachment=True,
+                         download_name="finder-vinted-chrome.zip")
+
+    @app.post("/connect/chrome/finish")
+    def chrome_finish():
+        request.max_content_length = 2048
+        data = request.get_json(silent=True)
+        ticket = session.get("first_chat_link", "")
+        name = data.get("username") if isinstance(data, dict) else None
+        receipt = data.get("receipt") if isinstance(data, dict) else None
+        if not isinstance(name, str) or not connection.USERNAME.fullmatch(name):
+            return jsonify(error="Open your own account menu on Vinted before connecting."), 400
+        if not ticket or not isinstance(receipt, str) or receipt != hashlib.sha256(ticket.encode()).hexdigest():
+            return jsonify(error="Open a fresh connection link from your private Finder chat."), 410
+        db = get_db()
+        with transaction(db):
+            owner = first_link_owner(ticket)
+            if not owner or owner[0] != g.user["id"] or not owner[4]:
+                return jsonify(error="This private link has expired or belongs to another Finder account."), 403
+            expected = owner[3]
+            if expected and expected.casefold() != name.casefold():
+                return jsonify(error=f"Sign in to Vinted again as @{expected}."), 409
+            db.execute("""INSERT INTO chrome_buyer_links(user_id,username,revision) VALUES(?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, revision=excluded.revision""",
+                (owner[0], name, secrets.token_hex(20)))
+        session.pop("first_chat_link", None)
+        return jsonify(username=name)
 
     @app.get("/connect/telegram")
     def telegram_reconnect_page():

@@ -209,6 +209,63 @@ class MemberSetupTests(unittest.TestCase):
         self.assertIn("Connect Vinted</strong>", cancelled.text)
         self.assertIsNone(self.db.execute("SELECT 1 FROM pilot_buyer_link").fetchone())
 
+    def test_chrome_connect_and_reconnect_bind_the_private_chat_without_a_hosted_grant(self):
+        from io import BytesIO
+        from zipfile import ZipFile
+
+        self.app.config["FINDER_PARTNER_TOKEN"] = ""
+        self.db.executemany("INSERT INTO pilot_chats VALUES(?,?)", [(1, 101), (2, 202)])
+        second = self.app.test_client()
+        with second.session_transaction() as session:
+            session.update(user_id=2, csrf_token="other")
+
+        def link(command, chat):
+            response = flow.telegram_update(self.db, {"message": {
+                "text": command, "chat": {"id": chat, "type": "private"}, "from": {"id": chat}}})
+            button = response["reply_markup"]["inline_keyboard"][0][0]
+            expected = "Reconnect Vinted" if command == "/reconnect" else "Connect Vinted"
+            self.assertEqual(button["text"], expected)
+            return urlsplit(button["url"]).path
+
+        def receipt(client, path):
+            self.assertEqual(client.get(path).status_code, 303)
+            page = client.get("/connect/from-chat")
+            self.assertEqual(page.status_code, 200)
+            return re.search(r'data-finder-chrome-link="([a-f0-9]{64})"', page.text)[1]
+
+        def confirm(client, proof, name, csrf):
+            return client.post("/connect/chrome/finish", headers={"X-CSRF-Token": csrf},
+                               json={"receipt": proof, "username": name})
+
+        first = link("/connect", 101)
+        first_receipt = receipt(self.member, first)
+        second.get(first)
+        self.assertEqual(confirm(second, first_receipt, "first-buyer", "other").status_code, 403)
+        self.assertEqual(confirm(self.member, first_receipt, "first-buyer", "").status_code, 403)
+        self.assertEqual(confirm(self.member, first_receipt, "first-buyer", "csrf").json, {"username": "first-buyer"})
+        self.assertEqual(self.member.get(first).status_code, 410)
+        self.assertIn("Chrome linked · @first-buyer", self.member.get("/setup/steps").text)
+
+        second_receipt = receipt(second, link("/connect", 202))
+        self.assertEqual(confirm(second, second_receipt, "second-buyer", "other").status_code, 200)
+        reconnect = link("/reconnect", 101)
+        renew_receipt = receipt(self.member, reconnect)
+        self.assertEqual(confirm(self.member, renew_receipt, "second-buyer", "csrf").status_code, 409)
+        self.assertEqual(confirm(self.member, renew_receipt, "First-Buyer", "csrf").status_code, 200)
+        self.assertEqual(self.member.get(reconnect).status_code, 410)
+        self.assertEqual([tuple(row) for row in self.db.execute(
+            "SELECT user_id,username FROM chrome_buyer_links ORDER BY user_id")],
+            [(1, "First-Buyer"), (2, "second-buyer")])
+        self.assertFalse(self.member.get("/api/state").json["buyer_provider_linked"])
+        self.assertIsNone(self.db.execute("SELECT 1 FROM pilot_buyer_link").fetchone())
+        self.assertEqual(self.app.test_client().get("/connect/chrome/download").status_code, 302)
+        with ZipFile(BytesIO(self.member.get("/connect/chrome/download").data)) as extension:
+            manifest = json.loads(extension.read("manifest.json"))
+            self.assertEqual(set(manifest["permissions"]), {"activeTab", "scripting", "storage"})
+            self.assertNotIn("host_permissions", manifest)
+            self.assertEqual(json.loads(extension.read("finder-site.json"))["origin"], "https://finder.example")
+            self.assertIn("profile.js", extension.namelist())
+
     def test_first_chat_link_cannot_survive_a_changed_chat_during_exchange(self):
         self.db.execute("INSERT INTO pilot_chats VALUES(1,101)")
         from pilot.telegram_reconnect import first_link

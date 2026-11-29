@@ -3,7 +3,21 @@
 {% block body %}
 <main class="auth-wrap"><div class="auth-card">
 <div class="wordmark">Finder<span>.</span></div>
-{% if state == 'ready' %}
+{% if state == 'chrome' %}
+<div data-finder-chrome-link="{{ receipt }}" data-finder-csrf="{{ csrf }}">
+<h1>{{ 'Reconnect Vinted in Chrome' if vinted_username else 'Connect Vinted in Chrome' }}</h1>
+<p>Use this link in desktop Chrome while signed into Finder as <strong>{{ username }}</strong>.{% if vinted_username %} Sign in on Vinted as <strong>@{{ vinted_username }}</strong>.{% endif %}</p>
+<ol>
+<li>Open the Finder Vinted extension on this tab and select <strong>Open Vinted</strong>.</li>
+<li>Sign in on Vinted, then open the extension again. Check the displayed username and select <strong>Connect account</strong>.</li>
+</ol>
+<details class="setup-help"><summary>Install the Chrome extension</summary>
+<p><a href="{{ url_for('chrome_download') }}">Download the Finder Vinted extension</a>, then extract the ZIP.</p>
+<p>In Chrome, open <code>chrome://extensions</code>, turn on <strong>Developer mode</strong>, choose <strong>Load unpacked</strong> and select the extracted folder. Return here and open the extension from Chrome’s Extensions menu.</p>
+</details>
+<p>This links your buying profile for setup. Live alerts and AutoBuy require a hosted Vinted connection.</p>
+</div>
+{% elif state == 'ready' %}
 <h1>{{ 'Reconnect your Vinted account' if vinted_username else 'Connect your Vinted account' }}</h1>
 <p>You’re signed into Finder as <strong>{{ username }}</strong>. {% if vinted_username %}Sign in to Vinted again as <strong>@{{ vinted_username }}</strong>.{% else %}Home alerts for the Vinted account you choose will go to your linked private Telegram chat.{% endif %}</p>
 {% if detail %}<p role="alert">{{ detail }}</p>{% endif %}
