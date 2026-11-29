@@ -233,7 +233,9 @@ class HostedAccountsTest(unittest.TestCase):
             return {"message": {"chat":{"id":chat,"type":kind},"from":{"id":sender},"text":"/reconnect"}}
         for update in [message(-30,1001,"group"),message(1001,1002)]:
             self.assertEqual(flow.telegram_update(self.db,update),{"ok":True})
-        self.assertIn("web_app",flow.telegram_update(self.db,message(1001,1001))["reply_markup"]["inline_keyboard"][0][0])
+        button = flow.telegram_update(self.db, message(1001, 1001))["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["text"], "Reconnect Vinted")
+        self.assertTrue(button["url"].startswith("https://finder.example/connect/from-chat/"))
         for uid in (1,2):
             prefs = {"preferred_courier":"InPost" if uid == 1 else "Evri", "pickup_id":f"shop{uid}", "max_total":"20",
                      "pickup_routes":{name:f"shop{uid}" for name in pickup.CARRIERS}, "delivery_account_ref":f"ref{uid}"}

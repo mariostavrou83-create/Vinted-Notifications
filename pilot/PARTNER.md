@@ -18,7 +18,7 @@ Home category filters use the UK department and garment path. Supply `category_p
 
 ## User authorisation
 
-The hosted dashboard starts authorisation directly. Telegram reconnect verifies signed Mini App data, starts a single-use grant renewal and sends the member to the configured sign-in origin. The partner must establish account ownership. Configure `FINDER_PUBLIC_URL`, `FINDER_PARTNER_URL`, `FINDER_PARTNER_TOKEN` and, when different from the server origin, `FINDER_PARTNER_AUTH_ORIGIN`. Refer to `connection.py` for the start, exchange and revoke payloads and the user-bound callback. An expired or revoked authorisation must be rejected on every operation. A saved name alone grants no access.
+The hosted dashboard starts authorisation directly. The private Telegram chat opens a short-lived browser link for Connect Vinted or Reconnect Vinted. The signed-in Finder account must match the linked chat. A renewal also checks the current connection revision and the existing account reference. The partner must establish Vinted account ownership. Configure `FINDER_PUBLIC_URL`, `FINDER_PARTNER_URL`, `FINDER_PARTNER_TOKEN` and, when different from the server origin, `FINDER_PARTNER_AUTH_ORIGIN`. Refer to `connection.py` for the start, exchange and revoke payloads and the user-bound callback. An expired or revoked authorisation must be rejected on every operation. A saved name alone grants no access.
 
 ## Account feeds and delivery
 

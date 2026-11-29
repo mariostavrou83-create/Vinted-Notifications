@@ -16,6 +16,80 @@ from pilot.db import get_db, settings_for
 
 @unittest.skipUnless(os.environ.get("FINDER_TEST_CHROME"), "set FINDER_TEST_CHROME to run buyer setup in a browser")
 class MemberSetupBrowserTests(unittest.TestCase):
+    def test_private_vinted_buttons_on_phone_and_desktop(self):
+        from flask import Flask, redirect, request
+        from playwright.sync_api import expect, sync_playwright
+        from werkzeug.security import generate_password_hash
+        from werkzeug.serving import make_server
+
+        password = secrets.token_urlsafe(24)
+        with tempfile.TemporaryDirectory() as folder:
+            app = create_app({"TESTING": True, "MULTIPLE_ACCOUNTS": True,
+                              "DATABASE": str(Path(folder) / "test.db"),
+                              "FINDER_PARTNER_TOKEN": "fixture"})
+            with app.app_context():
+                db = get_db()
+                db.execute("INSERT INTO users VALUES(1,'finder-buyer',?)", (generate_password_hash(password),))
+                db.execute("INSERT INTO pilot_chats VALUES(1,101)")
+
+            provider_app = Flask(__name__)
+
+            @provider_app.get("/fixture/sign-in")
+            def authorize():
+                state = request.args["state"]
+                return redirect(f"{url}/connect/vinted/callback?state={state}&code=fixture", code=303)
+
+            def provider(method, path, payload):
+                self.assertEqual(method, "POST")
+                if path == "/v1/connections/start":
+                    return {"authorization_url": f"{provider_origin}/fixture/sign-in?state={payload['state']}"}
+                self.assertEqual(path, "/v1/connections/exchange")
+                self.assertEqual(payload["code"], "fixture")
+                return {"username": "vinted-buyer", "account_ref": "buyerref"}
+
+            with (
+                make_server("127.0.0.1", 0, app, ssl_context="adhoc", threaded=True) as server,
+                make_server("127.0.0.1", 0, provider_app, ssl_context="adhoc", threaded=True) as provider_server,
+            ):
+                url = f"https://127.0.0.1:{server.server_port}"
+                provider_origin = f"https://localhost:{provider_server.server_port}"
+                app.config["FINDER_PUBLIC_URL"] = url
+                app.config["FINDER_PARTNER_URL"] = provider_origin
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                threading.Thread(target=provider_server.serve_forever, daemon=True).start()
+                try:
+                    with sync_playwright() as pw, patch("pilot.connection.partner_request", side_effect=provider):
+                        browser = pw.chromium.launch(executable_path=os.environ["FINDER_TEST_CHROME"],
+                            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--single-process"])
+                        page = browser.new_page(ignore_https_errors=True)
+                        for action, width, outcome in (("Connect", 390, "connected"), ("Reconnect", 1280, "reconnected")):
+                            with app.app_context():
+                                db = get_db()
+                                if action == "Reconnect":
+                                    db.execute("UPDATE account_health SET expired=1 WHERE user_id=1")
+                                msg = {"text": "/" + action.lower(), "chat": {"id": 101, "type": "private"},
+                                       "from": {"id": 101}}
+                                button = flow.telegram_update(db, {"message": msg})["reply_markup"]["inline_keyboard"][0][0]
+                                self.assertEqual(button["text"], action + " Vinted")
+                                page.set_viewport_size({"width": width, "height": 844})
+                                page.context.clear_cookies()
+
+                                page.goto(button["url"])
+                                page.locator("[name=username]").fill("finder-buyer")
+                                page.locator("[name=password]").fill(password)
+                                page.get_by_role("button", name="Sign in", exact=True).click()
+                                expect(page.get_by_role("heading", name=f"{action} your Vinted account")).to_be_visible()
+                                page.get_by_role("button", name="Continue to Vinted").click()
+                                expect(page.get_by_role("heading", name=f"Vinted {outcome}")).to_be_visible()
+                                expect(page.get_by_role("status")).to_contain_text("@vinted-buyer")
+                                self.assertEqual(db.execute(
+                                    "SELECT account_ref,expired FROM pilot_buyer_link JOIN account_health USING(user_id)"
+                                ).fetchone()[:], ("buyerref", 0))
+                        browser.close()
+                finally:
+                    provider_server.shutdown()
+                    server.shutdown()
+
     def test_admin_can_verify_bot_from_the_https_dashboard(self):
         from cryptography.fernet import Fernet
         from playwright.sync_api import expect, sync_playwright

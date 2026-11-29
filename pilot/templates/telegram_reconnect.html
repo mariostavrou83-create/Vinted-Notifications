@@ -1,5 +1,5 @@
 {% extends 'base.html' %}
-{% block title %}Reconnect Vinted · Finder{% endblock %}
+{% block title %}{{ 'Connect Vinted' if outcome and not renewal else 'Reconnect Vinted' }} · Finder{% endblock %}
 {% block scripts %}{% if not outcome %}
 <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
 <script src="{{ url_for('static', filename='telegram-reconnect.js') }}" defer></script>
@@ -17,8 +17,9 @@
 <p role="status">{% if outcome == 'mismatch' %}You signed in to a different Vinted account. Use the username in your Finder message.
 {% elif outcome == 'cancelled' %}You left Vinted before finishing.
 {% elif outcome == 'expired' %}This sign-in link has expired.
+{% elif outcome == 'conflict' %}That Vinted account is already linked to a Finder account.
 {% else %}Finder couldn’t confirm your Vinted sign-in.{% endif %}</p>
-<p>Return to your private Finder chat, send <strong>/reconnect</strong> and tap <strong>Reconnect Vinted</strong> to try again.</p>
+<p>Return to your private Finder chat, send <strong>{{ '/reconnect' if renewal else '/connect' }}</strong> and tap <strong>{{ 'Reconnect Vinted' if renewal else 'Connect Vinted' }}</strong> to try again.</p>
 {% else %}
 <h1>Reconnect Vinted</h1><p id="reconnect-status" role="status">Checking which Vinted account to reconnect…</p>
 <a id="vinted-sign-in" class="button primary" hidden rel="noreferrer">Sign in to Vinted</a>
