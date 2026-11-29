@@ -1,7 +1,8 @@
 """Garment construction from the buying workbook for personalised Home discoveries."""
 
-from functools import lru_cache
 import re
+from functools import lru_cache
+from itertools import chain
 
 from vinted_scraper_styles import alternatives, words
 
@@ -92,7 +93,7 @@ def contradicts_small_size(title):
 
 
 @lru_cache(maxsize=160)
-def matching_looks(title, description):
+def matching_looks(title, description, *, additional=()):
     fields = []
     for value in (title, description):
         garment = _CUT_TEXT.split(value[:2400], maxsplit=1)[0]
@@ -107,7 +108,7 @@ def matching_looks(title, description):
         return any(candidate[:len(term)] == term for term in alternatives(group)
                    for candidate in tokens.get(term[0], ()))
 
-    found = {key for key, rows in LOOKS.items()
+    found = {key for key, rows in chain(LOOKS.items(), additional)
              if any(all(has(group) for group in row) for row in rows)}
     if partial_zip(title, description):
         found.difference_update({"ralph_zip", "zip_knit"})

@@ -21,6 +21,7 @@
   <a class="{{'selected' if request.endpoint in ('dashboard','edit')}}" href="/">My searches</a>
   <a class="{{'selected' if request.endpoint=='sourcing_page'}}" href="/sourcing">Daily sourcing</a>
   <a class="{{'selected' if request.endpoint=='vinted_home_page'}}" href="/vinted-home">Vinted Home</a>
+  <a class="{{'selected' if request.endpoint=='worth_a_look'}}" href="{{url_for('worth_a_look')}}" {% if request.endpoint=='worth_a_look' %}aria-current="page"{% endif %}>Worth a look</a>
   <a class="{{'selected' if request.endpoint=='finds'}}" href="/finds">Recent Finds</a>
   <a class="{{'selected' if request.endpoint=='connections'}}" href="/connections">Connections</a>
   <a class="{{'selected' if request.endpoint=='folders'}}" href="/folders">Folders</a>

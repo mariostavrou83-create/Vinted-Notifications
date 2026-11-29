@@ -94,6 +94,54 @@ main { padding-top:32px; }
 .offer-layout { gap:20px; }
 .offer-queue { margin-top:26px; }
 footer { margin-top:0; }
+.shortlist-toolbar {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  margin-bottom:24px;
+}
+.shortlist-filters,.shortlist-days,.shortlist-tags,.shortlist-actions {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px;
+}
+.shortlist-filters a,.shortlist-days a {
+  padding:8px 11px;
+  border:1px solid var(--line);
+  border-radius:6px;
+  background:white;
+  font-size:13px;
+}
+.shortlist-filters a[aria-current] {
+  background:var(--green);
+  border-color:var(--green);
+  color:white;
+}
+.shortlist-filters span { margin-left:4px; opacity:.82; }
+.shortlist-days strong { padding:0 4px; font-size:14px; }
+.shortlist-grid .find-photo { height:220px; }
+.shortlist-card .card-body { display:flex; flex-direction:column; gap:10px; }
+.shortlist-card h2,.shortlist-card p { margin:0; }
+.shortlist-card h2 { overflow-wrap:anywhere; }
+.shortlist-meta,.shortlist-note { color:var(--muted); font-size:13px; }
+.shortlist-tags span { background:#eef0e9; padding:4px 8px; border-radius:5px; font-size:12px; }
+.shortlist-tags .margin { color:#294737; background:#e1eddd; font-weight:700; }
+.shortlist-reason { font-size:14px; }
+.shortlist-prices { display:grid; gap:5px; margin:0; padding-top:10px; border-top:1px solid var(--line); }
+.shortlist-prices div { display:flex; justify-content:space-between; gap:6px; font-size:13px; }
+.shortlist-prices dt { color:var(--muted); }
+.shortlist-prices dd { margin:0; font-weight:700; white-space:nowrap; }
+.shortlist-actions { margin-top:auto; padding-top:4px; font-size:13px; }
+.shortlist-actions .primary { padding:8px 11px; }
+.shortlist-note { margin:22px 0 0; }
+@media(max-width:550px) {
+  .shortlist-grid { grid-template-columns:minmax(0,1fr); }
+  .shortlist-grid .find-photo { height:230px; }
+  .shortlist-card .card-body { padding:16px; }
+}
 @media(min-width:1101px) { .compact-searches .card-body { grid-template-columns:minmax(240px,1.4fr) minmax(160px,.8fr) auto; } }
 @media(max-width:1000px) { .workspace-stats { gap:10px; } .workspace-stats>div { padding:15px; } }
 @media(max-width:760px) {
