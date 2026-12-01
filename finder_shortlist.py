@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import vinted_budget
 import vinted_scraper_styles as scraper
+import finder_archive_style as archive_style
 from alert_images import safe_listing_photo
 from vinted_home_feed import item_url
 from vinted_home_looks import matching_looks
@@ -171,7 +172,7 @@ def sale_references():
     return object_from_json(raw)
 
 
-def similar_sale(looks, brand, references):
+def similar_sale(looks, brand, references, *, branded_only=False):
     branded, general = [], []
     for key in looks:
         for prices, index, minimum in ((branded, f"{key}:{brand}", 1), (general, key, 2)):
@@ -182,7 +183,7 @@ def similar_sale(looks, brand, references):
                 and pence(example[1], minimum, 100)
             ):
                 prices.append(tuple(example))
-    return min(branded or general, default=None)
+    return min(branded if branded_only else branded or general, default=None)
 
 
 def estimate_total(details, row, price):
@@ -199,7 +200,7 @@ def estimate_total(details, row, price):
     return estimate["total"]
 
 
-def shortlist_entry(row, references, *, historical=False):
+def shortlist_entry(row, references, *, historical=False, margin_floor=None, archive_guides=None):
     url = item_url(row["url"], row["item_id"])
     title = clean(row["title"], 500)
     price = vinted_budget.money({"amount": row["price"], "currency_code": "GBP"})
@@ -228,6 +229,8 @@ def shortlist_entry(row, references, *, historical=False):
     quality = scraper.brand_quality(name, desc, brand)
     if quality in {"blocked", "weak_high_street"}:
         return None
+    if historical and archive_style.excluded(name, brand):
+        return None
 
     additional = ADDITIONAL_LOOKS + NOVEMBER_LOOKS if historical else ADDITIONAL_LOOKS
     looks = set(matching_looks(name, desc, additional=additional))
@@ -241,6 +244,16 @@ def shortlist_entry(row, references, *, historical=False):
     period_claim = bool(looks and any(listed_period(field) for field in fields))
     vintage = period_claim or bool(looks & Y2K_CUTS)
     total = estimate_total(details, row, price)
+    archive_match = None
+    if archive_guides is not None:
+        reason = home.get("reason")
+        origin = row["query_id"] if not from_home or reason in {
+            "also_saved_search", "scraper_photo", "scraper_look", "scraper_style",
+        } else None
+        archive_match = archive_style.close_match(name, desc, brand, total, origin, archive_guides)
+        if not archive_match:
+            return None
+        style = archive_match[1]
     caps = [v for v in (row["style_cap"], row["max_total"]) if pence(v, 100)]
     # Require either a reference match or a recognisable shape at a trade price.
     default_cap = 2000 if looks & OUTERWEAR else 1800 if "ralph lauren" in brand_key else 1200
@@ -252,7 +265,9 @@ def shortlist_entry(row, references, *, historical=False):
     similar_brand = brand_key
     if brand_key == "ralph lauren" and "polo ralph lauren" in label:
         similar_brand = "polo ralph lauren"
-    comparable = similar_sale(looks, similar_brand, references)
+    comparable = similar_sale(
+        {style} if archive_match else looks, similar_brand, references, branded_only=historical,
+    )
     if not historical and pence(row["resale_low"], 1000) and (guide_match or looks):
         resale, basis = row["resale_low"], "Low end of your buying guide"
     if comparable and (resale is None or comparable[0] <= resale):
@@ -260,14 +275,14 @@ def shortlist_entry(row, references, *, historical=False):
         basis = f"From {count} similar completed sale{'s' if count != 1 else ''}"
     reserve = NOVEMBER_RESERVE if historical else PREP_ALLOWANCE
     profit = resale - total - reserve if resale is not None else None
-    minimum_profit = HIGH_PROFIT if historical else MIN_PROFIT
+    minimum_profit = margin_floor if margin_floor is not None else (HIGH_PROFIT if historical else MIN_PROFIT)
     high_margin = profit is not None and profit >= minimum_profit
     if profit is not None and profit < MIN_STOCK_PROFIT:
         stock = False
     standout = False
     if historical:
         guide_style = guide_match and home.get("reason") in {"scraper_look", "scraper_style"}
-        standout = bool(looks & STANDOUT_LOOKS or period_claim or photo_match or guide_style)
+        standout = bool(archive_match or looks & STANDOUT_LOOKS or period_claim or photo_match or guide_style)
         if not (high_margin or standout):
             return None
     elif not (high_margin or vintage or stock):
@@ -278,6 +293,7 @@ def shortlist_entry(row, references, *, historical=False):
     extra_photos = details.get("photos")
     if not photo and isinstance(extra_photos, list):
         photo = next((safe for value in extra_photos[:5] if (safe := safe_listing_photo(value))), None)
+    guide = archive_match[2] if archive_match else None
     return {
         "title": title,
         "brand": brand if brand_key not in {"not specified", "unbranded", "no brand"} else "",
@@ -285,7 +301,9 @@ def shortlist_entry(row, references, *, historical=False):
         "url": url,
         "photo": photo,
         "reference_id": row["reference_id"],
-        "guide_name": row["guide_name"] or (row["search_name"] if row["query_id"] else None),
+        "guide_name": guide.title if guide else (row["guide_name"] or (row["search_name"] if row["query_id"] else None)),
+        "guide_id": guide.id if guide else None,
+        "archive_rank": archive_match[0] if archive_match else (),
         "reason": "Matches your reference photos" if photo_match else (
             STYLE_NAMES.get(style) or ("Matches your buying guide" if standout else None)
         ),
@@ -305,14 +323,47 @@ def shortlist_entry(row, references, *, historical=False):
     }
 
 
+def buyer_comparison_picks(cards):
+    """Review distinctive buying Home cards with completed-sale support."""
+    references = sale_references()
+    if not references:
+        return []
+    picks = []
+    for card in cards:
+        if card["also_seen_on_msj"] or card["already_alerted"]:
+            continue
+        price = vinted_budget.money({"amount": card["price"], "currency_code": "GBP"})
+        protected = vinted_budget.money({"amount": card["total_price"], "currency_code": "GBP"})
+        details = {
+            "brand": card["brand"], "size_title": card["size"], "condition": card["condition"],
+            "home_discovery": {"source_role": "buyer"},
+        }
+        if price is not None and protected is not None and protected >= price:
+            details["budget"] = {"item": price, "total": protected + vinted_budget.DEFAULT_POSTAGE}
+        row = {
+            "item_id": card["item_id"], "title": card["title"], "url": card["url"],
+            "price": card["price"], "photo_url": card["photo_url"], "seen_at": card["first_at"],
+            "is_home": True, "payload": json.dumps(details), "reference_id": None,
+            "guide_name": None, "style_cap": None, "max_total": None, "max_buy": None,
+            "resale_low": None, "postage": None, "query_id": None, "search_name": None,
+        }
+        pick = shortlist_entry(row, references, historical=True, margin_floor=MIN_PROFIT)
+        if pick and pick["standout"] and pick["profit_band"]:
+            pick["listed_at"] = card["created_at"]
+            picks.append(pick)
+    return sorted(picks, key=lambda card: (card["profit"], card["seen"]), reverse=True)
+
+
 def review(conn, start, end, selected, page, *, historical=False):
     """Read alert history without changing alert state or refreshing listings."""
     references = sale_references()
     timestamp = "a.sent_at" if historical else "a.found_at"
+    reference = "a.reference_id" if historical else "COALESCE(d.reference_id,vg.reference_id,a.reference_id)"
+    archive_guides = archive_style.read_guides(conn) if historical else None
     rows = conn.execute(
         f"""SELECT a.item_id,a.query_id,a.search_name,a.title,a.url,a.price,a.photo_url,{timestamp} AS seen_at,
                   substr(a.content,1,1)='🏠' AS is_home,v.payload,
-                  COALESCE(d.reference_id,vg.reference_id,a.reference_id) AS reference_id,
+                  {reference} AS reference_id,
                   vg.display_name AS guide_name,vg.style_alert_cap AS style_cap,
                   g.resale_low,g.max_buy,b.max_total,b.postage_estimate AS postage
            FROM alert_outbox a
@@ -325,7 +376,9 @@ def review(conn, start, end, selected, page, *, historical=False):
              AND a.user_status NOT IN ('pass','bought') AND {timestamp}>=? AND {timestamp}<?""",
         (start, end),
     ).fetchall()
-    cards = [entry for row in rows if (entry := shortlist_entry(row, references, historical=historical))]
+    cards = [entry for row in rows if (entry := shortlist_entry(
+        row, references, historical=historical, archive_guides=archive_guides,
+    ))]
     counts = {
         "all": len(cards),
         "profit": sum(bool(card["profit_band"]) for card in cards),
@@ -340,7 +393,7 @@ def review(conn, start, end, selected, page, *, historical=False):
     if historical:
         cards.sort(key=lambda card: (
             card["profit_band"], card["profit"] if card["profit_band"] else 0,
-            card["vintage"], -card["total"], card["seen"], card["url"],
+            card["archive_rank"], card["seen"], card["url"],
         ), reverse=True)
     else:
         cards.sort(key=lambda card: (card["profit_band"], card["vintage"], card["seen"], card["url"]), reverse=True)
