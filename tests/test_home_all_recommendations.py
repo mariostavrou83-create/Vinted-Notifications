@@ -141,6 +141,81 @@ class HomeRecommendationsTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual((row["status"],row["query_id"]), ("pending",None))
         self.assertEqual(vinted_alerts.get_details(row)["home_discovery"]["reason"],"recommendation")
 
+    def test_fresh_guided_home_can_retry_an_unsent_terminal_alert(self):
+        match = {"reason": "brand_style"}
+        self.assertTrue(db.add_item_to_db(
+            self.item["id"], self.item["title"], self.search["id"], self.item["price"]["amount"],
+            self.now, None, currency="GBP",
+            alert={"search_name": "Ordinary saved match", "content": "saved", "url": self.item["url"]},
+        ))
+        for status in ("cancelled", "failed"):
+            with self.subTest(status=status):
+                with closing(search_settings.connection()) as conn, conn:
+                    conn.execute(
+                        "UPDATE alert_outbox SET status=?,attempts=3,error='interrupted' WHERE item_id='8123'",
+                        (status,),
+                    )
+                self.assertTrue(monitor._publish(self.item, self.search, match, self.age, "seller", now=self.now))
+                row = self.row()
+                self.assertEqual((row["status"], row["query_id"], row["attempts"], row["error"]), (
+                    "pending", self.search["id"], 0, "",
+                ))
+                self.assertEqual(vinted_alerts.get_details(row)["home_discovery"]["reason"], "brand_style")
+        with closing(search_settings.connection()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM items WHERE item=8123").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM alert_outbox WHERE item_id='8123'").fetchone()[0], 1)
+
+    def test_guided_home_cannot_retry_an_existing_receipt_or_live_lease(self):
+        match = {"reason": "brand_style"}
+        self.assertTrue(monitor._publish(self.item, self.search, match, self.age, "seller", now=self.now))
+        for status, message, leased_until in (
+            ("cancelled", 222, 0),
+            ("failed", None, self.now + 60),
+            ("pending", None, 0),
+        ):
+            with self.subTest(status=status, message=message, leased_until=leased_until):
+                with closing(search_settings.connection()) as conn, conn:
+                    conn.execute(
+                        "UPDATE alert_outbox SET status=?,telegram_message_id=?,leased_until=? WHERE item_id='8123'",
+                        (status, message, leased_until),
+                    )
+                before = self.row()
+                self.assertFalse(monitor._publish(self.item, self.search, match, self.age, "seller", now=self.now))
+                self.assertEqual(self.row(), before)
+
+    def test_home_cannot_retry_a_terminal_alert_the_owner_passed_or_bought(self):
+        match = {"reason": "brand_style"}
+        self.assertTrue(monitor._publish(self.item, self.search, match, self.age, "seller", now=self.now))
+        for status in ("pass", "bought"):
+            with self.subTest(status=status):
+                with closing(search_settings.connection()) as conn, conn:
+                    conn.execute(
+                        "UPDATE alert_outbox SET status='failed',user_status=? WHERE item_id='8123'",
+                        (status,),
+                    )
+                before = self.row()
+                self.assertFalse(monitor._publish(self.item, self.search, match, self.age, "seller", now=self.now))
+                self.assertFalse(monitor._publish(self.item, None, None, self.age, "seller", now=self.now))
+                self.assertEqual(self.row(), before)
+
+    def test_expired_home_and_saved_search_cannot_retry_a_terminal_alert(self):
+        match = {"reason": "brand_style"}
+        self.assertTrue(monitor._publish(self.item, self.search, match, self.age, "seller", now=self.now))
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE alert_outbox SET status='cancelled' WHERE item_id='8123'")
+        expiry = self.now + monitor.MAX_AGE - self.age["max_age_seconds"]
+        self.assertFalse(monitor._publish(self.item, self.search, match, self.age, "seller", now=expiry))
+        self.assertFalse(db.add_item_to_db(
+            self.item["id"], self.item["title"], self.search["id"], self.item["price"]["amount"],
+            self.now, None, currency="GBP",
+            alert={"search_name": "Ordinary saved match", "content": "saved", "url": self.item["url"]},
+        ))
+        self.assertEqual(self.row()["status"], "cancelled")
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("DELETE FROM alert_outbox WHERE item_id='8123'")
+        self.assertFalse(monitor._publish(self.item, self.search, match, self.age, "seller", now=self.now))
+        self.assertFalse(activity.alerted_ids([self.item["id"]]))
+
     def test_native_old_unavailable_or_unconfirmed_stock_never_sends_on_card_alone(self):
         for identity, changes in (("192", {"created_at_ts":int(self.now)-300}),
                                   ("193", {"created_at_ts":int(self.now)-20, "is_reserved": True}),
