@@ -1109,6 +1109,65 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.status()["detail_code"], "home_not_authenticated")
         self.assertEqual(self.status()["retry_at"], 1300)
 
+    def test_fast_home_keeps_unchecked_cards_across_rotation(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        original = [dict(self.item, id=str(i), url=f"https://www.vinted.co.uk/items/{i}")
+                    for i in range(492, 501)]
+        original[-1]["home_created_at"] = 980
+        new = [dict(self.item, id=str(i), url=f"https://www.vinted.co.uk/items/{i}")
+               for i in range(501, 510)]
+
+        home.parse_home.return_value["items"] = original
+        self.worker.tick()
+        self.assertEqual(len(self.worker.pending["seller"]), 9)
+
+        self.worker.next_detail_at["seller"] = 1005
+        home.parse_home.return_value["items"] = new
+        self.now = 1001
+        self.worker.tick()
+        pending = self.worker.pending["seller"]
+        self.assertEqual(len(pending), 18)
+        self.assertEqual(pending[0]["id"], "500")
+        self.assertEqual(pending[0]["_home_first_seen_at"], 1000)
+        self.assertEqual(pending[0]["_home_verify_until"], 1160)
+        self.assertEqual(self.fetch.call_count, 2)
+
+        self.now = 1005
+        self.age["checked_at"] = self.now
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_args.args, ("seller", original[-1]["url"]))
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+
+    def test_fast_home_retention_is_bounded_and_expires(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.worker.next_detail_at["seller"] = 1200
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        original = [dict(self.item, id=str(i), url=f"https://www.vinted.co.uk/items/{i}",
+                         home_created_at=900) for i in range(600, 670)]
+        new = [dict(self.item, id=str(i), url=f"https://www.vinted.co.uk/items/{i}")
+               for i in range(700, 770)]
+
+        home.parse_home.return_value["items"] = original
+        self.worker.tick()
+        home.parse_home.return_value["items"] = new
+        self.now = 1001
+        self.worker.tick()
+        pending = self.worker.pending["seller"]
+        self.assertEqual(len(pending), home.MAX_ITEMS)
+        self.assertTrue({card["id"] for card in original} <= {card["id"] for card in pending})
+
+        self.now = 1080
+        self.worker.tick()
+        pending = self.worker.pending["seller"]
+        self.assertEqual({card["id"] for card in pending}, {card["id"] for card in new})
+        self.assertTrue(all(card["_home_verify_until"] == 1181 for card in pending))
+        self.assertEqual(self.fetch.call_count, 3)
+
     def test_detail_budget_and_deadline_are_bounded(self):
         with patch.object(
             home,
