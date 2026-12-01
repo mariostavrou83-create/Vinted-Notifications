@@ -4,7 +4,7 @@
   <div>
     <h1>Worth a look</h1>
     {% if collection %}
-    <p class="muted">Distinctive pieces and £20+ estimates based on completed sales, from Home and saved-search alerts sent 22–27 November 2026.</p>
+    <p class="muted">Alerts from 22–27 November that closely fit the cut, fabric and budget of your saved searches.</p>
     {% else %}
     <p class="muted">Promising buys from your Home and saved-search alerts. Open any you like and favourite them in Vinted.</p>
     {% endif %}
@@ -46,18 +46,19 @@
       <div class="shortlist-tags">
         {% if card.profit_band %}<span class="margin">Est. £{{card.profit_band//100}}+ profit</span>{% endif %}
         {% if card.vintage %}<span>{{card.vintage_label}}</span>{% endif %}
-        {% if collection and card.standout %}<span>Standout</span>{% elif not collection and card.stock %}<span>Good stock</span>{% endif %}
+        {% if collection and card.standout %}<span>Close style match</span>{% elif not collection and card.stock %}<span>Good stock</span>{% endif %}
       </div>
       {% if card.reason %}<p class="shortlist-reason">{{card.reason}}</p>{% endif %}
-      {% if card.guide_name %}<p class="shortlist-meta">{{card.guide_name}}</p>{% endif %}
+      {% if card.guide_id %}<p class="shortlist-meta">Fits <a href="{{url_for('edit', query_id=card.guide_id)}}">{{card.guide_name}}</a></p>
+      {% elif card.guide_name %}<p class="shortlist-meta">{{card.guide_name}}</p>{% endif %}
       <dl class="shortlist-prices">
         <div><dt>Listed</dt><dd>£{{money(card.price)}}</dd></div>
         <div><dt>Est. all-in</dt><dd>£{{money(card.total)}}</dd></div>
         {% if card.profit is not none and card.profit_band %}
         <div><dt>Est. resale</dt><dd>£{{money(card.resale)}}</dd></div>
         <div><dt>Est. profit</dt><dd>£{{money(card.profit)}}</dd></div>
-        {% else %}
-        <div><dt>Resale needed for £{{20 if collection else 15}} profit</dt><dd>£{{money(card.needed)}}</dd></div>
+        {% elif not collection %}
+        <div><dt>Resale needed for £15 profit</dt><dd>£{{money(card.needed)}}</dd></div>
         {% endif %}
       </dl>
       {% if card.basis and card.profit_band %}<p class="shortlist-meta">{{card.basis}}</p>{% endif %}
@@ -71,7 +72,7 @@
 </div>
 {% else %}
 <div class="empty">
-  <h2>{% if collection %}No picks in this view for {{day_label}}{% elif selected=='profit' %}No £15+ estimates for this day{% else %}No picks in this view for {{day_label}}{% endif %}</h2>
+  <h2>{% if collection and selected=='profit' %}No close matches with completed sales supporting £20+{% elif collection %}No close matches for {{day_label}}{% elif selected=='profit' %}No £15+ estimates for this day{% else %}No picks in this view for {{day_label}}{% endif %}</h2>
   {% if selected!='all' %}<p><a href="{{url_for('worth_a_look',day=day,collection=collection)}}">{{'Show all November picks' if collection else 'Show all picks for this day'}}</a></p>
   {% elif not collection and day < 6 %}<p><a href="{{url_for('worth_a_look',day=day+1)}}">Browse the previous day</a></p>{% endif %}
 </div>

@@ -24,6 +24,7 @@ from logger import get_logger
 from vinted_buyer_priority import yield_to_purchase
 from vinted_home_feed import parse_home, parse_listing
 import vinted_home_activity as activity
+import vinted_home_comparison as comparison
 from vinted_home_matching import match_candidate, womens_clothing
 from vinted_home_sizes import over_limit
 from vinted_home_transport import HomeReader, read_html
@@ -693,6 +694,7 @@ class Monitor:
             return
         candidates = result["items"]
         self.counts[role]["candidates"] = len(candidates)
+        comparison.capture_live_home(role, candidates, received_at)
         try:
             first_seen = activity.save_feed(role, candidates, observed, seen_at=received_at)
         except sqlite3.Error as exc:

@@ -13,7 +13,7 @@ import requests
 import vinted_buyer as buyer
 import vinted_seller as seller
 from search_settings import connection
-from vinted_accounts import account_scope, client_account, current_role
+from vinted_accounts import account_scope, client_account, current_role, separated
 from vinted_buyer_priority import yield_to_purchase
 from vinted_http import NAVIGATION_HEADERS
 
@@ -74,6 +74,52 @@ class HomeReader:
                 # must pass a fresh seller identity read before it is reused.
                 self.close()
                 raise
+
+
+def _verified_buyer_snapshot():
+    with closing(connection()) as conn:
+        if not separated(conn):
+            return None
+        row = conn.execute("""SELECT user_id,session,network FROM vinted_buyer b
+            WHERE id=1 AND user_id IS NOT NULL AND session IS NOT NULL AND verified_at>0
+            AND NOT EXISTS(SELECT 1 FROM vinted_seller s WHERE s.user_id=b.user_id)""").fetchone()
+        return tuple(row) if row else None
+
+
+def read_comparison_buyer_home(started_at):
+    """Use the verified buyer snapshot in memory for one passive Home GET."""
+    from vinted_home_comparison import permits_buyer_read
+
+    with account_scope("buyer"), buyer.exclusive(background=True):
+        if not permits_buyer_read(started_at):
+            raise buyer.BuyerError("Buying Home comparison is unavailable.", reason="account_unavailable")
+        yield_to_purchase()
+        snapshot = _verified_buyer_snapshot()
+        if not snapshot:
+            raise buyer.BuyerError("Buying Home account is unavailable.", reason="account_unavailable")
+        user_id, seal, _ = snapshot
+        try:
+            saved = buyer.decrypt(seal, existing_key_only=True)
+            if not isinstance(saved, dict):
+                raise buyer.BuyerError("Buying Home session is unavailable.", reason="account_unavailable")
+            client = buyer.Client(saved, existing_key_only=True)
+        except (OSError, buyer.BuyerError):
+            raise buyer.BuyerError("Buying Home session is unavailable.", reason="account_unavailable") from None
+        try:
+            url = buyer.BASE + "/"
+            prepared = client.session.prepare_request(requests.Request("GET", url))
+            if client.account_role != "buyer" or not any(
+                cookie.strip().startswith("access_token_web=")
+                for cookie in prepared.headers.get("Cookie", "").split(";")
+            ):
+                raise buyer.BuyerError("Buying Home session is unavailable.", reason="account_unavailable")
+            client.bind_verified_session(user_id, seal, saved)
+            result = read_html(client, url, persist=False)
+            if _verified_buyer_snapshot() != snapshot:
+                raise buyer.BuyerError("The saved Home connection changed.", reason="saved_session")
+            return result
+        finally:
+            client.session.close()
 
 
 def _incomplete_read(response, stage):
@@ -142,7 +188,7 @@ def response_time(headers, started):
 
 
 @client_account
-def read_html(client, url):
+def read_html(client, url, *, persist=True):
     """One GET, no redirects, renewal, solver tasks, checkout or payment."""
     parts = urlsplit(url)
     if (
@@ -218,12 +264,14 @@ def read_html(client, url):
                 raise buyer.BuyerError(
                     "Vinted returned its signed-out page.", reason="source_unavailable", stage=page_stage
                 )
-            client.update_tokens(response, {})
-        token = buyer.csrf_from_html(html)
-        if token:
-            client.csrf = token
-            client.headers()
-        client.persist_session()
+            if persist:
+                client.update_tokens(response, {})
+        if persist:
+            token = buyer.csrf_from_html(html)
+            if token:
+                client.csrf = token
+                client.headers()
+            client.persist_session()
         observed_at = response_time(response.headers, started)
         return html, observed_at
     except (requests.RequestException, UnicodeError) as exc:
