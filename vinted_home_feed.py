@@ -28,6 +28,7 @@ from vinted_page_data import (
 
 MAX_NODES = 20000
 MAX_ITEMS = 96
+MAX_CARD_SCAN = 3 * MAX_ITEMS
 MAX_AGE_SECONDS = 180
 
 
@@ -436,7 +437,7 @@ def _visible_home_links(tree, seen):
         '//*[self::main or @role="main"]//a[contains(@href,"homepage_session_id=")]'
         '[not(ancestor-or-self::*[@hidden or @inert or @aria-hidden="true" or self::template or self::noscript])]'
     )
-    for link in links[:MAX_ITEMS * 3]:
+    for link in links[:MAX_CARD_SCAN]:
         if not _visible_body(link):
             continue
         href = link.get("href")
@@ -496,9 +497,9 @@ def parse_home(body):
         for href in navigation
     ):
         return {"items": [], "reason": "home_auth_unverified", "authenticated": False}
-    cards = tree.xpath('//*[@data-testid="feed-item"]')
-    if len(cards) > MAX_ITEMS:
-        cards = cards[:MAX_ITEMS]
+    # Hidden, malformed and repeated cards count towards the work limit, but
+    # only accepted recommendations count towards the result limit.
+    cards = tree.xpath('//*[@data-testid="feed-item"]')[:MAX_CARD_SCAN]
     items, seen = [], set()
     streamed = _streamed_home_segments(tree) if cards else {}
     all_panels = _selected_all_panels(tree) if cards else set()
@@ -564,6 +565,8 @@ def parse_home(body):
             item["total_item_price"] = total
         seen.add(identity)
         items.append(item)
+        if len(items) == MAX_ITEMS:
+            break
     if len(items) < MAX_ITEMS:
         for candidate in _visible_home_links(tree, seen):
             seen.add(candidate["id"])
