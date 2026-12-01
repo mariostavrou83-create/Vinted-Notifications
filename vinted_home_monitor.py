@@ -22,7 +22,7 @@ import vinted_home_controls as controls
 import vinted_seller as seller
 from logger import get_logger
 from vinted_buyer_priority import yield_to_purchase
-from vinted_home_feed import parse_home, parse_listing
+from vinted_home_feed import MAX_ITEMS, parse_home, parse_listing
 import vinted_home_activity as activity
 import vinted_home_comparison as comparison
 from vinted_home_matching import match_candidate, womens_clothing
@@ -44,6 +44,7 @@ RATE_RECOVERY_SECONDS = 600
 MAX_RATE_LIMIT_LEVEL = 4
 WORKER_STALL_SECONDS = 180
 MAX_AGE = 180
+STORAGE_RETRY_SECONDS = 1
 ROLES = ("seller",)
 COUNTERS = (
     "candidates",
@@ -115,6 +116,15 @@ def temporary_read_error(exc):
         exc.reason in {"unreadable", "http_error", "network"}
         and type(exc.status) is int and 500 <= exc.status < 600
     )
+
+
+def storage_busy(exc):
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return str(exc).lower() in {"database is locked", "database table is locked", "database is busy"}
 
 
 def saved_time(status, key):
@@ -298,6 +308,7 @@ class Monitor:
         self.next_home = {role: 0 for role in self.roles}
         self.empty_home_at = dict.fromkeys(self.roles, None)
         self.pending = {role: deque() for role in self.roles}
+        self.pending_notifications = {role: OrderedDict() for role in self.roles}
         self.deadline = {role: 0 for role in self.roles}
         self.page_reads = {role: deque() for role in self.roles}
         self.detail_reads = {role: deque() for role in self.roles}
@@ -310,6 +321,8 @@ class Monitor:
         self.searches = []
         self.searches_until = 0
         self.retry_at = dict.fromkeys(self.roles, 0)
+        self.reconnect_wait_since = {}
+        self.next_reconnect_check = dict.fromkeys(self.roles, 0)
         self.rate_limit_level = dict.fromkeys(self.roles, 0)
         self.rate_recovery_at = dict.fromkeys(self.roles, 0)
         self.next_detail_at = dict.fromkeys(self.roles, 0)
@@ -324,6 +337,8 @@ class Monitor:
         self.speedup_at = self.clock() + FAST_STEP_SECONDS
         self.fast_checks = 0
         self.last_status = dict.fromkeys(self.roles, None)
+        self.unwritten_status = {}
+        self.next_status_write = dict.fromkeys(self.roles, 0)
         self.read_delays = {role: {"home": 0, "listing": 0} for role in self.roles}
         for role in self.roles:
             try:
@@ -340,6 +355,9 @@ class Monitor:
                     if type(delay) is int and 0 <= delay <= 300:
                         self.read_delays[role][stage] = delay
                 self.retry_at[role] = saved_time(saved, "retry_at")
+                reconnect_wait = saved_time(saved, "reconnect_wait_since")
+                if 0 < reconnect_wait < self.retry_at[role]:
+                    self.reconnect_wait_since[role] = reconnect_wait
                 self.detail_retry_at[role] = saved_time(saved, "detail_retry_at")
                 self.last_detail_failure[role] = saved_time(saved, "last_detail_failure")
                 self.last_detail_ok[role] = saved_time(saved, "last_detail_ok")
@@ -388,6 +406,55 @@ class Monitor:
             self.retry_at[role] = max(self.retry_at[role], self.next_home[role])
             self.empty_home_at[role] = None
 
+    def write_status(self, role):
+        if role not in self.unwritten_status or self.clock() < self.next_status_write[role]:
+            return
+        try:
+            with closing(db._connect(timeout=0.1)) as conn, conn:
+                conn.execute(
+                    "INSERT INTO parameters(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    ("home_monitor_status_" + role, self.unwritten_status[role]),
+                )
+        except sqlite3.OperationalError as exc:
+            if not storage_busy(exc):
+                raise
+            self.next_status_write[role] = self.clock() + STORAGE_RETRY_SECONDS
+        else:
+            self.unwritten_status.pop(role)
+
+    def retry_ready(self, role, now):
+        if now >= self.retry_at[role]:
+            self.reconnect_wait_since.pop(role, None)
+            return True
+        since = self.reconnect_wait_since.get(role)
+        if since is None or now < self.next_reconnect_check[role]:
+            return False
+        self.next_reconnect_check[role] = now + 2
+        # A new same-role identity check is recorded atomically with the
+        # verified connection. Ordinary cookie rotations do not advance it.
+        table = "vinted_seller" if role == "seller" else "vinted_buyer"
+        try:
+            with closing(db._connect(timeout=0.1)) as conn:
+                verified = conn.execute(
+                    f"""SELECT 1 FROM {table} a JOIN finder_listing_accounts g ON g.role=?
+                    WHERE a.id=1 AND a.session IS NOT NULL AND a.user_id IS NOT NULL
+                    AND a.verified_at>? AND a.verified_at<=? AND g.blocked_at IS NULL""",
+                    (role, since, now),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if not storage_busy(exc):
+                raise
+            logger.warning("Home verified reconnect check deferred by SQLite lock: role=%s", role)
+            return False
+        if not verified:
+            return False
+        self.reconnect_wait_since.pop(role)
+        self.retry_at[role] = 0
+        self.next_home[role] = now
+        self.reader.close()
+        logger.info("Vinted Home monitor resuming after verified reconnect: role=%s", role)
+        return True
+
     def status(self, role, code, stage, http_status=None, *, detail_code=""):
         now = self.clock()
         if code == "checked" and http_status == 200:
@@ -417,6 +484,7 @@ class Monitor:
             "checked_at": now,
             "detail_code": detail_code if detail_code in SOURCE_CODES else "",
             "retry_at": self.retry_at[role],
+            "reconnect_wait_since": self.reconnect_wait_since.get(role, 0),
             "rate_limit_level": self.rate_limit_level[role],
             "rate_recovery_at": self.rate_recovery_at[role],
             "read_delays": self.read_delays[role],
@@ -445,14 +513,8 @@ class Monitor:
                     data, code="source_unavailable", stage="home", http_status=200,
                     detail_code="home_cards_unavailable", checked_at=self.empty_home_at[role],
                 )
-        with closing(search_settings.connection()) as conn, conn:
-            conn.execute(
-                "INSERT INTO parameters(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (
-                    "home_monitor_status_" + role,
-                    json.dumps(snapshot, separators=(",", ":")),
-                ),
-            )
+        self.unwritten_status[role] = json.dumps(snapshot, separators=(",", ":"))
+        self.write_status(role)
         self.last_status[role] = (state, now)
         logger.info(
             STATUS_LOG,
@@ -481,11 +543,14 @@ class Monitor:
 
     def tick(self):
         now = self.clock()
+        for role in self.roles:
+            self.write_status(role)
         if not enabled():
             if self.started:
                 self.reader.close()
                 for role in self.roles:
                     self.pending[role].clear()
+                    self.pending_notifications[role].clear()
                     self.finish_empty_home_window(role)
                     self.status(role, "disabled", "idle")
             self.started = False
@@ -509,7 +574,7 @@ class Monitor:
                     self.finish_empty_home_window(role)
                     self.next_home[role] = max(now, self.retry_at[role])
         for role in self.roles:
-            if now < self.retry_at[role]:
+            if not self.retry_ready(role, now):
                 continue
             reads = self.page_reads[role]
             while reads and reads[0] <= now - INTERVAL:
@@ -517,7 +582,9 @@ class Monitor:
             detail_reads = self.detail_reads[role]
             while detail_reads and detail_reads[0] <= now - INTERVAL:
                 detail_reads.popleft()
-            if self.target:
+            if self.pending_notifications[role]:
+                stage = "publish"
+            elif self.target:
                 stage = self.fast_stage(role, now)
                 if stage is None:
                     continue
@@ -536,8 +603,11 @@ class Monitor:
                 if reason:
                     self.reader.close()
                     self.pending[role].clear()
+                    self.pending_notifications[role].clear()
                     self.empty_home_at[role] = None
                     self.retry_at[role] = now + 300
+                    if reason == "account_unavailable":
+                        self.reconnect_wait_since[role] = now
                     self.next_home[role] = self.retry_at[role]
                     self.status(role, reason, "identity")
                     return
@@ -551,6 +621,9 @@ class Monitor:
                         logger.warning("Home buying-guide read deferred: error_type=%s", type(exc).__name__)
                     self.searches_until = now + 30
                 searches = self.searches
+                if stage == "publish":
+                    self.publish_pending(role)
+                    return
                 self.last_stage[role] = stage
                 if stage == "home":
                     reads.append(now)
@@ -584,7 +657,10 @@ class Monitor:
                     elif exc.stage in {"request", "listing_page"} and temporary_read_error(exc):
                         self.retry_at[role] = self.clock() + max(self.next_read_delay(role, stage), delay)
                     else:
-                        self.retry_at[role] = self.clock() + max(300, delay)
+                        failure_at = self.clock()
+                        self.retry_at[role] = failure_at + max(300, delay)
+                        if code == "credentials" and exc.status == 401 and delay == 0:
+                            self.reconnect_wait_since[role] = failure_at
                     self.finish_empty_home_window(role)
                     self.next_home[role] = self.retry_at[role]
                 else:
@@ -601,6 +677,9 @@ class Monitor:
                         self.next_detail_at[role] = self.retry_at[role]
                 self.status(role, code, stage, exc.status)
             except Exception as exc:  # noqa: BLE001 -- isolate parsing/storage failures
+                if storage_busy(exc):
+                    self.defer_storage(role, stage)
+                    return
                 self.pending[role].clear()
                 self.empty_home_at[role] = None
                 self.retry_at[role] = self.clock() + 300
@@ -634,6 +713,8 @@ class Monitor:
             return 1
         role = self.role
         next_read = self.next_home[role]
+        if self.pending_notifications[role]:
+            next_read = min(next_read, self.clock())
         if self.pending[role] and len(self.detail_reads[role]) < MAX_DETAILS:
             next_detail = max(self.next_detail_at[role], self.detail_retry_at[role])
             next_read = min(next_read, next_detail)
@@ -762,7 +843,7 @@ class Monitor:
             }
             self.counts[role]["fresh"] += 1
             self.counts[role]["feed_verified"] += 1
-            self.notify_item(item, age, role, self.searches)
+            self.notify_or_defer(item, age, role, self.searches, "home")
             self.recheck_until.pop(identifier, None)
             self.remember(identifier, self.clock())
         repeated = self.counts[role]["duplicates"] + self.counts[role]["previously_seen_expired"]
@@ -901,10 +982,40 @@ class Monitor:
             item["size_title"] = candidate.get("size_title", "")
         if not item.get("photos") and candidate.get("photo"):
             item["photo"] = candidate["photo"]
-        self.notify_item(item, age, role, searches)
-        self.status(role, "checked", "listing", 200)
+        if self.notify_or_defer(item, age, role, searches, "listing"):
+            self.status(role, "checked", "listing", 200)
 
-    def notify_item(self, item, age, role, searches):
+    def defer_storage(self, role, stage):
+        # This may follow a real GET. Retain its slot, candidates and deadlines
+        # and cap only the local retry, never Vinted's Retry-After.
+        self.retry_at[role] = max(self.retry_at[role], self.clock() + STORAGE_RETRY_SECONDS)
+        self.status(role, "storage_busy", stage)
+
+    def notify_or_defer(self, item, age, role, searches, stage):
+        if self.clock() >= self.retry_at[role]:
+            try:
+                self.notify_item(item, age, role, searches)
+                return True
+            except sqlite3.OperationalError as exc:
+                if not storage_busy(exc):
+                    raise
+                self.defer_storage(role, stage)
+        pending = self.pending_notifications[role]
+        pending.setdefault(str(item["id"]), (item, age))
+        if len(pending) > MAX_ITEMS:
+            pending.popitem(last=False)
+        return False
+
+    def publish_pending(self, role):
+        pending = self.pending_notifications[role]
+        while pending:
+            identifier, (item, age) = next(iter(pending.items()))
+            if self.clock() < age["checked_at"] + MAX_AGE - age["max_age_seconds"]:
+                # This card was already verified. Retry the SQLite work only.
+                self.notify_item(item, age, role, self.searches, enrich=False)
+            del pending[identifier]
+
+    def notify_item(self, item, age, role, searches, *, enrich=True):
         if not controls.source_selected(role):
             return
         if not womens_clothing(item):
@@ -940,8 +1051,13 @@ class Monitor:
                 )
             _record_decision(item, age["checked_at"], "qualified" if match else "recommendation", role,
                              search["id"] if search else None)
-            if not match and eligible and self.clock() + 6 < age["checked_at"] + MAX_AGE - age["max_age_seconds"]:
-                self.enrich_photo(item, searches, eligible, age, role)
+            if enrich and not match and eligible and self.clock() + 6 < age["checked_at"] + MAX_AGE - age["max_age_seconds"]:
+                try:
+                    self.enrich_photo(item, searches, eligible, age, role)
+                except sqlite3.OperationalError as exc:
+                    if not storage_busy(exc):
+                        raise
+                    logger.warning("Home optional photo enrichment deferred by SQLite lock")
 
     def enrich_photo(self, item, searches, eligible, age, role):
         from vinted_style_photos import photo_matches
