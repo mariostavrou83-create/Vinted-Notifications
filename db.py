@@ -1,5 +1,6 @@
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from traceback import print_exc
 
@@ -7,6 +8,10 @@ from sqlite_write_audit import AuditedConnection, enabled as write_audit_enabled
 
 DB_PATH = "./data/vinted_notifications.db"
 _batch_connections = threading.local()
+_UNSENT_HOME_OUTBOX = """alert_outbox.platform='vinted'
+    AND alert_outbox.telegram_message_id IS NULL
+    AND alert_outbox.user_status NOT IN ('pass','bought')
+    AND alert_outbox.status IN ('cancelled','failed') AND alert_outbox.leased_until<=?"""
 
 
 class _BatchConnection(AuditedConnection):
@@ -171,7 +176,6 @@ def add_item_to_db(
                 conn.rollback()
                 return False
         if discovery:
-            import time
             from home_routing_store import note_original
             native, recorded = note_original(conn, id, title, price, currency, photo_url, alert, time.time())
             if not native:
@@ -180,7 +184,15 @@ def add_item_to_db(
             # Keep an independently routed Home event even if the native row already exists.
             conn.execute("SAVEPOINT home_native_item")
         recommendation = query_id is None and discovery.get("reason") == "recommendation"
-        if not recommendation and cursor.execute("SELECT 1 FROM items WHERE item=?", (id,)).fetchone():
+        known_item = not recommendation and cursor.execute(
+            "SELECT 1 FROM items WHERE item=?", (id,),
+        ).fetchone() is not None
+        if known_item and not (
+            discovery and cursor.execute(
+                f"SELECT 1 FROM alert_outbox WHERE item_id=? AND {_UNSENT_HOME_OUTBOX}",
+                (str(id), time.time()),
+            ).fetchone()
+        ):
             # A borrowed batch connection stays open after this helper returns.
             # End the duplicate's transaction before another item is recorded.
             from search_match_audit import record
@@ -190,7 +202,7 @@ def add_item_to_db(
             return False
         # Unguided Home recommendations are deduplicated by the outbox. A later
         # saved-search match can still attach its guide to that same listing.
-        if not recommendation:
+        if not recommendation and not known_item:
             cursor.execute(
                 "INSERT INTO items (item, title, price, currency, timestamp, photo_url, query_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (id, title, price, currency, timestamp, photo_url, query_id),
@@ -202,10 +214,8 @@ def add_item_to_db(
                 (timestamp, query_id),
             )
         if alert is not None:
-            import time
-
             inserted = cursor.execute(
-                """INSERT INTO alert_outbox
+                f"""INSERT INTO alert_outbox
                 (item_id,query_id,search_name,content,url,title,price,currency,photo_url,
                  reference_id,found_at,photo_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(item_id) DO UPDATE SET query_id=excluded.query_id, search_name=excluded.search_name,
@@ -214,8 +224,7 @@ def add_item_to_db(
                 found_at=excluded.found_at,status='pending',attempts=0,next_attempt=0,error='',
                 photo_status=excluded.photo_status,photo_attempts=0,photo_next_attempt=0,photo_error='',
                 lease_token=NULL,leased_until=0
-                WHERE ? AND alert_outbox.platform='vinted' AND alert_outbox.telegram_message_id IS NULL
-                AND alert_outbox.status IN ('cancelled','failed') AND alert_outbox.leased_until<=?""",
+                WHERE ? AND {_UNSENT_HOME_OUTBOX}""",
                 (
                     str(id),
                     query_id,
@@ -242,7 +251,7 @@ def add_item_to_db(
                         )
                         else "none"
                     ),
-                    recommendation,
+                    bool(discovery),
                     time.time(),
                 ),
             ).rowcount
