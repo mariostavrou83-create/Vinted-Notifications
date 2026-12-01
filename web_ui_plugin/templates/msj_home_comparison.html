@@ -1,0 +1,95 @@
+{% extends 'msj_base.html' %}
+{% block content %}
+<div class="page-heading">
+  <div>
+    <h1>Home comparison</h1>
+    <p class="muted">Compare Jane Norman under £10, Firetrap jackets and Denim Co jackets, in UK 4–14.</p>
+  </div>
+  <a class="secondary" href="{{url_for('vinted_home_page')}}">Vinted Home</a>
+</div>
+
+<section class="card-body search-card">
+  {% if report.state == 'running' %}
+  <p>Started {{uk_time(report.started_at)}}. Finishes {{uk_time(report.ends_at)}}.</p>
+  {% elif report.state in ['stopped','finished'] %}
+  <p>Ran from {{uk_time(report.started_at)}} to {{uk_time(report.stopped_at or report.ends_at)}}.</p>
+  {% else %}
+  <p>Run a 24-hour comparison using live MSJ Home pages, sampled catalogue pages and the buying account’s Home.</p>
+  {% endif %}
+  <form method="post">
+    <input type="hidden" name="csrf" value="{{csrf}}">
+    {% if report.state == 'running' %}
+    <button class="secondary" name="action" value="stop">Stop comparison</button>
+    {% else %}
+    <button class="primary" name="action" value="start">{{'Run again' if report.started_at else 'Start 24-hour comparison'}}</button>
+    {% endif %}
+  </form>
+</section>
+
+{% if report.started_at %}
+<h2>Catalogue overlap</h2>
+<p class="muted">Counts are unique listings first seen after each catalogue’s initial page. A card can appear on Home without triggering a Telegram alert.</p>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Search</th><th>New in sample</th><th>Seen on MSJ Home</th><th>Seen on buying Home</th><th>Home alerts</th><th>Saved-search alerts</th><th>Median list price</th></tr></thead>
+    <tbody>
+      {% for source, row in report.cohorts.items() %}
+      {% set checked = report.sources.get(source, {}).get('pages', 0) %}
+      <tr>
+        <th scope="row">{{row.label}}</th>
+        {% if checked %}
+        <td>{{row.newer}}</td><td>{{row.seller}}</td><td>{{row.buyer}}</td>
+        <td>{{row.home_alert}}</td><td>{{row.search_alert}}</td>
+        <td>{{'£%.2f'|format(row.median_price) if row.median_price is not none else '—'}}</td>
+        {% else %}
+        <td colspan="6">Awaiting first readable page</td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<h2>Pages checked</h2>
+<ul>
+  {% for source, label in sources.items() %}
+  {% set row = report.sources.get(source, {}) %}
+  <li>{{label}} · {{row.get('pages', 0)}} pages logged{% if row.get('first_ok') %}, {{uk_time(row.first_ok)}} to {{uk_time(row.last_ok)}}{% endif %}{% if row.get('error') %}. Latest check {{row.error|replace('_', ' ')}}.{% endif %}</li>
+  {% endfor %}
+</ul>
+<p class="muted">The buying feed is checked less often than live MSJ Home. Listings can sell or disappear between checks.</p>
+
+<h2>Standout listings seen only on buying Home ({{total_picks}})</h2>
+<p class="muted">Shows distinctive styles with at least £15 estimated profit from similar completed sales, after fees, estimated postage and a £5 reserve.</p>
+<p class="muted">These appeared on the buying feed during the MSJ sample window. Older listings can be suggested again. Where Vinted gives a listing time, it is shown below.</p>
+{% if picks %}
+<div class="finds-grid shortlist-grid">
+  {% for card in picks %}
+  <article class="search-card find-card shortlist-card">
+    {% if card.photo %}<a class="find-picture" href="{{card.url}}" target="_blank" rel="noopener noreferrer"><img src="{{card.photo}}" alt="" loading="lazy"></a>{% endif %}
+    <div class="card-body">
+      <h3><a href="{{card.url}}" target="_blank" rel="noopener noreferrer">{{card.title}}</a></h3>
+      <p class="muted">{{card.brand}}{% if card.size %} · {{card.size}}{% endif %} · {{uk_time(card.seen)}}</p>
+      {% if card.listed_at %}<p class="muted">Listed {{uk_time(card.listed_at)}}</p>{% endif %}
+      <p>{{card.reason}}</p>
+      <dl class="shortlist-prices">
+        <div><dt>Est. all-in</dt><dd>£{{money(card.total)}}</dd></div>
+        <div><dt>Est. resale</dt><dd>£{{money(card.resale)}}</dd></div>
+        <div><dt>Est. profit</dt><dd>£{{money(card.profit)}}</dd></div>
+      </dl>
+      <p class="muted">{{card.basis}}</p>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% if pages > 1 %}
+<nav class="pagination" aria-label="Buying Home picks">
+  {% if page > 1 %}<a href="{{url_for('vinted_home_comparison', page=page-1)}}">Previous</a>{% endif %}
+  <span>Page {{page}} of {{pages}}</span>
+  {% if page < pages %}<a href="{{url_for('vinted_home_comparison', page=page+1)}}">Next</a>{% endif %}
+</nav>
+{% endif %}
+{% else %}
+<p>No listings have met the style and profit criteria yet.</p>
+{% endif %}
+{% endif %}
+{% endblock %}
