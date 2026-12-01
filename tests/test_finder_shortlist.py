@@ -45,6 +45,18 @@ class ShortlistTests(DatabaseFixture, unittest.TestCase):
                 conn.execute("INSERT INTO vinted_alert_details VALUES (?,?)",
                              (item_id, json.dumps(details)))
 
+    def guide(self, query_id, title, *, brand_id=None, cap=None):
+        url = "https://www.vinted.co.uk/catalog?catalog[]=1904"
+        if brand_id is not None:
+            url += f"&brand_ids[]={brand_id}"
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE queries SET query=?,query_name=? WHERE id=?", (url, title, query_id))
+            conn.execute(
+                """INSERT INTO finder_buy_guides(query_id,guidance,display_name,style_alert_cap)
+                   VALUES (?, ?, ?, ?)""",
+                (query_id, "Check the named construction in the catalogue search.", title, cap),
+            )
+
     def test_private_tab_uses_both_home_roles_and_saved_searches(self):
         forbidden = self.client.get("/worth-a-look")
         self.assertEqual(forbidden.status_code, 302)
@@ -116,7 +128,8 @@ class ShortlistTests(DatabaseFixture, unittest.TestCase):
         zone = ZoneInfo("Europe/London")
         start = datetime(2026, 11, 22, tzinfo=zone).timestamp()
         end = datetime(2026, 11, 28, tzinfo=zone).timestamp()
-        title = "Fitted leather biker jacket"
+        self.guide(1, "Genuine leather biker jackets")
+        title = "Fitted genuine leather biker jacket"
         self.add("40001", title, found=start - 60, sent=start,
                  details={"home_discovery": {"source_role": "seller"}})
         self.add("40002", title, found=end - 60, sent=end - 1, query=1)
@@ -135,6 +148,7 @@ class ShortlistTests(DatabaseFixture, unittest.TestCase):
         self.assertIn('aria-current="page">22–27 Nov picks', body)
         self.assertIn("MSJ Home · 22 Nov · 00:00", body)
         self.assertIn("Saved search · 27 Nov · 23:59", body)
+        self.assertIn('Fits <a href="/search/1">Genuine leather biker jackets</a>', body)
         for item_id in ("40001", "40002"):
             self.assertIn("www.vinted.co.uk/items/" + item_id, body)
         for item_id in ("40003", "40004", "40005", "40006", "40007", "40008", "40009"):
@@ -149,19 +163,21 @@ class ShortlistTests(DatabaseFixture, unittest.TestCase):
     def test_november_margin_uses_completed_sales_and_five_pound_reserve(self):
         self.owner()
         found = datetime(2026, 11, 24, 12, tzinfo=ZoneInfo("Europe/London")).timestamp()
+        self.guide(1, "155 Jane Norman - Knitwear and crochet boleros", brand_id=5415)
+        self.guide(2, "Genuine leather biker jackets", cap=2500)
+        self.guide(3, "Beaded evening halters")
         with closing(search_settings.connection()) as conn, conn:
-            conn.execute("INSERT INTO search_buying_guide(query_id,resale_low) VALUES (1,7000)")
-        self.add("50001", "Cable knit jumper", found=found,
-                 details={"budget": {"item": 800, "total": 1100}})
-        self.add("50002", "Cable knit cardigan", found=found,
-                 details={"budget": {"item": 800, "total": 1101}})
-        self.add("50003", "Fitted leather biker jacket", found=found, query=1)
-        self.add("50004", "Fitted leather biker jacket", found=found, price="22.00")
-        self.add("50005", "Fitted leather biker jacket with holes", found=found)
+            conn.execute("INSERT INTO search_buying_guide(query_id,resale_low) VALUES (2,7000)")
+        self.add("50001", "Jane Norman cerise crochet bolero", found=found, query=1,
+                 details={"brand": "Jane Norman", "budget": {"item": 800, "total": 1100}})
+        self.add("50002", "Jane Norman pink crochet bolero", found=found, query=1,
+                 details={"brand": "Jane Norman", "budget": {"item": 800, "total": 1101}})
+        self.add("50003", "Fitted genuine leather biker jacket", found=found, query=2)
+        self.add("50004", "Fitted genuine leather biker jacket", found=found, price="22.00", query=2)
+        self.add("50005", "Fitted genuine leather biker jacket with holes", found=found, query=2)
         self.add("50006", "Jean style jacket with leather look", found=found)
-        self.add("50007", "Cable knit sweater", found=found, price="11.00",
-                 details={"budget": {"item": 1100, "total": 1300}})
-        sales = {"cable_knit": [3600, 2]}
+        self.add("50007", "Beaded draped silk halter", found=found, query=3, details={"brand": "Sample label"})
+        sales = {"crochet_bolero:jane norman": [3600, 2], "beaded_halter": [7000, 2]}
         path = "/worth-a-look?collection=november-picks"
         with patch.dict("os.environ", {"MSJ_SHORTLIST_SALES": json.dumps(sales)}):
             profit = self.client.get(path + "&view=profit").get_data(as_text=True)
@@ -171,36 +187,50 @@ class ShortlistTests(DatabaseFixture, unittest.TestCase):
         self.assertIn("£20.00", profit)
         self.assertIn("a £5 reserve", profit)
         self.assertNotIn("Low end of your buying guide", all_picks)
-        self.assertNotIn("/items/50003", profit)
-        self.assertIn("/items/50003", all_picks)
-        self.assertIn("/items/50004", all_picks)
-        self.assertNotIn("/items/50004", profit)
+        for item_id in ("50002", "50003", "50007"):
+            self.assertIn("/items/" + item_id, all_picks)
+            self.assertNotIn("/items/" + item_id, profit)
         self.assertLess(all_picks.index("/items/50001"), all_picks.index("/items/50003"))
-        for item_id in ("50002", "50005", "50006", "50007"):
+        for item_id in ("50004", "50005", "50006"):
             self.assertNotIn("/items/" + item_id, all_picks)
 
-    def test_november_standouts_require_identifiable_construction(self):
+    def test_november_standouts_require_close_match_to_a_saved_guide(self):
         self.owner()
         found = datetime(2026, 11, 25, 12, tzinfo=ZoneInfo("Europe/London")).timestamp()
+        for query_id, title, brand_id in (
+            (1, "Jane Norman - Knitwear and crochet boleros", 5415),
+            (2, "Genuine leather biker jackets", None),
+            (3, "Cop Copine - Asymmetric fitted tops", 3),
+            (4, "Bebe - Mesh and asymmetric dress", 4),
+            (5, "Desigual - Patchwork zip knit", 5),
+            (6, "Karen Millen - Crochet cardigan", 6),
+            (7, "Firetrap - Utility and funnel jackets", 6801),
+            (8, "Motel Rocks - Asymmetric fitted tops", 8),
+        ):
+            self.guide(query_id, title, brand_id=brand_id)
         examples = (
-            "Playing-card jersey blazer",
-            "Cerise crochet bolero",
-            "Velvet military waistcoat",
-            "Vintage fitted genuine-leather zip jacket",
-            "Asymmetrical vest",
-            "Red rhinestone cutout dress",
-            "Funnel-neck biker jacket",
-            "Patchwork zip knit",
-            "Beaded crochet cardigan",
+            (1, "Jane Norman", "Cerise crochet bolero"),
+            (2, "Mango", "Vintage fitted genuine-leather zip jacket"),
+            (3, "Cop Copine", "Asymmetrical vest"),
+            (4, "Bebe", "Red rhinestone cutout dress"),
+            (5, "Desigual", "Patchwork zip knit"),
+            (6, "Karen Millen", "Beaded crochet cardigan"),
+            (7, "Firetrap", "Fitted funnel-neck biker jacket"),
         )
-        for index, title in enumerate(examples, 60001):
-            self.add(str(index), title, found=found)
-        self.add("60010", "Black zip jacket #vintage #y2k", found=found)
-        self.add("60011", "Bershka plain jumper", found=found)
+        for index, (query_id, brand, title) in enumerate(examples, 60001):
+            self.add(str(index), title, found=found, query=query_id, details={"brand": brand})
+        self.add("60008", "Funnel neck jacket", found=found, query=7, details={"brand": "Firetrap"})
+        self.add("60009", "Black zip jacket #vintage #y2k", found=found, query=7, details={"brand": "Firetrap"})
+        self.add("60010", "Ribbed asymmetric vest", found=found, query=8, details={"brand": "Motel Rocks"})
+        self.add("60011", "Plain knit bolero", found=found, query=1, details={"brand": "Jane Norman"})
+        self.add("60012", "Fitted funnel neck biker jacket", found=found, query=7, details={"brand": "Hollister"})
         body = self.client.get("/worth-a-look?collection=november-picks&view=standout").get_data(as_text=True)
-        for index, title in enumerate(examples, 60001):
+        for index, (_, _, title) in enumerate(examples, 60001):
             with self.subTest(title=title):
                 self.assertIn("/items/" + str(index), body)
-        self.assertNotIn("/items/60010", body)
-        self.assertNotIn("/items/60011", body)
-        self.assertIn("Resale needed for £20 profit", body)
+        for item_id in range(60008, 60013):
+            self.assertNotIn("/items/" + str(item_id), body)
+        self.assertIn('Fits <a href="/search/7">Firetrap - Utility and funnel jackets</a>', body)
+        self.assertIn("Fitted utility jacket", body)
+        self.assertIn("Close style match", body)
+        self.assertNotIn("Est. £20+ profit", body)
