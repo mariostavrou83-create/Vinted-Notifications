@@ -868,8 +868,10 @@ def exclusive(*, wait_seconds=0, background=False):
             os.close(fd)
 
 
-def cipher():
+def cipher(*, create=True):
     path = Path(db.DB_PATH).resolve().parent / "vinted-buyer.key"
+    if not create:
+        return Fernet(path.read_bytes())
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -884,9 +886,12 @@ def encrypt(data):
     return cipher().encrypt(json.dumps(data).encode())
 
 
-def decrypt(data):
+def decrypt(data, *, existing_key_only=False):
     try:
-        return json.loads(cipher().decrypt(data)) if data else None
+        if not data:
+            return None
+        decryptor = cipher(create=False) if existing_key_only else cipher()
+        return json.loads(decryptor.decrypt(data))
     except (InvalidToken, ValueError, TypeError):
         logger.warning("Vinted saved session unavailable: operation=decrypt")
         raise BuyerError(
@@ -1089,10 +1094,12 @@ def proxy_url(value):
     return value.rstrip("/")
 
 
-def network_configuration(*, validate=True):
+def network_configuration(*, validate=True, existing_key_only=False):
     with closing(connection()) as conn:
         saved = conn.execute(f"SELECT network FROM {account_table('vinted_buyer')} WHERE id=1").fetchone()
-    values = decrypt(saved[0]) if saved and saved[0] else {}
+    values = {}
+    if saved and saved[0]:
+        values = decrypt(saved[0], existing_key_only=True) if existing_key_only else decrypt(saved[0])
     configured_proxy = values.get("proxy") or os.environ.get(
         "VINTED_BUYER_PROXY_URL", ""
     )
@@ -1148,9 +1155,11 @@ def _session_storage_clock():
 
 
 class Client:
-    def __init__(self, saved=None):
+    def __init__(self, saved=None, *, existing_key_only=False):
         self.account_role = current_role()
-        self.network = network_configuration()
+        self.network = (
+            network_configuration(existing_key_only=True) if existing_key_only else network_configuration()
+        )
         self.session = BrowserSession()
         self.solver_attempted = False
         self.solver_diagnostics = {}
