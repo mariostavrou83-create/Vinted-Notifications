@@ -402,6 +402,8 @@ def check_health(now):
                 if before == code:
                     continue
                 state["signals"][label] = code
+                if not code and label == "MSJ Vinted Home":
+                    continue
                 heading = label + (" · update" if code else " · recovered")
                 enqueue(
                     conn,

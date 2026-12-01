@@ -13,6 +13,7 @@ from vinted_home_looks import matching_looks
 from vinted_home_sizes import over_limit
 
 PREP_ALLOWANCE = 300
+NOVEMBER_RESERVE = 500
 MIN_PROFIT = 1500
 HIGH_PROFIT = 2000
 MIN_STOCK_PROFIT = 800
@@ -23,8 +24,20 @@ FILTERS = (
     ("vintage", "Vintage & Y2K"),
     ("stock", "Good stock"),
 )
+NOVEMBER_FILTERS = (
+    ("all", "All picks"),
+    ("profit", "£20+ potential"),
+    ("standout", "Standout pieces"),
+)
 
 STYLE_NAMES = {
+    "graphic_blazer": "Graphic-print jersey or stretch blazer",
+    "crochet_bolero": "Crochet bolero or shrug",
+    "military_waistcoat": "Detailed military waistcoat",
+    "asymmetric_vest": "Asymmetric vest or cami",
+    "embellished_dress": "Embellished cut-out or shaped dress",
+    "patchwork_zip_knit": "Patchwork zip knit",
+    "embellished_cardigan": "Embellished crochet or lace cardigan",
     "afghan_coat": "Penny Lane or Afghan coat",
     "fur_hood_bomber": "Fitted fur-hood outerwear",
     "leather_jacket": "Shaped leather jacket",
@@ -77,6 +90,17 @@ ADDITIONAL_LOOKS = tuple({
     "shaped_skirt": (("skirt|skort", "midi|maxi", "asymmetric|asymmetrical|bias cut|hanky hem|tiered|ruffle hem"),),
     "sport_capri": (("capri|capris|cropped|3 4 length", "track pants|track trousers|track bottoms|climacool"),),
 }.items())
+NOVEMBER_LOOKS = tuple({
+    "graphic_blazer": (("graphic|playing card|playing cards|placement print", "jersey|stretch", "blazer|tailored jacket"),),
+    "crochet_bolero": (("crochet|crocheted|openwork|pointelle", "bolero|shrug"),),
+    "military_waistcoat": (("military|marching band|hussar", "velvet|brocade|embroidered|braided", "waistcoat|vest|gilet"),),
+    "asymmetric_vest": (("asymmetric|asymmetrical|uneven hem", "vest|tank top|waistcoat|cami"),),
+    "embellished_dress": (("rhinestone|rhinestones|diamante|beaded|sequins|embellished", "cutout|cut out|draped|asymmetric|asymmetrical|bodycon", "dress"),),
+    "leather_jacket": (("genuine leather|real leather|suede", "fitted|biker|racer|cropped", "jacket|bomber"),),
+    "funnel_jacket": (("funnel neck|stand collar", "biker|racer", "jacket|bomber"),),
+    "patchwork_zip_knit": (("patchwork|mixed knit", "zip|zip up|full zip|zip through|zip front", "knit|cardigan|jumper|sweater"),),
+    "embellished_cardigan": (("beaded|embroidered|diamante|embellished", "crochet|pointelle|openwork|lace", "cardigan|shrug|bolero"),),
+}.items())
 Y2K_CUTS = {
     "afghan_coat", "fur_hood_bomber", "leather_jacket", "funnel_jacket",
     "graphic_mesh_top", "mesh_top", "lace_bell_top", "lace_cami",
@@ -85,8 +109,12 @@ Y2K_CUTS = {
 }
 OUTERWEAR = {
     "afghan_coat", "fur_hood_bomber", "leather_jacket", "funnel_jacket",
-    "utility_jacket", "peacoat", "herringbone_blazer", "embroidered_blazer",
+    "utility_jacket", "peacoat", "herringbone_blazer", "embroidered_blazer", "graphic_blazer",
 }
+STANDOUT_LOOKS = Y2K_CUTS | {
+    "beaded_evening_top", "embroidered_blazer", "fine_cardigan", "pinstripe_blazer",
+    "ralph_cable", "ralph_feminine", "ralph_zip", "sport_capri", "utility_jacket",
+} | {key for key, _ in NOVEMBER_LOOKS}
 ERA_PATTERN = r"(?:vintage|y2k|(?:19)?[789]0s|(?:20)?00s|old label)"
 PERIOD = re.compile(rf"\b{ERA_PATTERN}\b")
 PERIOD_STYLE = r"(?:inspired(?: by)?|style|vibes?|look|aesthetic|effect|wash)"
@@ -171,7 +199,7 @@ def estimate_total(details, row, price):
     return estimate["total"]
 
 
-def shortlist_entry(row, references):
+def shortlist_entry(row, references, *, historical=False):
     url = item_url(row["url"], row["item_id"])
     title = clean(row["title"], 500)
     price = vinted_budget.money({"amount": row["price"], "currency_code": "GBP"})
@@ -201,7 +229,8 @@ def shortlist_entry(row, references):
     if quality in {"blocked", "weak_high_street"}:
         return None
 
-    looks = set(matching_looks(name, desc, additional=ADDITIONAL_LOOKS))
+    additional = ADDITIONAL_LOOKS + NOVEMBER_LOOKS if historical else ADDITIONAL_LOOKS
+    looks = set(matching_looks(name, desc, additional=additional))
     if "ralph lauren" not in brand_key:
         looks.difference_update({"ralph_cable", "ralph_zip", "ralph_feminine"})
     if quality == "period_high_street" and not looks:
@@ -216,25 +245,32 @@ def shortlist_entry(row, references):
     # Require either a reference match or a recognisable shape at a trade price.
     default_cap = 2000 if looks & OUTERWEAR else 1800 if "ralph lauren" in brand_key else 1200
     stock_cap = min(caps, default=default_cap)
-    stock = bool(looks or photo_match) and total <= stock_cap
-    if pence(row["max_buy"], 100) and price > row["max_buy"]:
-        stock = False
+    within_buy_cap = not pence(row["max_buy"], 100) or price <= row["max_buy"]
+    stock = bool(looks or photo_match) and total <= stock_cap and within_buy_cap
 
     resale = basis = None
     similar_brand = brand_key
     if brand_key == "ralph lauren" and "polo ralph lauren" in label:
         similar_brand = "polo ralph lauren"
     comparable = similar_sale(looks, similar_brand, references)
-    if pence(row["resale_low"], 1000) and (guide_match or looks):
+    if not historical and pence(row["resale_low"], 1000) and (guide_match or looks):
         resale, basis = row["resale_low"], "Low end of your buying guide"
     if comparable and (resale is None or comparable[0] <= resale):
         resale, count = comparable
         basis = f"From {count} similar completed sale{'s' if count != 1 else ''}"
-    profit = resale - total - PREP_ALLOWANCE if resale is not None else None
-    high_margin = profit is not None and profit >= MIN_PROFIT
+    reserve = NOVEMBER_RESERVE if historical else PREP_ALLOWANCE
+    profit = resale - total - reserve if resale is not None else None
+    minimum_profit = HIGH_PROFIT if historical else MIN_PROFIT
+    high_margin = profit is not None and profit >= minimum_profit
     if profit is not None and profit < MIN_STOCK_PROFIT:
         stock = False
-    if not (high_margin or vintage or stock):
+    standout = False
+    if historical:
+        guide_style = guide_match and home.get("reason") in {"scraper_look", "scraper_style"}
+        standout = bool(looks & STANDOUT_LOOKS or period_claim or photo_match or guide_style)
+        if not (high_margin or standout):
+            return None
+    elif not (high_margin or vintage or stock):
         return None
     label = home.get("source_role")
     source = {"seller": "MSJ Home", "buyer": "Buying account Home"}.get(label, "Vinted Home") if from_home else "Saved search"
@@ -250,27 +286,31 @@ def shortlist_entry(row, references):
         "photo": photo,
         "reference_id": row["reference_id"],
         "guide_name": row["guide_name"] or (row["search_name"] if row["query_id"] else None),
-        "reason": "Matches your reference photos" if photo_match else STYLE_NAMES.get(style),
+        "reason": "Matches your reference photos" if photo_match else (
+            STYLE_NAMES.get(style) or ("Matches your buying guide" if standout else None)
+        ),
         "source": source,
-        "seen": row["found_at"],
+        "seen": row["seen_at"],
         "price": price,
         "total": total,
         "resale": resale,
         "basis": basis,
         "profit": profit,
-        "needed": total + PREP_ALLOWANCE + MIN_PROFIT,
+        "needed": total + reserve + minimum_profit,
         "profit_band": HIGH_PROFIT if high_margin and profit >= HIGH_PROFIT else MIN_PROFIT if high_margin else 0,
         "vintage": vintage,
         "vintage_label": "Vintage listed" if period_claim else "Y2K cut",
         "stock": stock,
+        "standout": standout,
     }
 
 
-def review(conn, start, end, selected, page):
-    """Read the chosen day's history without changing alert state or refreshing listings."""
+def review(conn, start, end, selected, page, *, historical=False):
+    """Read alert history without changing alert state or refreshing listings."""
     references = sale_references()
+    timestamp = "a.sent_at" if historical else "a.found_at"
     rows = conn.execute(
-        """SELECT a.item_id,a.query_id,a.search_name,a.title,a.url,a.price,a.photo_url,a.found_at,
+        f"""SELECT a.item_id,a.query_id,a.search_name,a.title,a.url,a.price,a.photo_url,{timestamp} AS seen_at,
                   substr(a.content,1,1)='🏠' AS is_home,v.payload,
                   COALESCE(d.reference_id,vg.reference_id,a.reference_id) AS reference_id,
                   vg.display_name AS guide_name,vg.style_alert_cap AS style_cap,
@@ -282,21 +322,28 @@ def review(conn, start, end, selected, page):
            LEFT JOIN search_buying_guide g ON g.query_id=a.query_id
            LEFT JOIN vinted_search_budgets b ON b.query_id=a.query_id
            WHERE a.platform='vinted' AND a.currency='GBP' AND a.status='sent'
-             AND a.user_status NOT IN ('pass','bought') AND a.found_at>=? AND a.found_at<?""",
+             AND a.user_status NOT IN ('pass','bought') AND {timestamp}>=? AND {timestamp}<?""",
         (start, end),
     ).fetchall()
-    cards = [entry for row in rows if (entry := shortlist_entry(row, references))]
+    cards = [entry for row in rows if (entry := shortlist_entry(row, references, historical=historical))]
     counts = {
         "all": len(cards),
         "profit": sum(bool(card["profit_band"]) for card in cards),
         "vintage": sum(card["vintage"] for card in cards),
         "stock": sum(card["stock"] for card in cards),
+        "standout": sum(card["standout"] for card in cards),
     }
     if selected == "profit":
         cards = [card for card in cards if card["profit_band"]]
     elif selected != "all":
         cards = [card for card in cards if card[selected]]
-    cards.sort(key=lambda card: (card["profit_band"], card["vintage"], card["seen"], card["url"]), reverse=True)
+    if historical:
+        cards.sort(key=lambda card: (
+            card["profit_band"], card["profit"] if card["profit_band"] else 0,
+            card["vintage"], -card["total"], card["seen"], card["url"],
+        ), reverse=True)
+    else:
+        cards.sort(key=lambda card: (card["profit_band"], card["vintage"], card["seen"], card["url"]), reverse=True)
     pages = max(1, (len(cards) + ROWS_PER_PAGE - 1) // ROWS_PER_PAGE)
     page = min(page, pages)
     offset = (page - 1) * ROWS_PER_PAGE
