@@ -3,21 +3,31 @@
 <div class="page-heading">
   <div>
     <h1>Worth a look</h1>
+    {% if collection %}
+    <p class="muted">Distinctive pieces and £20+ estimates based on completed sales, from Home and saved-search alerts sent 22–27 November 2026.</p>
+    {% else %}
     <p class="muted">Promising buys from your Home and saved-search alerts. Open any you like and favourite them in Vinted.</p>
+    {% endif %}
   </div>
 </div>
 
+<nav class="shortlist-filters" aria-label="Worth a look collections">
+  <a href="{{url_for('worth_a_look')}}" {% if not collection %}aria-current="page"{% endif %}>Recent picks</a>
+  <a href="{{url_for('worth_a_look', collection='november-picks')}}" {% if collection %}aria-current="page"{% endif %}>22–27 Nov picks</a>
+</nav>
 <div class="shortlist-toolbar">
   <nav class="shortlist-filters" aria-label="Shortlist filters">
     {% for key, label in filters %}
-    <a href="{{url_for('worth_a_look', day=day, view=key)}}" {% if selected==key %}aria-current="page"{% endif %}>{{label}} <span>{{counts[key]}}</span></a>
+    <a href="{{url_for('worth_a_look', day=day, view=key, collection=collection)}}" {% if selected==key %}aria-current="page"{% endif %}>{{label}} <span>{{counts[key]}}</span></a>
     {% endfor %}
   </nav>
+  {% if not collection %}
   <nav class="shortlist-days" aria-label="Days in alert history">
     {% if day < 6 %}<a href="{{url_for('worth_a_look', day=day+1, view=selected)}}">Older</a>{% endif %}
     <strong>{{'Today' if day==0 else 'Yesterday' if day==1 else day_label}}</strong>
     {% if day > 0 %}<a href="{{url_for('worth_a_look', day=day-1, view=selected)}}">Newer</a><a href="{{url_for('worth_a_look', view=selected)}}">Today</a>{% endif %}
   </nav>
+  {% endif %}
 </div>
 
 {% if cards %}
@@ -36,7 +46,7 @@
       <div class="shortlist-tags">
         {% if card.profit_band %}<span class="margin">Est. £{{card.profit_band//100}}+ profit</span>{% endif %}
         {% if card.vintage %}<span>{{card.vintage_label}}</span>{% endif %}
-        {% if card.stock %}<span>Good stock</span>{% endif %}
+        {% if collection and card.standout %}<span>Standout</span>{% elif not collection and card.stock %}<span>Good stock</span>{% endif %}
       </div>
       {% if card.reason %}<p class="shortlist-reason">{{card.reason}}</p>{% endif %}
       {% if card.guide_name %}<p class="shortlist-meta">{{card.guide_name}}</p>{% endif %}
@@ -47,7 +57,7 @@
         <div><dt>Est. resale</dt><dd>£{{money(card.resale)}}</dd></div>
         <div><dt>Est. profit</dt><dd>£{{money(card.profit)}}</dd></div>
         {% else %}
-        <div><dt>Resale needed for £15 profit</dt><dd>£{{money(card.needed)}}</dd></div>
+        <div><dt>Resale needed for £{{20 if collection else 15}} profit</dt><dd>£{{money(card.needed)}}</dd></div>
         {% endif %}
       </dl>
       {% if card.basis and card.profit_band %}<p class="shortlist-meta">{{card.basis}}</p>{% endif %}
@@ -61,17 +71,21 @@
 </div>
 {% else %}
 <div class="empty">
-  <h2>{% if selected=='profit' %}No £15+ estimates for this day{% else %}No picks in this view for {{day_label}}{% endif %}</h2>
-  {% if selected!='all' %}<p><a href="{{url_for('worth_a_look',day=day)}}">Show all picks for this day</a></p>
-  {% elif day < 6 %}<p><a href="{{url_for('worth_a_look',day=day+1)}}">Browse the previous day</a></p>{% endif %}
+  <h2>{% if collection %}No picks in this view for {{day_label}}{% elif selected=='profit' %}No £15+ estimates for this day{% else %}No picks in this view for {{day_label}}{% endif %}</h2>
+  {% if selected!='all' %}<p><a href="{{url_for('worth_a_look',day=day,collection=collection)}}">{{'Show all November picks' if collection else 'Show all picks for this day'}}</a></p>
+  {% elif not collection and day < 6 %}<p><a href="{{url_for('worth_a_look',day=day+1)}}">Browse the previous day</a></p>{% endif %}
 </div>
 {% endif %}
 {% if pages > 1 %}
 <nav class="pagination" aria-label="Shortlist pages">
-  {% if page > 1 %}<a href="{{url_for('worth_a_look',day=day,view=selected,page=page-1)}}">Previous</a>{% endif %}
+  {% if page > 1 %}<a href="{{url_for('worth_a_look',day=day,view=selected,page=page-1,collection=collection)}}">Previous</a>{% endif %}
   <span>Page {{page}} of {{pages}}</span>
-  {% if page < pages %}<a href="{{url_for('worth_a_look',day=day,view=selected,page=page+1)}}">Next</a>{% endif %}
+  {% if page < pages %}<a href="{{url_for('worth_a_look',day=day,view=selected,page=page+1,collection=collection)}}">Next</a>{% endif %}
 </nav>
 {% endif %}
+{% if collection %}
+<p class="shortlist-note muted">Profit estimates use comparable completed sales and deduct fees, estimated postage and a £{{prep//100}} reserve. Open Vinted to check current availability and favourite a listing from your MSJ account.</p>
+{% else %}
 <p class="shortlist-note muted">Profit estimates deduct fees, estimated postage and £{{prep//100}} for prep. Check the label, condition and availability when you open a listing.</p>
+{% endif %}
 {% endblock %}
