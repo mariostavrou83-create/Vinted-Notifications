@@ -109,7 +109,7 @@ class FinderIncidentsTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(reserved)
         self.assertIsNone(incidents.claim(self.now + 86))
 
-    def test_home_rejection_and_real_recovery_are_reported_once(self):
+    def test_home_rejection_is_reported_and_page_recovery_is_quiet(self):
         with patch("alert_controls.time.time", return_value=self.now - 30):
             vinted_home_controls.configure("1")
         self.set_home("seller", "credentials", self.now, page=self.now - 20)
@@ -121,8 +121,11 @@ class FinderIncidentsTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn("HTTP 401", self.events()[0]["text"])
         self.set_home("seller", "checked", self.now + 3, page=self.now + 3)
         incidents.check_health(self.now + 3)
+        self.assertEqual(len(self.events()), 1)
+        self.set_home("seller", "credentials", self.now + 4)
+        incidents.check_health(self.now + 4)
         self.assertEqual(len(self.events()), 2)
-        self.assertTrue(any("recovered" in e["text"] for e in self.events()))
+        self.assertTrue(all("HTTP 401" in e["text"] for e in self.events()))
 
     def test_listing_incident_needs_repeated_failures_and_a_real_listing_recovery(self):
         vinted_home_controls.configure("1")
