@@ -1403,26 +1403,40 @@ def create_app(test_config=None):
 
     @app.get("/worth-a-look")
     def worth_a_look():
-        from finder_shortlist import FILTERS, PREP_ALLOWANCE, review
+        from finder_shortlist import FILTERS, NOVEMBER_FILTERS, NOVEMBER_RESERVE, PREP_ALLOWANCE, review
 
         zone = ZoneInfo("Europe/London")
-        today = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0)
-        day = min(6, max(0, request.args.get("day", 0, type=int)))
-        date = today - timedelta(days=day)
+        historical = request.args.get("collection") == "november-picks"
+        if historical:
+            start = datetime(2026, 11, 22, tzinfo=zone)
+            end = datetime(2026, 11, 28, tzinfo=zone)
+            day = None
+            day_label = "22–27 November 2026"
+            filters = NOVEMBER_FILTERS
+        else:
+            today = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+            day = min(6, max(0, request.args.get("day", 0, type=int)))
+            start = today - timedelta(days=day)
+            end = start + timedelta(days=1)
+            day_label = start.strftime("%a %d %b")
+            filters = FILTERS
         selected = request.args.get("view", "all")
-        if selected not in dict(FILTERS):
+        if selected not in dict(filters):
             selected = "all"
         page = max(1, request.args.get("page", 1, type=int))
         with closing(search_settings.connection()) as conn:
             cards, counts, page, pages = review(
-                conn, date.timestamp(), (date + timedelta(days=1)).timestamp(), selected, page,
+                conn, start.timestamp(), end.timestamp(), selected, page, historical=historical,
             )
         for card in cards:
-            card["seen_label"] = datetime.fromtimestamp(card["seen"], zone).strftime("%H:%M")
+            card["seen_label"] = datetime.fromtimestamp(card["seen"], zone).strftime(
+                "%d %b · %H:%M" if historical else "%H:%M"
+            )
         return render_template(
-            "msj_worth_a_look.html", cards=cards, counts=counts, filters=FILTERS, selected=selected,
-            day=day, day_label=date.strftime("%a %d %b"), page=page, pages=pages,
-            prep=PREP_ALLOWANCE,
+            "msj_worth_a_look.html", cards=cards, counts=counts, filters=filters, selected=selected,
+            day=day, day_label=day_label, page=page, pages=pages,
+            prep=NOVEMBER_RESERVE if historical else PREP_ALLOWANCE,
+            collection="november-picks" if historical else None,
         )
 
     @app.get("/finds/updates")
