@@ -129,6 +129,138 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.now += 1
         self.worker.tick()
 
+    def test_listing_sqlite_lock_keeps_pending_and_existing_read_pacing(self):
+        self.worker.tick()
+        self.now += 1
+        self.fetch.side_effect = sqlite3.OperationalError("database is locked")
+        self.worker.tick()
+
+        self.assertEqual(self.status()["code"], "storage_busy")
+        self.assertEqual(self.status()["retry_at"], self.now + home.STORAGE_RETRY_SECONDS)
+        self.assertEqual(len(self.worker.pending["seller"]), 1)
+        self.assertEqual(list(self.worker.detail_reads["seller"]), [self.now])
+        self.fetch.side_effect = None
+        self.now += home.STORAGE_RETRY_SECONDS
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 2)
+        self.now += home.DETAIL_SPACING_SECONDS
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 3)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_sqlite_publish_lock_retries_verified_item_without_reopening_vinted(self):
+        publish = home._publish
+        with patch.object(home, "_publish", side_effect=sqlite3.OperationalError("database is locked")):
+            self.discover()
+        self.assertEqual(self.status()["code"], "storage_busy")
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(len(self.worker.pending_notifications["seller"]), 1)
+
+        self.now += home.STORAGE_RETRY_SECONDS
+        with patch.object(home, "_publish", wraps=publish) as retry:
+            self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 2)
+        retry.assert_called_once()
+        self.assertEqual(len(self.rows()), 1)
+        self.assertFalse(self.worker.pending_notifications["seller"])
+
+    def test_sqlite_publish_lock_never_extends_verified_item_expiry(self):
+        with patch.object(home, "_publish", side_effect=sqlite3.OperationalError("database is locked")):
+            self.discover()
+        self.now = self.age["checked_at"] + home.MAX_AGE - self.age["max_age_seconds"]
+        self.worker.tick()
+        self.assertFalse(self.worker.pending_notifications["seller"])
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.fetch.call_count, 2)
+
+    def test_sqlite_status_write_can_retry_without_erasing_provider_cooldown(self):
+        with closing(search_settings.connection()) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            self.worker.retry_at["seller"] = self.now + 120
+            self.worker.status("seller", "rate_limited", "listing", 429)
+            self.assertIn("seller", self.worker.unwritten_status)
+            blocker.rollback()
+
+        self.now += home.STORAGE_RETRY_SECONDS
+        self.worker.tick()
+        self.fetch.assert_not_called()
+        self.assertEqual(self.status()["retry_at"], 1120)
+        self.assertEqual(self.status()["http_status"], 429)
+        self.assertNotIn("seller", self.worker.unwritten_status)
+
+    def test_nonlock_sqlite_fault_retains_existing_handling(self):
+        self.fetch.side_effect = sqlite3.OperationalError("no such table")
+        self.worker.tick()
+        self.assertEqual(self.status()["code"], "error")
+        self.assertEqual(self.status()["retry_at"], self.now + 300)
+
+    def save_verified_home_session(self, role, timestamp):
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute(f"INSERT OR IGNORE INTO vinted_{role}(id) VALUES(1)")
+            conn.execute(
+                f"UPDATE vinted_{role} SET user_id=?,session=?,verified_at=? WHERE id=1",
+                ("123" if role == "seller" else "456", b"verified-test-session", timestamp),
+            )
+
+    def test_locked_reconnect_check_preserves_wait_and_retries_locally(self):
+        self.worker.retry_at["seller"] = self.now + 300
+        self.worker.reconnect_wait_since["seller"] = self.now - 1
+        with patch.object(db, "_connect", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertFalse(self.worker.retry_ready("seller", self.now))
+        self.assertEqual(self.worker.retry_at["seller"], self.now + 300)
+        self.assertEqual(self.worker.next_reconnect_check["seller"], self.now + 2)
+
+    def test_home_wakes_after_newer_same_role_verification_even_after_restart(self):
+        self.fetch.side_effect = home.buyer.BuyerError("Expired session", 401, reason="credentials")
+        self.worker.tick()
+        self.assertEqual(self.status()["retry_at"], self.now + 300)
+        self.assertEqual(self.status()["reconnect_wait_since"], self.now)
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute(
+                "UPDATE finder_listing_accounts SET blocked_at=? WHERE role='seller'", (self.now,)
+            )
+        self.save_verified_home_session("seller", self.now)
+        self.fetch.reset_mock()
+        self.fetch.side_effect = None
+
+        self.now += 2
+        self.save_verified_home_session("buyer", self.now)
+        self.worker.tick()
+        self.fetch.assert_not_called()
+
+        self.now += 2
+        self.save_verified_home_session("seller", self.now)
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.fetch.return_value = ("page", self.now)
+        self.worker.tick()
+        self.fetch.assert_called_once_with("seller", home.buyer.BASE + "/")
+        self.assertEqual(self.status()["retry_at"], 0)
+        self.assertEqual(self.status()["reconnect_wait_since"], 0)
+
+    def test_signed_in_again_cannot_clear_vinted_rate_limit(self):
+        self.fetch.side_effect = home.buyer.BuyerError(
+            "Provider wait", 429, reason="rate_limited", retry_after=120
+        )
+        self.worker.tick()
+        self.now += 5
+        self.save_verified_home_session("seller", self.now)
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual(self.status()["retry_at"], 1120)
+        self.assertEqual(self.status()["reconnect_wait_since"], 0)
+
+    def test_verified_reconnect_does_not_shorten_retry_after_on_401(self):
+        self.fetch.side_effect = home.buyer.BuyerError(
+            "Provider wait", 401, reason="credentials", retry_after=90
+        )
+        self.worker.tick()
+        self.now += 5
+        self.save_verified_home_session("seller", self.now)
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual(self.status()["retry_at"], 1300)
+        self.assertEqual(self.status()["reconnect_wait_since"], 0)
+
     def test_only_original_account_is_polled_across_multiple_intervals(self):
         self.worker.tick()
         self.assertEqual(self.fetch.call_args.args, ("seller", home.buyer.BASE + "/"))
