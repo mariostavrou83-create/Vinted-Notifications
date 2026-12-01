@@ -22,6 +22,10 @@ logger = get_logger(__name__)
 _proxy_lock = threading.Lock()
 
 
+class CatalogueRouteUnavailable(RuntimeError):
+    """A bounded sample cannot use the configured dynamic transport."""
+
+
 class Requester:
     """
     A class for handling HTTP requests to Vinted.
@@ -34,7 +38,7 @@ class Requester:
     by the www host on any plain request, so no account or API key is needed.
     """
 
-    def __init__(self, debug=False, *, shared_config=False):
+    def __init__(self, debug=False, *, shared_config=False, single_attempt=False):
         """
         Initialize the Requester with default headers and session.
 
@@ -56,6 +60,7 @@ class Requester:
         self.session = requests.Session()
         self.debug = debug
         self.shared_config = shared_config
+        self.single_attempt = single_attempt
         self.request_deadline = None
         self._refresh_headers()
 
@@ -166,6 +171,9 @@ class Requester:
 
         # Set a random proxy for this request
         budget.check()
+        if self.single_attempt:
+            self._use_static_route()
+            return self._get_once(url, params)
         with _proxy_lock:
             if self.shared_config:
                 from catalogue_config import snapshot
@@ -230,6 +238,37 @@ class Requester:
         raise HTTPError(
             f"Failed to get a valid response after {self.MAX_RETRIES} attempts"
         )
+
+    def _use_static_route(self):
+        # Trial requests cannot trigger legacy proxy-list downloads, proxy
+        # connectivity probes, or change egress after a provider refusal.
+        with db.connection_scope():
+            link = db.get_parameter("proxy_list_link")
+            listed = db.get_parameter("proxy_list") or ""
+            check = db.get_parameter("check_proxies") == "True"
+        routes = [route.strip() for route in listed.split(";") if route.strip()]
+        if link or len(routes) > 1 or (routes and check):
+            raise CatalogueRouteUnavailable("A single configured route is required for a bounded sample.")
+        route = routes[0] if routes else None
+        if getattr(self, "_trial_route", route) != route:
+            self.session.cookies.clear()
+        self._trial_route = route
+        self.session.proxies.clear()
+        if route:
+            self.session.proxies.update(proxies.convert_proxy_string_to_dict(route))
+
+    def _get_once(self, url, params):
+        """Use the normal public guest handshake once, with no retry or redirect."""
+        if not self.session.cookies.get("access_token_web"):
+            with self.session.head(self.VINTED_AUTH_URL, timeout=(4, 8), allow_redirects=False) as response:
+                if not (200 <= response.status_code < 300 and self.session.cookies.get("access_token_web")):
+                    raise HTTPError("Catalogue guest session unavailable", response=response)
+        budget.check()
+        with self.session.get(
+            url, params=params, headers=self._auth_headers(),
+            timeout=(4, 8), allow_redirects=False,
+        ) as response:
+            return response
 
     def post(self, url, params=None):
         """
