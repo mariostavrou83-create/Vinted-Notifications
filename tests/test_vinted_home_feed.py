@@ -80,6 +80,24 @@ class HomeFeedTests(unittest.TestCase):
         self.assertNotIn("private-telemetry", json.dumps(result))
         self.assertFalse(item["description_complete"])
 
+    def test_hidden_cards_do_not_consume_the_home_result_limit(self):
+        hidden = f"<div hidden>{card()}</div>" * 96
+        visible = card("999", href="/items/999-top?homepage_session_id=", title="Fitted top")
+
+        result = feed.parse_home(home(hidden + visible))
+
+        self.assertEqual(result["reason"], "ok")
+        self.assertEqual([item["id"] for item in result["items"]], ["999"])
+
+    def test_home_scan_keeps_the_accepted_card_limit(self):
+        hidden = f"<div hidden>{card()}</div>" * 96
+        visible_ids = [str(index) for index in range(1000, 1100)]
+        visible = "".join(card(identity) for identity in visible_ids)
+
+        result = feed.parse_home(home(hidden + visible))
+
+        self.assertEqual([item["id"] for item in result["items"]], visible_ids[:96])
+
     def test_titleless_personalised_card_preserves_id_for_exact_detail(self):
         markup = card(title="").replace('title=""', "").replace("<img ", '<img alt="Product image" ')
         items = feed.parse_home(home(markup + native(id="999")))["items"]
