@@ -1330,6 +1330,41 @@ def create_app(test_config=None):
         marker = home_marker_value(True)
         return render_template("msj_home_page.html", home_marker=marker, home_panel=home_activity.panel(True))
 
+    @app.route("/vinted-home/comparison", methods=["GET", "POST"])
+    def vinted_home_comparison():
+        import vinted_home_comparison as comparison
+        from finder_shortlist import buyer_comparison_picks
+
+        if request.method == "POST":
+            action = request.form.get("action")
+            if action == "start":
+                comparison.start()
+            elif action == "stop":
+                comparison.stop()
+            else:
+                abort(400)
+            return redirect(url_for("vinted_home_comparison"))
+
+        zone = ZoneInfo("Europe/London")
+
+        def uk_time(value):
+            return datetime.fromtimestamp(value, zone).strftime("%d %b at %H:%M") if value else None
+
+        report = comparison.report()
+        picks = buyer_comparison_picks(comparison.buyer_cards(limit=None, buyer_only=True))
+        page_size = 24
+        pages = max(1, (len(picks) + page_size - 1) // page_size)
+        page = min(pages, max(1, request.args.get("page", 1, type=int)))
+        offset = (page - 1) * page_size
+        return render_template(
+            "msj_home_comparison.html", report=report, picks=picks[offset:offset + page_size],
+            page=page, pages=pages, total_picks=len(picks), uk_time=uk_time,
+            sources={
+                "seller": "MSJ Home", "buyer": "Buying account Home",
+                **{name: data[0] for name, data in comparison.COHORTS.items()},
+            },
+        )
+
     @app.get("/vinted-home/updates")
     def vinted_home_updates():
         previous = request.args.get("after", "")
