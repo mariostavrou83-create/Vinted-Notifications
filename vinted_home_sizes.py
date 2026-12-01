@@ -4,10 +4,12 @@ import re
 
 _RANGE = r"\d{1,2}(?:\s*(?:[-–—/,&]|to|or)\s*\d{1,2})*"
 _LABEL = r"(?:xs|[sml]|(?:extra\s+)?small|medium|large)"
-_REGIONAL = re.compile(rf"\b(UK|GB|EU|US|AU)\s*[:=]?\s*({_RANGE})(?![\w.])", re.I)
+_REGION = r"UK|GB|EU|US|AU"
+_REGIONAL = re.compile(rf"\b({_REGION})\s*[:=]?\s*({_RANGE})(?![\w.])", re.I)
 _NUMERIC = re.compile(rf"^(?:{_LABEL}\s*[/,(]?\s*)?({_RANGE})(?:\s*\))?$", re.I)
 _TITLE_SIZE = re.compile(
-    rf"\bsize\s*[:=]?\s*(?:{_LABEL}\s*[/,(]?\s*)?({_RANGE})\b(?!\.\d)",
+    rf"\bsize\s*[:=]?\s*(?:{_LABEL}\s*[/,(]?\s*)?({_RANGE})\b(?!\.\d)"
+    rf"(?:\s+\(?({_REGION})\b\)?)?",
     re.I,
 )
 _XL = re.compile(
@@ -40,4 +42,7 @@ def over_limit(size_title, title=""):
             return True
     return any(
         _largest(sizes) > _MAX[region.upper()] for region, sizes in _REGIONAL.findall(title)
-    ) or any(_largest(sizes) > 14 for sizes in _TITLE_SIZE.findall(title))
+    ) or any(
+        _largest(sizes) > _MAX[(region or "UK").upper()]
+        for sizes, region in _TITLE_SIZE.findall(title)
+    )
