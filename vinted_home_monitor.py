@@ -862,10 +862,23 @@ class Monitor:
                 self.next_home[role] = now + REPEAT_INTERVAL
         # Spend the limited detail slots on known women's clothing first. Cards
         # with incomplete category information remain eligible for verification.
-        fresh_ids.sort(key=womens_clothing, reverse=True)
-        rechecks.sort(key=womens_clothing, reverse=True)
-        fresh_ids.extend(item for item in previous_pending.values() if item["_home_verify_until"] > received_at)
-        self.pending[role] = deque((fresh_ids + rechecks)[:limit])
+        if self.target:
+            # The request budget limits which cards we can check, but refreshing
+            # Home must not discard unchecked cards that can still qualify.
+            waiting = fresh_ids + rechecks + list(previous_pending.values())
+            retained = sorted(
+                (item for item in waiting if item["_home_verify_until"] > received_at),
+                key=lambda item: (
+                    str(item["id"]) in self.recheck_until,
+                    not womens_clothing(item),
+                    item["_home_first_seen_at"],
+                ),
+            )
+            self.pending[role] = deque(retained[:MAX_ITEMS])
+        else:
+            fresh_ids.sort(key=womens_clothing, reverse=True)
+            rechecks.sort(key=womens_clothing, reverse=True)
+            self.pending[role] = deque((fresh_ids + rechecks)[:limit])
         self.deadline[role] = self.clock() + CYCLE_SECONDS
         if self.rate_limit_level[role] and not self.target:
             # On recovery, process this Home page before spacing out detail GETs.
