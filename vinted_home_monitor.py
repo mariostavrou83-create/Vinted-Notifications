@@ -159,7 +159,7 @@ def global_filters_allow(item):
     return not allowed or normalize(item.get("seller_country")) in {normalize(x) for x in allowed}
 
 
-def _account_ready(role):
+def _account_ready(role, *, verified_ids):
     if not controls.source_selected(role):
         return "source_not_selected"
     if not vinted_accounts.separated():
@@ -175,6 +175,7 @@ def _account_ready(role):
         ).fetchone()
         if not row or not all(row):
             return "account_unavailable"
+        verified_ids[role] = row[0]
     return None
 
 
@@ -304,6 +305,7 @@ class Monitor:
         self.clock = clock
         self.reader = HomeReader()
         self.fetch = fetch if fetch is not None else self.read_page
+        self.verified_ids = {}
         self.started = False
         self.next_home = {role: 0 for role in self.roles}
         self.empty_home_at = dict.fromkeys(self.roles, None)
@@ -383,7 +385,23 @@ class Monitor:
                 pass
 
     def read_page(self, role, url):
-        return self.reader.fetch(role, url) if self.target else _page(role, url)
+        if not self.target:
+            return _page(role, url)
+        result = self.reader.fetch(role, url)
+        # The owner can replace the saved login between the readiness check
+        # and the reader acquiring its account lock. Discard that raced read.
+        if self.reader.client._verified_session[0] != self.verified_ids[role]:
+            self.discard_account_cards(role)
+            raise buyer.BuyerError("The verified Home account changed.", reason="account_changed")
+        return result
+
+    def discard_account_cards(self, role):
+        self.reader.close()
+        self.pending[role].clear()
+        self.pending_notifications[role].clear()
+        self.examined.clear()
+        self.recheck_until.clear()
+        self.empty_home_at[role] = None
 
     def can_share_home_slots(self, role):
         return (
@@ -599,7 +617,8 @@ class Monitor:
                 if len(reads) >= PAGE_BUDGET:
                     continue
             try:
-                reason = _account_ready(role)
+                previous_id = self.verified_ids.get(role)
+                reason = _account_ready(role, verified_ids=self.verified_ids)
                 if reason:
                     self.reader.close()
                     self.pending[role].clear()
@@ -610,6 +629,10 @@ class Monitor:
                         self.reconnect_wait_since[role] = now
                     self.next_home[role] = self.retry_at[role]
                     self.status(role, reason, "identity")
+                    return
+                if previous_id is not None and previous_id != self.verified_ids[role]:
+                    self.discard_account_cards(role)
+                    self.next_home[role] = now
                     return
                 if now >= self.searches_until:
                     try:
@@ -634,7 +657,10 @@ class Monitor:
                 code = exc.reason if exc.reason in ERROR_CODES else "error"
                 # A busy account is a local scheduling event, not an auth fault.
                 if code != "busy":
-                    self.pending[role].clear()
+                    rate_limited = code == "rate_limited" and exc.status == 429
+                    temporary_read = exc.stage in {"request", "listing_page"} and temporary_read_error(exc)
+                    if not self.target or not (rate_limited or temporary_read):
+                        self.pending[role].clear()
                     delay = exc.retry_after
                     delay = (
                         delay
@@ -643,7 +669,7 @@ class Monitor:
                         and delay >= 0
                         else 0
                     )
-                    if code == "rate_limited" and exc.status == 429:
+                    if rate_limited:
                         level = min(MAX_RATE_LIMIT_LEVEL, self.rate_limit_level[role] + 1)
                         self.rate_limit_level[role] = level
                         minimum = min(300, INTERVAL * 2 ** (level - 1))
@@ -654,7 +680,7 @@ class Monitor:
                             self.speedup_at = self.rate_recovery_at[role]
                             self.fast_checks = 0
                             self.next_detail_at[role] = self.retry_at[role] + min(15, self.detail_spacing(role))
-                    elif exc.stage in {"request", "listing_page"} and temporary_read_error(exc):
+                    elif temporary_read:
                         self.retry_at[role] = self.clock() + max(self.next_read_delay(role, stage), delay)
                     else:
                         failure_at = self.clock()
@@ -806,6 +832,11 @@ class Monitor:
                 self.remember(identifier, self.clock())
                 continue
             stamp = item.get("home_created_at")
+            if stamp is None and previous and previous.get("home_created_at") is not None:
+                # A later snapshot can omit the creation evidence that this
+                # same card still needs to corroborate its rounded listing age.
+                stamp = previous["home_created_at"]
+                item = dict(item, home_created_at=stamp)
             candidates_for_detail = rechecks if recheck else fresh_ids
             if stamp is not None and not 0 < stamp <= observed:
                 # A timestamp ahead of the Home observation cannot corroborate
@@ -910,7 +941,8 @@ class Monitor:
             if exc.stage == "listing_page" and temporary_read_error(exc):
                 # Only the verified listing GET failed. Keep the scheduled Home
                 # page and its verified-card alerts running on the same account.
-                self.pending[role].clear()
+                if not self.target:
+                    self.pending[role].clear()
                 previous_delay = self.detail_retry_at[role] - self.last_detail_failure[role]
                 delay = min(300, max(INTERVAL, previous_delay * 2))
                 self.last_detail_failure[role] = self.clock()
@@ -963,15 +995,15 @@ class Monitor:
             isinstance(item, dict) and str(item.get("id")) == identifier and not has_listing_title(item)
         )
         missing_evidence = unverified or missing_title or parsed.get("reason") in {"availability_unverified", "listing_unverified"}
-        if not recheck_until and not expired and missing_evidence:
+        if not recheck_until and not expired and missing_evidence and parsed.get("reason") != "unavailable":
             until = min(now + MAX_AGE, candidate.get("_home_verify_until", now + MAX_AGE))
             if not unverified:
                 until = min(until, observed + MAX_AGE - upper)
             if until > measured_at:
                 self.recheck_until[identifier] = until
-                if self.target and missing_title:
-                    # The recommendation may rotate off Home before its title
-                    # loads. Allow one spare detail slot within the original age limit.
+                if self.target:
+                    # This recommendation can rotate off while its listing page
+                    # is incomplete. Give it one recheck within the existing budget.
                     self.pending[role].append(dict(candidate, _home_verify_until=until))
         if unverified or expired:
             lower = age.get("min_age_seconds")

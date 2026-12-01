@@ -730,6 +730,95 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
             self.assertEqual(self.status()["detail_retry_at"], 0)
             self.assertEqual(self.status()["last_detail_ok"], 1181)
 
+    def test_fast_listing_timeout_retains_rotated_card_until_detail_retry(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.worker.tick()
+        self.now = 1001
+        self.fetch.side_effect = home.buyer.BuyerError(
+            "Timeout", reason="network", stage="listing_page"
+        )
+        self.worker.tick()
+        self.assertEqual(self.worker.detail_retry_at["seller"], 1061)
+        self.assertEqual(self.worker.pending["seller"][0]["_home_verify_until"], 1180)
+
+        home.parse_home.return_value["items"] = [dict(self.item, id="501", home_available=False)]
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        for self.now in (1002, 1060):
+            self.worker.tick()
+            self.assertEqual(self.fetch.call_args.args, ("seller", home.buyer.BASE + "/"))
+        self.now = 1061
+        self.age["checked_at"] = self.now
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_args.args, ("seller", self.item["url"]))
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+
+    def test_fast_home_rate_limit_keeps_cards_without_shortening_provider_wait(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.worker.tick()
+        self.worker.next_detail_at["seller"] = 1005
+        self.now = 1001
+        self.fetch.side_effect = home.buyer.BuyerError(
+            "Provider wait", 429, reason="rate_limited", stage="request", retry_after=75
+        )
+        self.worker.tick()
+        self.assertEqual(self.status()["retry_at"], 1076)
+        self.assertEqual(self.worker.pending["seller"][0]["_home_verify_until"], 1180)
+
+        home.parse_home.return_value["items"] = [dict(self.item, id="501", home_available=False)]
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        self.now = 1075
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 2)
+        self.now = 1076
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_args.args, ("seller", home.buyer.BASE + "/"))
+        self.now = self.worker.next_detail_at["seller"]
+        self.age["checked_at"] = self.now
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_args.args, ("seller", self.item["url"]))
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+
+    def test_fast_account_change_discards_pending_before_fetch_or_publication(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        account_id = "test-identity-1"
+
+        def ready(role, *, verified_ids):
+            verified_ids[role] = account_id
+
+        with patch.object(home, "_account_ready", side_effect=ready):
+            self.worker.tick()
+            self.assertTrue(self.worker.pending["seller"])
+            self.worker.pending_notifications["seller"]["500"] = (self.item, self.age)
+            account_id = "test-identity-2"
+            self.now = 1001
+            self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertFalse(self.worker.pending["seller"])
+        self.assertFalse(self.worker.pending_notifications["seller"])
+        self.assertFalse(self.rows())
+
+    def test_fast_read_during_verified_account_change_cannot_publish(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.verified_ids["seller"] = "test-identity-1"
+        self.worker.pending["seller"].append(self.item)
+        self.worker.pending_notifications["seller"]["500"] = (self.item, self.age)
+        client = Mock(_verified_session=("test-identity-2", None, None))
+        with patch.object(self.worker.reader, "client", client), patch.object(
+            self.worker.reader, "fetch", return_value=("page", self.now)
+        ):
+            with self.assertRaises(home.buyer.BuyerError) as error:
+                self.worker.read_page("seller", self.item["url"])
+        self.assertEqual(error.exception.reason, "account_changed")
+        self.assertFalse(self.worker.pending["seller"])
+        self.assertFalse(self.worker.pending_notifications["seller"])
+        self.assertFalse(self.rows())
+
     def test_wait_or_account_denial_from_a_listing_still_stops_every_seller_read(self):
         for reason, status, wait in (("rate_limited", 429, 420), ("unreadable", 503, 420),
                                      ("security_challenge", 503, 0), ("credentials", 401, 0),
@@ -962,6 +1051,64 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertFalse(self.worker.pending["seller"])
         self.assertNotIn("500", self.worker.recheck_until)
         self.assertEqual(home.parse_listing.call_count, 2)
+
+    def test_fast_availability_recheck_can_qualify_after_card_rotates(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        self.worker.tick()
+        self.now = 1001
+        self.age["checked_at"] = self.now
+        with patch.object(home, "parse_listing", return_value={
+            "item": None, "age": self.age, "reason": "availability_unverified",
+        }):
+            self.worker.tick()
+        self.assertFalse(self.rows())
+        self.assertEqual(self.worker.pending["seller"][0]["_home_verify_until"], 1121)
+
+        home.parse_home.return_value["items"] = [dict(self.item, id="501", home_available=False)]
+        self.now = 1002
+        self.worker.tick()
+        self.now = 1003
+        self.worker.tick()
+        self.assertEqual(sum(call.args[1] == self.item["url"] for call in self.fetch.call_args_list), 2)
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+
+    def test_fast_confirmed_unavailable_is_never_rechecked(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.worker.tick()
+        self.now = 1001
+        with patch.object(home, "parse_listing", return_value={
+            "item": None, "age": {"verified": False}, "reason": "unavailable",
+        }):
+            self.worker.tick()
+        self.assertFalse(self.worker.pending["seller"])
+        self.assertFalse(self.worker.recheck_until)
+        self.assertFalse(self.rows())
+
+    def test_fast_home_keeps_exact_creation_evidence_if_next_card_omits_it(self):
+        from test_vinted_home_feed import listing
+        from vinted_home_feed import parse_listing
+
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        target = listing("2 min ago", identity="500", id="500", catalog_id=13)
+        self.fetch.side_effect = lambda role, url: (target, self.now)
+        home.parse_home.return_value["items"] = [dict(self.item, home_created_at=865)]
+        self.worker.tick()
+        self.worker.next_detail_at["seller"] = 1003
+        home.parse_home.return_value["items"] = [self.item]
+        self.now = 1001
+        self.worker.tick()
+        self.assertEqual(self.worker.pending["seller"][0]["_home_verify_until"], 1045)
+        self.now = 1003
+        with patch.object(home, "parse_listing", side_effect=parse_listing):
+            self.worker.tick()
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
 
     def test_inconclusive_recheck_uses_only_spare_slots_and_expires(self):
         self.age = {"verified": False}
