@@ -203,35 +203,23 @@ class OrderMessageWorker:
         self.history_after = 0
         self.reconcile_after = 0
         self.retry_after_error = 0
-        self.inspect_order_page = client_factory is None
 
     def listing(self, client, side, page=1):
         yield_to_purchase()
         kind = "purchased" if side == "buyer" else "sold"
         try:
-            data = client.request("GET", f"/api/v2/my_orders?type={kind}&status=all&page={page}&per_page=20")
+            data = client.request("GET", buyer.ORDER_LIST_PATH,
+                                  params={"page": page, "per_page": 20, "type": kind})
         except buyer.BuyerError as exc:
             if exc.status not in (404, 410):
                 raise
-            if self.inspect_order_page:
-                from vinted_order_source import inspect_order_source
-
-                self.inspect_order_page = False
-                try:
-                    inspect_order_source(client, side)
-                except buyer.BuyerError as inspection_error:
-                    logger.info("Vinted order source inspection: page_or_conversation_http=%s reason=%s",
-                                inspection_error.status, inspection_error.reason)
-                    if inspection_error.status not in (404, 410):
-                        raise
-                except ValueError:
-                    logger.info("Vinted order source inspection: response_unreadable=True")
             raise buyer.BuyerError(
                 "Vinted's order list is unavailable.", exc.status,
                 reason="order_list_unavailable", retry_after=exc.retry_after,
             ) from exc
-        rows = data.get("my_orders")
-        pages = (data.get("pagination") or {}).get("total_pages")
+        rows = data.get("my_orders") if isinstance(data, dict) else None
+        pagination = data.get("pagination") if isinstance(data, dict) else None
+        pages = pagination.get("total_pages") if isinstance(pagination, dict) else None
         if not isinstance(rows, list) or type(pages) is not int or not 0 <= pages <= 1000:
             raise ValueError("Vinted order list could not be verified.")
         return rows, max(1, pages)
@@ -261,8 +249,9 @@ class OrderMessageWorker:
                          "retry_at=0,connection_failed_at=NULL WHERE id=1 AND account_id=?",
                          (self.clock(), self.clock() + 15, json.dumps(counts), config["account_id"]))
         health = queue.snapshot(config["account_id"])
-        logger.info("Vinted order messages: mode=%s scan_ok=True orders_checked=%s check_errors=%s queue=%s",
-                    config["mode"], health["observed_orders"], len(health["check_errors"]), health["counts"])
+        logger.info("Vinted order messages: mode=%s scan_ok=True purchased=%s sold=%s orders_checked=%s check_errors=%s queue=%s",
+                    config["mode"], counts["buyer"]["recent_orders"], counts["seller"]["recent_orders"],
+                    health["observed_orders"], len(health["check_errors"]), health["counts"])
 
     def fresh_row(self, client, job):
         # Re-read authoritative order status immediately before contacting its

@@ -66,6 +66,28 @@ class OrderMessageTests(DatabaseFixture, unittest.TestCase):
         finally:
             client.session.close()
 
+    def test_order_list_uses_current_read_only_gateway(self):
+        from test_vinted_network import response
+
+        client = messages.buyer.Client()
+        path = messages.buyer.ORDER_LIST_PATH
+        params = {"type": "sold", "page": 2, "per_page": 20}
+        payload = {"my_orders": [], "pagination": {"total_pages": 2}}
+        try:
+            with patch.object(client.session, "request", return_value=response(data=payload)) as request:
+                self.assertEqual(client.request("GET", path, params=params), payload)
+                self.assertEqual(request.call_args.args, ("GET", "https://api.vinted.co.uk" + path))
+                self.assertEqual(request.call_args.kwargs["params"], params)
+                self.assertFalse(request.call_args.kwargs["allow_redirects"])
+                for method, query in [("POST", params), ("GET", dict(params, type="unknown")),
+                                      ("GET", dict(params, status="all"))]:
+                    with self.subTest(method=method, query=query):
+                        with self.assertRaises(messages.buyer.BuyerError):
+                            client.request(method, path, params=query)
+                request.assert_called_once()
+        finally:
+            client.session.close()
+
 from contextlib import closing
 from datetime import datetime, timezone
 import copy
@@ -91,9 +113,9 @@ class AccountFixture:
         self.posts = []
         self.lose_receipt = False
 
-    def request(self, method, path, body=None):
-        if "/my_orders?" in path:
-            kind = "purchased" if "type=purchased" in path else "sold"
+    def request(self, method, path, body=None, *, params=None):
+        if path == messages.buyer.ORDER_LIST_PATH:
+            kind = params["type"]
             return {"my_orders": copy.deepcopy(self.rows[kind]), "pagination": {"total_pages": 1}}
         if path.startswith("/api/v2/transactions/"):
             return {"transaction": copy.deepcopy(self.transactions[path.rsplit('/', 1)[1]])}

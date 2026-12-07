@@ -36,6 +36,7 @@ from vinted_timing import (
 BASE = "https://www.vinted.co.uk"
 PICKUP_BASE = "https://api.vinted.co.uk"
 NOTIFICATIONS_PATH = "/inbox-notifications/v1/notifications"
+ORDER_LIST_PATH = "/escrow-orders/api/v2/current-user/escrow-orders"
 # Requests preserves Domain=www.vinted.co.uk as .www.vinted.co.uk. Both
 # representations are scoped to the canonical buyer host, not another site.
 COOKIE_DOMAINS = frozenset(
@@ -1719,6 +1720,7 @@ class Client:
 
         checkpoint()
         notifications_gateway = path == NOTIFICATIONS_PATH
+        orders_gateway = path == ORDER_LIST_PATH
         messaging_gateway = bool(re.fullmatch(
             r"/messaging/main/conversations/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:/replies)?",
             path,
@@ -1729,20 +1731,27 @@ class Client:
                 path,
             )
         )
+        gateway_name = None
         extra = {}
-        if notifications_gateway:
+        if notifications_gateway or orders_gateway:
+            gateway_name = "orders" if orders_gateway else "notifications"
+            fields = {"page", "per_page"}
+            if orders_gateway:
+                fields.add("type")
             if (
                 method != "GET"
                 or body is not None
                 or allow_challenge
                 or not isinstance(params, dict)
-                or set(params) != {"page", "per_page"}
+                or set(params) != fields
                 or type(params["page"]) is not int
                 or not 1 <= params["page"] <= 1000
                 or type(params["per_page"]) is not int
                 or not 1 <= params["per_page"] <= 100
+                or (orders_gateway and params["type"] not in ("purchased", "sold"))
             ):
-                raise BuyerError("Vinted notifications request could not be verified.")
+                name = "order list" if orders_gateway else "notifications"
+                raise BuyerError(f"Vinted {name} request could not be verified.")
             extra = {
                 "params": params,
                 "headers": {
@@ -1752,6 +1761,7 @@ class Client:
                 },
             }
         elif messaging_gateway:
+            gateway_name = "messages"
             valid_read = method == "GET" and not path.endswith("/replies") and body is None
             valid_reply = (
                 method == "POST" and path.endswith("/replies")
@@ -1765,6 +1775,7 @@ class Client:
                 raise BuyerError("Vinted conversation request could not be verified.")
             extra = {"headers": {"Platform": "web", "X-Next-App": "marketplace-web", "Sec-Fetch-Site": "same-site"}}
         elif pickup_gateway:
+            gateway_name = "pickup"
             if (
                 method != "GET"
                 or body is not None
@@ -1817,14 +1828,14 @@ class Client:
             referer = BASE + "/checkout?purchase_id=" + path.split("/")[4]
         elif path.startswith("/api/v2/items/"):
             referer = BASE + "/items/" + path.split("/")[4]
-        elif renewal or notifications_gateway or messaging_gateway:
+        elif renewal or notifications_gateway or messaging_gateway or orders_gateway:
             referer = BASE + "/"
         elif path.startswith("/web/api/auth/"):
             referer = BASE + "/member/login"
         else:
             referer = self.session.headers.get("Referer", BASE + "/")
         self.session.headers["Referer"] = referer
-        if pickup_gateway or notifications_gateway or messaging_gateway:
+        if gateway_name:
             # Observe cookie scope for this validated API-host request without
             # copying credentials between hosts or changing the actual request.
             # Identity on www does not establish that cookies apply to api.
@@ -1848,7 +1859,7 @@ class Client:
                 )
                 logger.info(
                     "Vinted %s cookie evidence: access_sent=%s refresh_sent=%s csrf_sent=%s",
-                    "pickup" if pickup_gateway else "messages" if messaging_gateway else "notifications",
+                    gateway_name,
                     pickup_cookie_names.count("access_token_web"),
                     pickup_cookie_names.count("refresh_token_web"),
                     bool(prepared_pickup.headers.get("X-CSRF-Token")),
@@ -1858,7 +1869,7 @@ class Client:
                     "Vinted %s cookie evidence: available=False",
                     "pickup" if pickup_gateway else "messages" if messaging_gateway else "notifications",
                 )
-            if api_access_missing and (notifications_gateway or messaging_gateway):
+            if api_access_missing and not pickup_gateway:
                 # Keep the offers authentication check. The pickup lookup
                 # retains its original request behavior: absent credentials
                 # are evidence, not proof that this endpoint will reject it.
@@ -1897,12 +1908,7 @@ class Client:
                 try:
                     response = self.session.request(
                         method,
-                        (
-                            PICKUP_BASE
-                            if pickup_gateway or notifications_gateway or messaging_gateway
-                            else BASE
-                        )
-                        + path,
+                        (PICKUP_BASE if gateway_name else BASE) + path,
                         json=body,
                         timeout=(4, 12),
                         allow_redirects=False,
