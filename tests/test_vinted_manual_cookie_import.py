@@ -34,6 +34,15 @@ def records(domain=".vinted.co.uk"):
     ]
 
 
+def orion_records():
+    """Phone export shape, using only synthetic credentials."""
+    result = records()
+    result[1]["domain"] = ".www.vinted.co.uk"
+    for row in result:
+        row.update(expires=None, domain_specified=False)
+    return result
+
+
 class ManualCookieImportTests(buying_tests.SessionRotationFixture, unittest.TestCase):
     transport_response = buying_tests.NativeCookieTransportTests.transport_response
 
@@ -192,6 +201,66 @@ class ManualCookieImportTests(buying_tests.SessionRotationFixture, unittest.Test
         original = records()
         self.assertEqual(buyer.parse_browser_session_records(json.dumps(original)), original)
 
+    def test_orion_export_reaches_verification_and_retains_domains_and_unknown_expiry(self):
+        original = orion_records()
+        parsed = buyer.parse_browser_session_records(json.dumps(original))
+        expected = [{**row, "domain_specified": True} for row in original]
+        self.assertEqual(parsed, expected)
+        before = self.controls()
+        cookie_headers = []
+
+        def transport(adapter, prepared, **kwargs):
+            cookie_headers.append(prepared.headers.get("Cookie", ""))
+            return self.native(adapter, prepared, **kwargs)
+
+        with patch.object(requests.adapters.HTTPAdapter, "send", autospec=True, side_effect=transport):
+            result = buyer.link_browser_session_records(parsed)
+        self.assertEqual(self.saved()[1]["cookie_records"], expected)
+        self.assertEqual(self.controls(), before)
+        self.assertEqual(len(cookie_headers), 2)
+        for header in cookie_headers:
+            for row in original:
+                self.assertIn(row["name"] + "=" + row["value"], header)
+        self.assertIn("applies to Vinted's API host", result)
+        self.assertNotIn(SECRET, result)
+        # The refresh cookie must stay on www, despite the compatibility repair.
+        client = buyer.Client({"cookie_records": parsed})
+        try:
+            header = client.session.prepare_request(requests.Request(
+                "GET", buyer.PICKUP_BASE + buyer.NOTIFICATIONS_PATH
+            )).headers.get("Cookie", "")
+            self.assertIn("access_token_web=", header)
+            self.assertNotIn("refresh_token_web=", header)
+        finally:
+            client.session.close()
+        import vinted_session_worker as worker
+        for name in ("access_token_web", "refresh_token_web"):
+            self.assertEqual(len(worker._session_cookie_records({"cookie_records": parsed}, name)), 1)
+
+    def test_orion_import_still_requires_same_verified_account(self):
+        parsed = buyer.parse_browser_session_records(json.dumps(orion_records()))
+        before = self.saved()[0]["session"], self.controls()
+        self.identity_user = 101
+        with self.assertRaises(buyer.BuyerError):
+            self.link(parsed)
+        self.assertEqual((self.saved()[0]["session"], self.controls()), before)
+
+    def test_orion_compatibility_does_not_relax_other_validation(self):
+        for change in (
+            {"domain": ".example.com"}, {"domain": "vinted.co.uk"},
+            {"secure": False}, {"expires": NOW - 1}, {"path": "/other"},
+            {"domain_initial_dot": "true"}, {"password": SECRET},
+            {"name": "datadome"},
+        ):
+            candidate = orion_records()
+            candidate[0].update(change)
+            with self.subTest(change=list(change)), self.assertRaises(buyer.BuyerError):
+                buyer.parse_browser_session_records(json.dumps(candidate))
+        # Automated browser capture continues to require consistent metadata.
+        with self.assertRaises(buyer.BuyerError):
+            buyer._browser_auth_cookie_records(orion_records())
+        self.assertFalse(self.calls)
+
 
 class ManualCookieImportRouteTests(DatabaseFixture, unittest.TestCase):
     def setUp(self):
@@ -239,3 +308,14 @@ class ManualCookieImportRouteTests(DatabaseFixture, unittest.TestCase):
             self.assertEqual(response.status_code, 303)
             link.assert_not_called()
             self.assertNotIn(SECRET, self.client.get(response.location).get_data(as_text=True))
+
+    def test_orion_records_are_accepted_by_seller_reconnect_form(self):
+        self.owner()
+        with patch.object(buyer, "link_browser_session_records", return_value="Same account verified") as link:
+            response = self.client.post("/connections?reconnect=offers", data={
+                "action": "seller_session_records", "csrf": "offline-cookie-csrf",
+                "seller_session_records": json.dumps(orion_records()),
+            })
+        self.assertEqual(response.status_code, 303)
+        link.assert_called_once_with([{**row, "domain_specified": True} for row in orion_records()])
+        self.assertNotIn(SECRET, self.client.get(response.location).get_data(as_text=True))
