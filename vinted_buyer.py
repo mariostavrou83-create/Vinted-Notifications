@@ -2574,6 +2574,23 @@ def parse_browser_session_records(raw_json):
 
     try:
         records = json.loads(raw_json, object_pairs_hook=unique_fields)
+        # Orion's phone export can report a dotted Domain together with the
+        # opposite host-only flag and no expiry. Reconcile that specific manual
+        # export against its explicit Domain; never change the domain or path,
+        # manufacture a lifetime, or relax the strict browser-session importer.
+        # Vinted still verifies the expected account before replacing a session.
+        if isinstance(records, list):
+            for record in records:
+                if (
+                    isinstance(record, dict)
+                    and record.get("domain") in (".vinted.co.uk", ".www.vinted.co.uk")
+                    and record.get("domain_specified") is False
+                    and record.get("domain_initial_dot") is True
+                    and "expires" in record
+                    and record["expires"] is None
+                    and record.get("discard") is False
+                ):
+                    record["domain_specified"] = True
         return _browser_auth_cookie_records(records)
     except (ValueError, TypeError, RecursionError, OverflowError):
         # Cookie values and parser excerpts must never reach logs or the page.
@@ -2601,7 +2618,7 @@ def link_browser_session_records(cookie_records):
         )
     )
     return (
-        "Vinted verified the same buyer account and saved its original cookie metadata. "
+        "Vinted verified the same account and saved its connection details. "
         + applicability
         + "Autobuy permission was preserved. This does not verify checkout or payment; "
         "no checkout or payment was created."
