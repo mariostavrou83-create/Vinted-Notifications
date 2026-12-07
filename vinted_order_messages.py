@@ -203,6 +203,7 @@ class OrderMessageWorker:
         self.history_after = 0
         self.reconcile_after = 0
         self.retry_after_error = 0
+        self.inspect_order_page = client_factory is None
 
     def listing(self, client, side, page=1):
         yield_to_purchase()
@@ -212,6 +213,19 @@ class OrderMessageWorker:
         except buyer.BuyerError as exc:
             if exc.status not in (404, 410):
                 raise
+            if self.inspect_order_page:
+                from vinted_order_source import inspect_order_source
+
+                self.inspect_order_page = False
+                try:
+                    inspect_order_source(client, side)
+                except buyer.BuyerError as inspection_error:
+                    logger.info("Vinted order source inspection: page_or_conversation_http=%s reason=%s",
+                                inspection_error.status, inspection_error.reason)
+                    if inspection_error.status not in (404, 410):
+                        raise
+                except ValueError:
+                    logger.info("Vinted order source inspection: response_unreadable=True")
             raise buyer.BuyerError(
                 "Vinted's order list is unavailable.", exc.status,
                 reason="order_list_unavailable", retry_after=exc.retry_after,
