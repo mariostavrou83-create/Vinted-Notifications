@@ -1121,7 +1121,7 @@ class Monitor:
 
 
 
-def run(source_role="seller"):
+def run(source_role="seller", stop_when_paused=False):
     # This entry point runs in its own process. The existing parent replaces
     # an exited child. A kernel timer also covers hangs inside native I/O.
     alarm = getattr(signal, "alarm", None)
@@ -1143,6 +1143,9 @@ def run(source_role="seller"):
             except Exception as exc:  # noqa: BLE001 -- isolated background worker
                 logger.warning("Vinted Home monitor retry: error_type=%s", type(exc).__name__)
             else:
+                if stop_when_paused and not monitor.started:
+                    logger.info("Home worker stopped because alerts are paused: role=%s", source_role)
+                    return
                 # Scheduled waits, disabled monitoring and empty pages all count
                 # as responsive ticks. Alert volume never controls the timer.
                 if alarm is not None:

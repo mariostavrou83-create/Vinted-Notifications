@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from email.utils import parsedate_to_datetime
 from functools import partial
+from queue import Full
 
 from requests.exceptions import ConnectionError, Timeout
 
@@ -402,21 +403,24 @@ class Poller:
                         self.shadow.close()
                         self.shadow = None
                 if self.process_page(query_id, search_url, items, now):
-                    self.queue.put(
-                        (
-                            [
-                                item
-                                for item in self.queue_items(
-                                    query_id, search_url, items
-                                )
-                                if item.is_new_item()
-                            ],
-                            parent_id,
-                            search_url,
-                            variant_id,
-                            wall_start,
-                        )
+                    batch = (
+                        [
+                            item
+                            for item in self.queue_items(query_id, search_url, items)
+                            if item.is_new_item()
+                        ],
+                        parent_id,
+                        search_url,
+                        variant_id,
+                        wall_start,
                     )
+                    while True:
+                        try:
+                            self.queue.put(batch, timeout=0.5)
+                            break
+                        except Full:
+                            if alert_controls.state("search").paused:
+                                break
                 self.failures[query_id] = 0
                 self.successes += 1
             except Exception as exc:  # noqa: BLE001
@@ -670,10 +674,13 @@ class Poller:
         phase = ((abs(query_id) * 2654435761) & 0xFFFFFFFF) / 2**32
         return base * (1 + phase)
 
-    def run(self):
+    def run(self, *, stop_when_paused=False):
         try:
             while True:
                 self.tick()
+                if stop_when_paused and self.search_alerts_paused:
+                    logger.info("Saved-search worker stopped because alerts are paused")
+                    return
                 time.sleep(0.25 if self.search_alerts_paused else 0.025)
         finally:
             if self.shadow:

@@ -1,10 +1,11 @@
 """Persistent live selection, quota preservation, and bounded Vinted scaling."""
 
 import itertools
+import threading
 import time
 import unittest
 from contextlib import closing
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_ebay_dashboard
 import test_search_controls
@@ -213,6 +214,106 @@ class ScalingTests(test_search_controls.DatabaseFixture, unittest.TestCase):
         self.assertIn("12.5 seconds typical", response.text)
         self.assertIn("12.5 seconds</b>", response.text)
         self.assertIn("1 of 1 measured intervals exceeded five seconds", response.text)
+
+
+class AlertWorkerPauseTests(test_search_controls.DatabaseFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        with patch.object(db, "create_or_update_sqlite_db"):
+            import vinted_notifications
+
+        self.service = vinted_notifications
+
+    def test_saved_search_pipeline_drains_in_order_and_restarts_on_resume(self):
+        import alert_controls
+
+        service = self.service
+
+        extractor_stop, dispatcher_stop = threading.Event(), threading.Event()
+        stop_events = extractor_stop, dispatcher_stop
+        processes = {}
+
+        def start(previous, target, args, *, name):
+            process = Mock()
+            process.is_alive.return_value = True
+            processes[name] = process
+            return process
+
+        with patch.multiple(service, scrape_process=None, item_extractor_process=None, dispatcher_process=None), \
+             patch("process_watchdog.ensure_running", side_effect=start) as ensure_running:
+            alert_controls.set_paused("search", True)
+            service.monitor_search_workers(None, None, None, stop_events)
+            ensure_running.assert_not_called()
+
+            alert_controls.set_paused("search", False)
+            service.monitor_search_workers(None, None, None, stop_events)
+            self.assertEqual(list(processes), ["dispatcher", "item-extractor", "vinted-poller"])
+
+            alert_controls.set_paused("search", True)
+            service.monitor_search_workers(None, None, None, stop_events)
+            self.assertFalse(extractor_stop.is_set())
+            self.assertFalse(dispatcher_stop.is_set())
+
+            processes["vinted-poller"].is_alive.return_value = False
+            service.monitor_search_workers(None, None, None, stop_events)
+            self.assertTrue(extractor_stop.is_set())
+            self.assertFalse(dispatcher_stop.is_set())
+
+            processes["item-extractor"].is_alive.return_value = False
+            service.monitor_search_workers(None, None, None, stop_events)
+            self.assertTrue(dispatcher_stop.is_set())
+
+            alert_controls.set_paused("search", False)
+            service.monitor_search_workers(None, None, None, stop_events)
+            self.assertEqual(ensure_running.call_count, 3)
+            processes["dispatcher"].is_alive.return_value = False
+            service.monitor_search_workers(None, None, None, stop_events)
+            self.assertEqual(ensure_running.call_count, 6)
+            self.assertFalse(extractor_stop.is_set())
+            self.assertFalse(dispatcher_stop.is_set())
+
+    def test_alert_pause_keeps_account_workers_running_and_resumes_both_home_feeds(self):
+        import alert_controls
+
+        service = self.service
+
+        with patch.object(service, "monitor_search_workers"), \
+             patch.object(service, "ebay_worker_process", Mock()), \
+             patch.object(service.db, "get_parameter", return_value=None), \
+             patch("vinted_home_comparison.needs_worker", return_value=False), \
+             patch("vinted_home_controls.source_selected", return_value=True), \
+             patch("process_watchdog.ensure_running") as ensure_running:
+            alert_controls.set_paused("all", True)
+            service._monitor_processes(None, None, None, Mock(), None)
+            names = [call.kwargs["name"] for call in ensure_running.call_args_list]
+            self.assertIn("dashboard", names)
+            self.assertIn("vinted-offers", names)
+            self.assertIn("vinted-order-messages", names)
+            self.assertNotIn("vinted-home-monitor", names)
+            self.assertNotIn("vinted-buying-home-monitor", names)
+
+            alert_controls.set_paused("all", False)
+            ensure_running.reset_mock()
+            service._monitor_processes(None, None, None, Mock(), None)
+            names = [call.kwargs["name"] for call in ensure_running.call_args_list]
+            self.assertIn("vinted-home-monitor", names)
+            self.assertIn("vinted-buying-home-monitor", names)
+
+    def test_paused_worker_closes_its_resources(self):
+        import polling
+        import vinted_home_monitor
+
+        poller = Mock(search_alerts_paused=True, shadow=None)
+        polling.Poller.run(poller, stop_when_paused=True)
+        poller.tick.assert_called_once()
+        poller.executor.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+
+        with patch.object(vinted_home_monitor, "Monitor") as constructor:
+            monitor = constructor.return_value
+            monitor.started = False
+            vinted_home_monitor.run(stop_when_paused=True)
+        monitor.tick.assert_called_once()
+        monitor.reader.close.assert_called_once()
 
 
 if __name__ == "__main__":

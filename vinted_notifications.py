@@ -4,6 +4,7 @@ import signal
 import sqlite3
 import threading
 import time
+from queue import Empty, Full
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -61,10 +62,10 @@ def scraper_process(items_queue):
         "Scrape process started: up to %s independent workers; interval updates apply without restart",
         DEFAULT_WORKERS,
     )
-    Poller(items_queue).run()
+    Poller(items_queue).run(stop_when_paused=True)
 
 
-def item_extractor(items_queue, new_items_queue):
+def item_extractor(items_queue, new_items_queue, stop_event):
     logger.info("Item extractor process started")
     try:
         while True:
@@ -76,21 +77,34 @@ def item_extractor(items_queue, new_items_queue):
                 # The next poll retries unseen items after a failed atomic write.
                 logger.error("Item extraction will retry after %s", type(exc).__name__)
                 time.sleep(1)
-            time.sleep(0.025)
+            if stop_event.wait(0.025):
+                from frontier_heartbeats import flush
+
+                flush()
+                return
     except (KeyboardInterrupt, SystemExit):
         logger.info("Consumer process stopped")
 
 
-def dispatcher_function(input_queue, rss_queue, telegram_queue):
+def dispatcher_function(input_queue, rss_queue, stop_event):
     logger.info("Dispatcher process started")
     try:
         while True:
-            # Get from input queue
-            item = input_queue.get()
+            try:
+                item = input_queue.get(timeout=0.5)
+            except Empty:
+                if stop_event.is_set():
+                    return
+                continue
             # Telegram consumes the persistent outbox directly. Do not also
             # enqueue it in memory, or grow queues for disabled consumers.
             if db.get_parameter("rss_process_running") == "True":
-                rss_queue.put(item[:5])
+                while not stop_event.is_set():
+                    try:
+                        rss_queue.put(item[:5], timeout=0.5)
+                        break
+                    except Full:
+                        continue
     except (KeyboardInterrupt, SystemExit):
         logger.info("Dispatcher process stopped")
     except Exception:
@@ -152,36 +166,61 @@ def check_refresh_delay(items_queue):
         logger.exception("Error updating refresh delay")
 
 
-def monitor_processes(items_queue, telegram_queue, rss_queue, new_items_queue=None):
+def monitor_search_workers(items_queue, new_items_queue, rss_queue, stop_events):
+    from alert_controls import state
+    from process_watchdog import ensure_running
+
+    global scrape_process, item_extractor_process, dispatcher_process
+    extractor_stop, dispatcher_stop = stop_events
+
+    if state("search").paused:
+        # Let producers finish before their consumers exit. Terminating a
+        # worker while it owns a multiprocessing queue can break the next run.
+        if scrape_process is not None and scrape_process.is_alive():
+            return
+        extractor_stop.set()
+        if item_extractor_process is None or not item_extractor_process.is_alive():
+            dispatcher_stop.set()
+        return
+
+    consumers = ((item_extractor_process, extractor_stop), (dispatcher_process, dispatcher_stop))
+    if any(
+        event.is_set() and process is not None and process.is_alive()
+        for process, event in consumers
+    ):
+        return
+    extractor_stop.clear()
+    dispatcher_stop.clear()
+    dispatcher_process = ensure_running(
+        dispatcher_process, dispatcher_function,
+        (new_items_queue, rss_queue, dispatcher_stop), name="dispatcher",
+    )
+    item_extractor_process = ensure_running(
+        item_extractor_process, item_extractor,
+        (items_queue, new_items_queue, extractor_stop), name="item-extractor",
+    )
+    scrape_process = ensure_running(
+        scrape_process, scraper_process, (items_queue,), name="vinted-poller",
+    )
+
+
+def monitor_processes(items_queue, telegram_queue, rss_queue, new_items_queue=None, search_stop_events=None):
     with monitor_lock:
         if shutdown_requested.is_set():
             return
-        _monitor_processes(items_queue, telegram_queue, rss_queue, new_items_queue)
+        _monitor_processes(items_queue, telegram_queue, rss_queue, new_items_queue, search_stop_events)
 
 
-def _monitor_processes(items_queue, telegram_queue, rss_queue, new_items_queue=None):
+def _monitor_processes(items_queue, telegram_queue, rss_queue, new_items_queue=None, search_stop_events=None):
     global telegram_process, rss_process, ebay_worker_process, offers_worker_process
     global order_messages_process, home_monitor_process, buying_home_monitor_process, home_comparison_process
-    global scrape_process, item_extractor_process, dispatcher_process, web_ui_process_instance
+    global web_ui_process_instance
 
     if new_items_queue is not None:
+        from alert_controls import state
         from process_watchdog import ensure_running
 
-        scrape_process = ensure_running(
-            scrape_process, scraper_process, (items_queue,), name="vinted-poller"
-        )
-        item_extractor_process = ensure_running(
-            item_extractor_process,
-            item_extractor,
-            (items_queue, new_items_queue),
-            name="item-extractor",
-        )
-        dispatcher_process = ensure_running(
-            dispatcher_process,
-            dispatcher_function,
-            (new_items_queue, rss_queue, telegram_queue),
-            name="dispatcher",
-        )
+        monitor_search_workers(items_queue, new_items_queue, rss_queue, search_stop_events)
         web_ui_process_instance = ensure_running(
             web_ui_process_instance, web_ui_process, name="dashboard"
         )
@@ -196,20 +235,21 @@ def _monitor_processes(items_queue, telegram_queue, rss_queue, new_items_queue=N
         order_messages_process = ensure_running(
             order_messages_process, order_messages_run, name="vinted-order-messages"
         )
-        from vinted_home_controls import source_selected
-        from vinted_home_monitor import run as home_monitor_run
+        if not state("home").paused:
+            from vinted_home_controls import source_selected
+            from vinted_home_monitor import run as home_monitor_run
 
-        home_monitor_process = ensure_running(
-            home_monitor_process, home_monitor_run, name="vinted-home-monitor"
-        )
-        if source_selected("buyer"):
-            buying_home_monitor_process = ensure_running(
-                buying_home_monitor_process, home_monitor_run, ("buyer",), name="vinted-buying-home-monitor"
+            home_monitor_process = ensure_running(
+                home_monitor_process, home_monitor_run, ("seller", True), name="vinted-home-monitor"
             )
-        elif buying_home_monitor_process is not None and stop_process(
-            buying_home_monitor_process, name="vinted-buying-home-monitor"
-        ):
-            buying_home_monitor_process = None
+            if source_selected("buyer"):
+                buying_home_monitor_process = ensure_running(
+                    buying_home_monitor_process, home_monitor_run, ("buyer", True), name="vinted-buying-home-monitor"
+                )
+            elif buying_home_monitor_process is not None and stop_process(
+                buying_home_monitor_process, name="vinted-buying-home-monitor"
+            ):
+                buying_home_monitor_process = None
 
         from vinted_home_comparison import needs_worker, run as comparison_run
 
@@ -289,6 +329,7 @@ def plugin_checker():
 
 if __name__ == "__main__":
 
+    import alert_controls
     import search_settings
 
     backup_path = search_settings.ensure_schema()
@@ -394,32 +435,14 @@ if __name__ == "__main__":
     rss_queue = multiprocessing.Queue(maxsize=128)
     telegram_queue = multiprocessing.Queue(maxsize=128)
 
-    # 1. Create and start the scrape process
-    # This process will scrape items and put them in the items_queue
+    # Start only the workers needed for the persisted alert settings.
     current_query_refresh_delay = float(db.get_parameter("query_refresh_delay"))
-    scrape_process = multiprocessing.Process(
-        target=scraper_process, args=(items_queue,)
+    search_stop_events = (multiprocessing.Event(), multiprocessing.Event())
+    logger.info(
+        "Listing alerts at startup: home_paused=%s search_paused=%s",
+        alert_controls.state("home").paused, alert_controls.state("search").paused,
     )
-    scrape_process.start()
-
-    # 2. Create the item extractor process
-    # This process will extract items from the items_queue and put them in the new_items_queue
-    item_extractor_process = multiprocessing.Process(
-        target=item_extractor, args=(items_queue, new_items_queue)
-    )
-    item_extractor_process.start()
-
-    # 3. Create the dispatcher process
-    # This process will handle the new items and send them to the enabled services
-    dispatcher_process = multiprocessing.Process(
-        target=dispatcher_function,
-        args=(
-            new_items_queue,
-            rss_queue,
-            telegram_queue,
-        ),
-    )
-    dispatcher_process.start()
+    monitor_search_workers(items_queue, new_items_queue, rss_queue, search_stop_events)
 
     # 4. Set up a scheduler to monitor processes
     # This will check the process status in the database and start/stop processes as needed
@@ -428,7 +451,7 @@ if __name__ == "__main__":
         monitor_processes,
         "interval",
         seconds=5,
-        args=[items_queue, telegram_queue, rss_queue, new_items_queue],
+        args=[items_queue, telegram_queue, rss_queue, new_items_queue, search_stop_events],
         name="process_monitor",
     )
     monitor_scheduler.start()
