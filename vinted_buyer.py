@@ -2915,7 +2915,11 @@ def connected_client(
     try:
         saved = decrypt(row[0])
         if not saved:
-            raise BuyerError("Connect your Vinted buyer account in Connections first.")
+            raise BuyerError(
+                "Connect your Vinted buyer account in Connections first.",
+                reason="saved_session",
+                stage="saved_session",
+            )
         client = Client(saved)
         client._identity_only_probe = not allow_refresh and not solve_challenges
         # The restored in-memory view is canonical even for legacy flat-cookie

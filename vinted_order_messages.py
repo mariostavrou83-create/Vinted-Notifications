@@ -1,6 +1,7 @@
 """Verified, durable Vinted purchase, sale and delivered-order messages."""
 
 import json
+import math
 import os
 import re
 import time
@@ -10,6 +11,7 @@ import vinted_order_message_store as queue
 import vinted_seller as buyer
 from logger import get_logger
 from search_settings import connection
+from vinted_accounts import seller_verified_after
 from vinted_buyer_priority import yield_to_purchase
 from vinted_offers import identifier, timestamp
 
@@ -31,13 +33,23 @@ SAFE_STATUSES = {
 
 def ensure_schema():
     with closing(connection()) as conn, conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS vinted_order_message_settings (
-            id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL DEFAULT 'paused',
-            account_id TEXT, enabled_at REAL, templates TEXT NOT NULL,
-            next_scan REAL NOT NULL DEFAULT 0, last_scan REAL,
-            error TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '{}')""")
-        conn.execute("INSERT OR IGNORE INTO vinted_order_message_settings(id,templates) VALUES (1,?)", (json.dumps(DEFAULTS),))
-        queue.migrate(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        migrate(conn)
+
+
+def migrate(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS vinted_order_message_settings (
+        id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL DEFAULT 'paused',
+        account_id TEXT, enabled_at REAL, templates TEXT NOT NULL,
+        next_scan REAL NOT NULL DEFAULT 0, last_scan REAL,
+        error TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '{}')""")
+    conn.execute("INSERT OR IGNORE INTO vinted_order_message_settings(id,templates) VALUES (1,?)", (json.dumps(DEFAULTS),))
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(vinted_order_message_settings)")}
+    if "retry_at" not in columns:
+        conn.execute("ALTER TABLE vinted_order_message_settings ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+    if "connection_failed_at" not in columns:
+        conn.execute("ALTER TABLE vinted_order_message_settings ADD COLUMN connection_failed_at REAL")
+    queue.migrate(conn)
 
 
 def state():
@@ -190,11 +202,20 @@ class OrderMessageWorker:
         self.history_side = "seller"
         self.history_after = 0
         self.reconcile_after = 0
+        self.retry_after_error = 0
 
     def listing(self, client, side, page=1):
         yield_to_purchase()
         kind = "purchased" if side == "buyer" else "sold"
-        data = client.request("GET", f"/api/v2/my_orders?type={kind}&status=all&page={page}&per_page=20")
+        try:
+            data = client.request("GET", f"/api/v2/my_orders?type={kind}&status=all&page={page}&per_page=20")
+        except buyer.BuyerError as exc:
+            if exc.status not in (404, 410):
+                raise
+            raise buyer.BuyerError(
+                "Vinted's order list is unavailable.", exc.status,
+                reason="order_list_unavailable", retry_after=exc.retry_after,
+            ) from exc
         rows = data.get("my_orders")
         pages = (data.get("pagination") or {}).get("total_pages")
         if not isinstance(rows, list) or type(pages) is not int or not 0 <= pages <= 1000:
@@ -222,7 +243,8 @@ class OrderMessageWorker:
                 self.history_side = "buyer" if side == "seller" else "seller"
                 self.history_after = self.clock() + 30
         with closing(connection()) as conn, conn:
-            conn.execute("UPDATE vinted_order_message_settings SET last_scan=?,next_scan=?,evidence=?,error='' WHERE id=1 AND account_id=?",
+            conn.execute("UPDATE vinted_order_message_settings SET last_scan=?,next_scan=?,evidence=?,error='',"
+                         "retry_at=0,connection_failed_at=NULL WHERE id=1 AND account_id=?",
                          (self.clock(), self.clock() + 15, json.dumps(counts), config["account_id"]))
         health = queue.snapshot(config["account_id"])
         logger.info("Vinted order messages: mode=%s scan_ok=True orders_checked=%s check_errors=%s queue=%s",
@@ -244,8 +266,14 @@ class OrderMessageWorker:
         raise ValueError("Order is no longer available in this account.")
 
     def send(self, client, config, job):
-        row = self.fresh_row(client, job)
-        order, conversation = self.read(client, row, config)
+        try:
+            row = self.fresh_row(client, job)
+            order, conversation = self.read(client, row, config)
+        except buyer.BuyerError as exc:
+            if exc.status not in (404, 410) or exc.reason == "order_list_unavailable":
+                raise
+            queue.finish(job["id"], "skipped", reason="Order no longer available")
+            return
         queue.observe(config, order, self.clock())
         if order["recipient_id"] != job["recipient_id"]:
             raise ValueError("Queued message recipient changed.")
@@ -273,14 +301,23 @@ class OrderMessageWorker:
             raise
 
     def tick(self):
-        config = state()
         now = self.clock()
-        if config["mode"] == "paused" or getattr(self, "retry_after", 0) > now:
+        if self.retry_after_error > now:
             return
+        with closing(connection()) as conn:
+            config = dict(conn.execute("SELECT * FROM vinted_order_message_settings WHERE id=1").fetchone())
+            if config["mode"] == "paused":
+                return
+            resumed = config["connection_failed_at"] is not None and seller_verified_after(
+                conn, config["account_id"], config["connection_failed_at"], now,
+            )
+            if config["retry_at"] > now and not resumed:
+                return
+        needs_scan = config["next_scan"] <= now or config["retry_at"] > 0
         job = queue.due(config["account_id"], now) if config["mode"] == "live" else None
         pending = queue.pending_order(config["account_id"], now)
         uncertain = queue.uncertain(config["account_id"]) if now >= self.reconcile_after else None
-        if config["next_scan"] > now and not job and not pending and not uncertain:
+        if not needs_scan and not job and not pending and not uncertain:
             return
         client = None
         try:
@@ -291,8 +328,14 @@ class OrderMessageWorker:
                     raise ValueError("The connected Vinted account changed.")
                 if uncertain:
                     yield_to_purchase()
-                    conversation = client.request("GET", "/messaging/main/conversations/" + uncertain["conversation_id"])
-                    found = matching_message(conversation, uncertain)
+                    try:
+                        conversation = client.request("GET", "/messaging/main/conversations/" + uncertain["conversation_id"])
+                    except buyer.BuyerError as exc:
+                        if exc.status not in (404, 410):
+                            raise
+                        found = None
+                    else:
+                        found = matching_message(conversation, uncertain)
                     if found:
                         queue.finish(uncertain["id"], "sent", reason="Confirmed after interruption", sent_at=self.clock(), message_id=found)
                     else:
@@ -301,14 +344,20 @@ class OrderMessageWorker:
                 if job:
                     try:
                         self.send(client, config, job)
+                    except buyer.BuyerError:
+                        # A disconnected read or a busy account can be retried.
+                        # send() already quarantines failures after a POST.
+                        raise
                     except ValueError as exc:
                         # A malformed/unavailable order must not block other
                         # recipients. Never overwrite an uncertain POST lease.
                         with closing(connection()) as conn, conn:
                             conn.execute("UPDATE vinted_message_jobs SET status='skipped',reason=? WHERE id=? AND status='queued'", (str(exc), job["id"]))
                         logger.warning("Vinted order message held: queue_id=%s reason=%s", job["id"], str(exc))
-                if config["next_scan"] <= self.clock():
+                if needs_scan:
                     self.scan(client, config)
+                    if resumed:
+                        logger.info("Vinted order messages resumed after verified same-account session recovery")
                 # Bounded work yields the account lock back to purchases/offers.
                 for _ in range(2):
                     pending = queue.pending_order(config["account_id"], self.clock())
@@ -316,14 +365,14 @@ class OrderMessageWorker:
                         break
                     try:
                         order, _ = self.read(client, pending, config)
-                    except ValueError as exc:
-                        queue.checked(config["account_id"], pending["transaction_id"], self.clock() + 3600, str(exc))
-                        continue
                     except buyer.BuyerError as exc:
                         if exc.status in (404, 410):
                             queue.checked(config["account_id"], pending["transaction_id"], self.clock() + 86400, "Order no longer available")
                             continue
                         raise
+                    except ValueError as exc:
+                        queue.checked(config["account_id"], pending["transaction_id"], self.clock() + 3600, str(exc))
+                        continue
                     queue.observe(config, order, self.clock())
                     terminal = order["cancelled"] or order["delivered"]
                     queue.checked(config["account_id"], pending["transaction_id"], self.clock() + (86400 if terminal else 300))
@@ -332,18 +381,25 @@ class OrderMessageWorker:
         except buyer.BuyerError as exc:
             if exc.reason == "busy":
                 return
-            self.failure(config, "Vinted order check: " + (exc.reason or "request") + " (" + str(exc.status or "") + ")", max(60, exc.retry_after or 0))
+            delay = exc.retry_after
+            delay = max(60, delay) if type(delay) in (int, float) and math.isfinite(delay) else 60
+            connection_failed = exc.status != 429 and exc.stage in ("identity", "saved_session", "renewal") and (
+                exc.status == 401 or exc.reason in ("saved_session", "renewal_failed", "renewal_blocked", "renewal_cooldown")
+            )
+            self.failure(config, f"Vinted order check: {exc.reason or 'request'} ({exc.status or ''})",
+                         delay, connection_failed=connection_failed)
         except ValueError as exc:
             self.failure(config, str(exc), 60)
         finally:
             if client:
                 client.session.close()
 
-    def failure(self, config, message, delay):
+    def failure(self, config, message, delay, *, connection_failed=False):
+        now = self.clock()
         with closing(connection()) as conn, conn:
-            conn.execute("UPDATE vinted_order_message_settings SET error=?,next_scan=? WHERE id=1 AND account_id=?", (message, self.clock() + delay, config["account_id"]))
-        # Include detail work in the backoff, rather than retrying it every tick.
-        self.retry_after = self.clock() + delay
+            conn.execute("UPDATE vinted_order_message_settings SET error=?,retry_at=?,connection_failed_at=? "
+                         "WHERE id=1 AND account_id=?",
+                         (message, now + delay, now if connection_failed else None, config["account_id"]))
         logger.warning("Vinted order messages waiting: %s", message)
 
 
@@ -357,9 +413,8 @@ def run():
     logger.info("Vinted order message worker ready: purchase/sale=180s delivery follow-up=172800s")
     while True:
         try:
-            if getattr(worker, "retry_after", 0) <= time.time():
-                worker.tick()
+            worker.tick()
         except Exception as exc:
             logger.warning("Vinted order messages waiting after %s", type(exc).__name__)
-            worker.retry_after = time.time() + 60
+            worker.retry_after_error = time.time() + 60
         time.sleep(2)

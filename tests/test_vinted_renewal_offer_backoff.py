@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from test_search_controls import DatabaseFixture
 
 import search_settings
+from vinted_accounts import preserve_seller
 import vinted_buyer as buyer
 import vinted_offers as offers
 import vinted_session_worker as worker
@@ -44,7 +45,9 @@ class RenewalOfferBackoffTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(error.retry_after, 73)
         self.assertEqual(error.retry_after_seconds, 73)
         offers._wait_after_failure(error, NOW)
-        self.assertEqual(offers.state()["cooldown_until"], NOW + 73)
+        config = offers.state()
+        self.assertEqual(offers.retry_deadline(config), NOW + 73)
+        self.assertEqual(config["cooldown_until"], 0)
         self.assertEqual(offers.state()["mode"], "live")
 
     def test_worker_waits_until_real_deadline_then_checks_without_an_extra_fifteen_minutes(self):
@@ -72,12 +75,32 @@ class RenewalOfferBackoffTests(DatabaseFixture, unittest.TestCase):
         with closing(search_settings.connection()) as conn, conn:
             conn.execute("UPDATE vinted_offer_settings SET cooldown_until=?,next_scan=?,next_send=?", (NOW + 1000,) * 3)
         offers._wait_after_failure(self.local_error(), NOW)
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET verified_at=?", (NOW + 1,))
+        offers._recover(NOW + 2)
         state = offers.state()
         self.assertEqual((state["cooldown_until"], state["next_scan"], state["next_send"]), (NOW + 1000,) * 3)
+        self.assertEqual(state["renewal_retry_until"], 0)
+
+    def test_reconnect_releases_only_the_seller_session_wait(self):
+        offers._wait_after_failure(self.local_error(), NOW)
+        with closing(search_settings.connection()) as conn, conn:
+            preserve_seller(conn)
+            conn.execute("UPDATE vinted_buyer SET verified_at=?", (NOW + 1,))
+        offers._recover(NOW + 2)
+        self.assertEqual(offers.retry_deadline(offers.state()), NOW + 73)
+
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_seller SET session=?,verified_at=?", (b"verified-offline-seller", NOW + 3))
+        offers._recover(NOW + 4)
+        config = offers.state()
+        self.assertEqual(offers.retry_deadline(config), 0)
+        self.assertEqual(config["mode"], "live")
+        self.assertEqual(config["history"], "today")
 
     def test_unknown_or_invalid_local_delay_keeps_the_conservative_fallback(self):
         for delay in (0, -1, float("nan"), float("inf"), "73"):
             with self.subTest(delay=delay):
                 error = buyer.BuyerError("Offline local guard", reason="renewal_cooldown", retry_after=delay)
                 offers._wait_after_failure(error, NOW)
-                self.assertEqual(offers.state()["cooldown_until"], NOW + 900)
+                self.assertEqual(offers.retry_deadline(offers.state()), NOW + 900)

@@ -851,6 +851,24 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.jobs()[0]["status"], "ready")
         self.assertFalse(self.client.writes())
 
+    def test_missing_saved_session_recovers_after_same_account_reconnect(self):
+        self.enable()
+        self.add()
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET session=NULL,verified_at=NULL")
+        disconnected = offers.OfferWorker(clock=lambda: self.now)
+        with patch.object(offers.time, "time", return_value=NOW):
+            disconnected.tick()
+        self.assertEqual(offers.state()["pause_reason"], "auth")
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+
+        self.manual_reconnect(at=NOW + 1)
+        self.now = NOW + 2
+        self.worker.tick()
+        self.assertEqual(offers.state()["mode"], "live")
+        self.assertEqual(self.jobs()[0]["status"], "sent")
+        self.assertEqual(len(self.client.writes()), 1)
+
     def manual_reconnect(self, *, at, user_id="111"):
         with closing(search_settings.connection()) as conn, conn:
             conn.execute(
@@ -1333,7 +1351,7 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
         )
         self.worker.tick()
         self.assertEqual(offers.state()["mode"], "live")
-        self.assertEqual(offers.state()["cooldown_until"], NOW + 3600)
+        self.assertEqual(offers.retry_deadline(offers.state()), NOW + 3600)
         count = self.factory.call_count
         self.now = NOW + 3599
         self.worker.tick()

@@ -229,6 +229,85 @@ class DurableMessageTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.jobs()[0]["due_at"], due)
         self.assertEqual(len(self.account.posts), 1)
 
+    def test_verified_reconnect_resumes_live_queue_before_old_renewal_wait_expires(self):
+        self.order()
+        self.worker.tick()
+        due = self.jobs()[0]["due_at"]
+        self.now = due
+        failure = messages.buyer.BuyerError(
+            "Waiting for renewal", reason="renewal_cooldown", stage="renewal", retry_after=900,
+        )
+        self.worker.client_factory = Mock(side_effect=failure)
+        self.worker.tick()
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+        self.assertEqual(messages.state()["mode"], "live")
+
+        self.now += 2
+        factory = Mock(return_value=self.account)
+        restarted = messages.OrderMessageWorker(factory, clock=lambda: self.now)
+        with closing(connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET user_id='222',session=?,verified_at=?", (b"other-offline", self.now - 1))
+        restarted.tick()
+        factory.assert_not_called()
+
+        with closing(connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET user_id='111',session=?,verified_at=?", (b"verified-offline", self.now - 1))
+        restarted.tick()
+        self.assertEqual(self.jobs()[0]["status"], "sent")
+        self.assertEqual(self.jobs()[0]["due_at"], due)
+        self.assertEqual(len(self.account.posts), 1)
+        self.assertEqual(messages.state()["retry_at"], 0)
+
+    def test_preflight_auth_interruption_keeps_due_message_queued(self):
+        self.order()
+        self.worker.tick()
+        self.now = self.jobs()[0]["due_at"]
+        failure = messages.buyer.BuyerError("Expired session", 401, reason="credentials")
+        with patch.object(self.account, "request", side_effect=failure):
+            self.worker.tick()
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+        self.assertFalse(self.account.posts)
+        self.now += 60
+        self.worker.tick()
+        self.assertEqual(self.jobs()[0]["status"], "sent")
+        self.assertEqual(len(self.account.posts), 1)
+
+    def test_order_list_unavailable_does_not_discard_a_due_message(self):
+        self.order()
+        self.worker.tick()
+        self.now = self.jobs()[0]["due_at"]
+        failure = messages.buyer.BuyerError("Orders unavailable", 404, reason="unreadable")
+        with patch.object(self.account, "request", side_effect=failure):
+            self.worker.tick()
+        self.assertIn("order_list_unavailable (404)", messages.state()["error"])
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+        self.assertFalse(self.account.posts)
+        self.now += 60
+        self.worker.tick()
+        self.assertEqual(self.jobs()[0]["status"], "sent")
+        self.assertEqual(len(self.account.posts), 1)
+
+    def test_rate_limit_on_message_check_survives_reconnect_and_worker_restart(self):
+        self.order()
+        self.worker.tick()
+        self.now = self.jobs()[0]["due_at"]
+        failure = messages.buyer.BuyerError("Rate limited", 429, reason="rate_limited", retry_after=90)
+        with patch.object(self.account, "request", side_effect=failure):
+            self.worker.tick()
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+
+        self.now += 2
+        with closing(connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET user_id='111',session=?,verified_at=?", (b"verified-offline", self.now - 1))
+        factory = Mock(return_value=self.account)
+        restarted = messages.OrderMessageWorker(factory, clock=lambda: self.now)
+        restarted.tick()
+        factory.assert_not_called()
+        self.now += 88
+        restarted.tick()
+        self.assertEqual(self.jobs()[0]["status"], "sent")
+        self.assertEqual(len(self.account.posts), 1)
+
     def test_lost_post_receipt_is_reconciled_without_resending(self):
         self.order()
         self.worker.tick()
@@ -237,6 +316,7 @@ class DurableMessageTests(DatabaseFixture, unittest.TestCase):
         self.worker.tick()
         self.assertEqual(self.jobs()[0]["status"], "uncertain")
         restarted = messages.OrderMessageWorker(lambda: self.account, clock=lambda: self.now)
+        self.now += 60
         restarted.tick()
         self.assertEqual(len(self.account.posts), 1)
         self.assertEqual(self.jobs()[0]["status"], "sent")

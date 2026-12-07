@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 import vinted_seller as buyer
 from search_settings import connection
-from vinted_accounts import seller_table as account_table
+from vinted_accounts import seller_table as account_table, seller_verified_after
 from vinted_buyer_priority import yield_to_purchase
 
 logger = logging.getLogger(__name__)
@@ -315,6 +315,14 @@ def migrate(conn):
         conn.execute(
             "ALTER TABLE vinted_offer_settings ADD COLUMN cooldown_recovery_version INTEGER NOT NULL DEFAULT 0"
         )
+    if "renewal_retry_until" not in columns:
+        conn.execute(
+            "ALTER TABLE vinted_offer_settings ADD COLUMN renewal_retry_until REAL NOT NULL DEFAULT 0"
+        )
+    if "renewal_wait_started" not in columns:
+        conn.execute(
+            "ALTER TABLE vinted_offer_settings ADD COLUMN renewal_wait_started REAL NOT NULL DEFAULT 0"
+        )
     conn.execute("""CREATE TABLE IF NOT EXISTS vinted_offer_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL,
         item_id TEXT NOT NULL, recipient_id TEXT NOT NULL,
@@ -332,9 +340,13 @@ def migrate(conn):
         action TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '')""")
 
 
+def retry_deadline(config):
+    return max(config["cooldown_until"], config["renewal_retry_until"])
+
+
 def read_retry_unverified(config):
     """A retry deadline permits another read; only a later scan proves recovery."""
-    deadline = config["cooldown_until"]
+    deadline = retry_deadline(config)
     return bool(deadline > 0 and (config["last_scan"] is None or config["last_scan"] < deadline))
 
 
@@ -831,11 +843,12 @@ def snapshot():
         "events": events,
         "pause_message": MESSAGES.get(config["pause_reason"], ""),
         "send_gap": SEND_GAP,
+        "retry_deadline": retry_deadline(config),
         "worker_online": bool(
             config["heartbeat"] and config["heartbeat"] > time.time() - 60
         ),
         "cooling_down": config["mode"] in {"live", "preview"}
-        and config["cooldown_until"] > time.time(),
+        and retry_deadline(config) > time.time(),
         "retry_unverified": config["mode"] in {"live", "preview"}
         and read_retry_unverified(config),
     }
@@ -997,14 +1010,26 @@ def _recover(now):
             event(conn, "paused", "uncertain", now=now)
         if config["mode"] == "paused" and config["pause_reason"] in ("auth", "restricted", "cookie_scope"):
             _recover_auth(conn, now)
+        if (
+            config["renewal_retry_until"] > now
+            and config["mode"] in ("live", "preview")
+            and seller_verified_after(conn, config["account_id"], config["renewal_wait_started"], now)
+        ):
+            # Only the local wait for the old session can end early. Leave
+            # upstream deadlines and the queue's original send spacing intact.
+            conn.execute(
+                "UPDATE vinted_offer_settings SET renewal_retry_until=0,renewal_wait_started=0 "
+                "WHERE id=1 AND revision=? AND renewal_wait_started=?",
+                (config["revision"], config["renewal_wait_started"]),
+            )
         if config["pause_reason"] == "cooldown":
             current = conn.execute(
-                "SELECT mode,pause_reason,cooldown_until FROM vinted_offer_settings WHERE id=1"
+                "SELECT mode,pause_reason,cooldown_until,renewal_retry_until FROM vinted_offer_settings WHERE id=1"
             ).fetchone()
             if (
                 current["mode"] in {"live", "preview"}
                 and current["pause_reason"] == "cooldown"
-                and current["cooldown_until"] <= now
+                and retry_deadline(current) <= now
             ):
                 conn.execute(
                     "UPDATE vinted_offer_settings SET pause_reason='' WHERE id=1"
@@ -1089,9 +1114,15 @@ def _wait_after_failure(exc, now):
     if exc.status == 429 or exc.reason == "rate_limited":
         delay = max(delay, 900)
     elif exc.reason == "renewal_cooldown":
-        # This is the remaining deadline of our own persisted renewal guard,
-        # not a new upstream rate limit. Do not restart a 15-minute pause.
-        delay = delay or 900
+        # The renewal guard belongs to the rejected session. Keep its wait
+        # separate from marketplace cooldowns and the queue's schedule.
+        with closing(connection()) as conn, conn:
+            conn.execute(
+                "UPDATE vinted_offer_settings SET renewal_retry_until=MAX(renewal_retry_until,?), "
+                "renewal_wait_started=? WHERE id=1",
+                (now + (delay or 900), now),
+            )
+        return
     elif _error_reason(exc) == "network":
         delay = max(delay, SCAN_GAP)
         logger.warning(
@@ -1114,7 +1145,7 @@ def _read_cooldown(now):
     """Keep the owner's active mode; tick's persisted deadline blocks reads."""
     with closing(connection()) as conn, conn:
         row = conn.execute(
-            "SELECT mode,cooldown_until FROM vinted_offer_settings WHERE id=1"
+            "SELECT mode,cooldown_until,renewal_retry_until FROM vinted_offer_settings WHERE id=1"
         ).fetchone()
         if row["mode"] in {"live", "preview"}:
             conn.execute(
@@ -1123,7 +1154,7 @@ def _read_cooldown(now):
             event(conn, "cooldown", "read", now=now)
             logger.info(
                 "Vinted offers cooling down after read: until=%s mode=%s",
-                row["cooldown_until"],
+                retry_deadline(row),
                 row["mode"],
             )
 
@@ -1500,7 +1531,7 @@ class OfferWorker:
         now = self.clock()
         _recover(now)
         config = state()
-        if config["mode"] == "paused" or config["cooldown_until"] > now:
+        if config["mode"] == "paused" or retry_deadline(config) > now:
             return
         recent_key = (config["account_id"], config["revision"])
         if recent_key != self.recent_key:
@@ -1563,11 +1594,12 @@ class OfferWorker:
                 if job:
                     self.process(client, config, job)
                 config = state()
-                if config["mode"] != "paused" and config["cooldown_until"] <= self.clock() and needs_coverage:
-                    self.coverage.scan(client, config, self.clock())
-                if config["mode"] != "paused" and config["next_scan"] <= self.clock():
-                    yield_to_purchase()
-                    self.scan(client, config)
+                if config["mode"] != "paused" and retry_deadline(config) <= self.clock():
+                    if needs_coverage:
+                        self.coverage.scan(client, config, self.clock())
+                    if config["next_scan"] <= self.clock():
+                        yield_to_purchase()
+                        self.scan(client, config)
         except OfferCheck as exc:
             pause(exc.reason)
         except buyer.BuyerError as exc:

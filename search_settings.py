@@ -11,7 +11,7 @@ from pathlib import Path
 
 import db
 
-SCHEMA_VERSION = "40"
+SCHEMA_VERSION = "41"
 
 
 def connection():
@@ -54,6 +54,14 @@ def ensure_schema():
             conn.execute("BEGIN IMMEDIATE")
             from home_routing_store import migrate as migrate_home_routing
             migrate_home_routing(conn)
+            from vinted_offers import migrate as migrate_offers
+            from vinted_order_messages import migrate as migrate_order_messages
+
+            migrate_offers(conn)
+            migrate_order_messages(conn)
+            if version and version[0] == "40":
+                conn.execute("UPDATE parameters SET value=? WHERE key='msj_search_schema'", (SCHEMA_VERSION,))
+                return str(backup)
             if version and version[0] in {"37", "38", "39"}:
                 from vinted_accounts import account_scope
                 from vinted_connection_notices import migrate as migrate_notices
@@ -243,9 +251,6 @@ def ensure_schema():
             from vinted_budget import migrate as migrate_budgets
 
             migrate_budgets(conn)
-            from vinted_offers import migrate as migrate_offers
-
-            migrate_offers(conn)
             from vinted_offer_notices import migrate as migrate_offer_notices
 
             migrate_offer_notices(conn)

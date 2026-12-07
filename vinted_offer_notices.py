@@ -15,7 +15,7 @@ from telegram.error import RetryAfter
 import db
 from search_settings import connection
 from vinted_connection_notices import ConnectionNotifier, DELIVERY_LEASE, DELIVERY_RETRY
-from vinted_offers import read_retry_unverified
+from vinted_offers import read_retry_unverified, retry_deadline
 
 logger = logging.getLogger(__name__)
 COOLDOWN_GRACE = 15 * 60
@@ -84,7 +84,7 @@ def _health(conn, now):
         # exists yet, avoiding a warning while a new worker starts.
         started = heartbeat if heartbeat is not None else now
         return config, (f"{active_id}:stalled", "stalled", "heartbeat", started)
-    if config["cooldown_until"] > now or read_retry_unverified(config):
+    if retry_deadline(config) > now or read_retry_unverified(config):
         event = conn.execute(
             "SELECT happened FROM vinted_offer_events WHERE action='cooldown' ORDER BY id DESC LIMIT 1"
         ).fetchone()

@@ -50,13 +50,22 @@ def separated(conn=None):
     return bool(conn.execute("SELECT 1 FROM parameters WHERE key=?", (MARKER,)).fetchone())
 
 
-def seller_role():
-    return "seller" if separated() else "buyer"
+def seller_role(conn=None):
+    return "seller" if separated(conn) else "buyer"
 
 
-def seller_table(name):
-    with account_scope(seller_role()):
+def seller_table(name, conn=None):
+    with account_scope(seller_role(conn)):
         return account_table(name)
+
+
+def seller_verified_after(conn, user_id, after, now):
+    """Check durable proof for the same selling account without opening a session."""
+    return conn.execute(
+        f"SELECT 1 FROM {seller_table('vinted_buyer', conn)} WHERE id=1 "
+        "AND user_id=? AND length(session)>0 AND verified_at>? AND verified_at<=?",
+        (user_id, after, now),
+    ).fetchone() is not None
 
 
 def client_account(method):
