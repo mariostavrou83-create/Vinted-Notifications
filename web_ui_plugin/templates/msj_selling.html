@@ -1,0 +1,12 @@
+{% extends 'msj_base.html' %}{% block content %}
+<div class="page-heading"><div><span class="eyebrow">YOUR SHOP</span><h1>Thursday review.</h1><p class="muted">Reads your own Vinted wardrobe with your saved account and suggests an action for the 40 oldest live items. Read only: nothing is posted, changed, deleted or bumped.</p></div></div>
+<section class="form-card"><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="primary" name="action" value="wardrobe_review">Read my wardrobe (read only)</button></form><small>Uses the Vinted account saved in Connections. Pages are read one at a time with short pauses. You can run it once every 10 minutes. Rules: 10+ favourites Bump, 5 to 9 favourites drop £1, under 5 relist.</small></section>
+{% if review %}
+<section class="guide-section"><h2>Last read {{checked}}</h2>
+<p class="muted">{{review.total}} items: {% for state,count in review.counts|dictsort %}{{count}} {{state}}{{', ' if not loop.last}}{% endfor %}.{% if review.truncated %} Only the newest {{review.total}} were read, so the oldest items may be missing.{% endif %}</p>
+<p class="muted">Suggested for the {{review.oldest|length}} oldest live items: {{review.actions.get('bump',0)}} bump, {{review.actions.get('drop',0)}} drop £1, {{review.actions.get('relist',0)}} relist{% if review.actions.get('check') %}, {{review.actions.check}} to check{% endif %}.</p>
+<table class="review-table"><thead><tr><th>Item</th><th>SKU</th><th>Price</th><th>Favourites</th><th>Views</th><th>Suggested</th></tr></thead><tbody>
+{% for item in review.oldest %}<tr><td><a href="{{item.url}}" target="_blank" rel="noopener">{{item.title or item.id}} ↗</a></td><td>{{item.sku}}</td><td>{% if item.price is not none %}£{{money(item.price)}}{% endif %}</td><td>{{item.favourites}}</td><td>{{item.views}}</td><td>{{item.label}}</td></tr>{% endfor %}
+</tbody></table></section>
+{% endif %}
+{% endblock %}

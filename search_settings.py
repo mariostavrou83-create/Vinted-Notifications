@@ -11,7 +11,7 @@ from pathlib import Path
 
 import db
 
-SCHEMA_VERSION = "19"
+SCHEMA_VERSION = "20"
 
 
 def connection():
@@ -173,6 +173,9 @@ def ensure_schema():
             from vinted_buyer import migrate as migrate_buyer
 
             migrate_buyer(conn)
+            from vinted_seller import migrate as migrate_seller
+
+            migrate_seller(conn)
             from vinted_budget import migrate as migrate_budgets
 
             migrate_budgets(conn)
