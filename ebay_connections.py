@@ -2,7 +2,7 @@
 
 import time
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import requests
 
@@ -169,9 +169,7 @@ def check_saved_search(search):
         "samples": samples,
         "warning": warning,
         "baseline": (
-            datetime.fromtimestamp(baseline, timezone.utc).strftime(
-                "%d %b %Y %H:%M:%S UTC"
-            )
+            datetime.fromtimestamp(baseline, UTC).strftime("%d %b %Y %H:%M:%S UTC")
             if baseline
             else "Not established yet"
         ),

@@ -509,12 +509,8 @@ def get_items_per_day():
         # Calculate number of days (add 1 to include both start and end days)
         import datetime
 
-        min_date = datetime.datetime.fromtimestamp(
-            min_timestamp, datetime.timezone.utc
-        ).date()
-        max_date = datetime.datetime.fromtimestamp(
-            max_timestamp, datetime.timezone.utc
-        ).date()
+        min_date = datetime.datetime.fromtimestamp(min_timestamp, datetime.UTC).date()
+        max_date = datetime.datetime.fromtimestamp(max_timestamp, datetime.UTC).date()
         days_diff = (max_date - min_date).days + 1
 
         # Ensure at least 1 day to avoid division by zero

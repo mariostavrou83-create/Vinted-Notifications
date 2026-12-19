@@ -6,7 +6,7 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import db
@@ -40,7 +40,7 @@ def ensure_schema():
             return None
         directory = Path(db.DB_PATH).resolve().parent / "backups"
         directory.mkdir(mode=0o700, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         backup = directory / f"before-search-controls-{stamp}.sqlite3"
         fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)

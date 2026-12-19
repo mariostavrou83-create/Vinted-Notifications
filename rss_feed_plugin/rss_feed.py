@@ -72,12 +72,10 @@ class RSSFeed:
         fe.title(title)
         fe.link(href=url)
         fe.description(html.escape(content))
-        fe.published(datetime.datetime.now(datetime.timezone.utc))
+        fe.published(datetime.datetime.now(datetime.UTC))
 
         # Add to our items list (for tracking)
-        self.items.append(
-            (title, url, content, datetime.datetime.now(datetime.timezone.utc))
-        )
+        self.items.append((title, url, content, datetime.datetime.now(datetime.UTC)))
 
         # Limit the number of items
         if len(self.items) > self.max_items:

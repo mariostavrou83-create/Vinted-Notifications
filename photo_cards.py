@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from datetime import UTC
 from html import escape, unescape
 from weakref import WeakValueDictionary
 
@@ -857,7 +858,7 @@ async def poll_ebay_callbacks(bot, chat_id):
 
 
 def health_summary():
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     with closing(connection()) as conn:
         rows = {
@@ -873,9 +874,7 @@ def health_summary():
                 "platform": platform,
                 "name": "Vinted" if platform == "vinted" else "eBay",
                 "last_success": (
-                    datetime.fromtimestamp(value, timezone.utc).strftime(
-                        "%d %b %H:%M:%S UTC"
-                    )
+                    datetime.fromtimestamp(value, UTC).strftime("%d %b %H:%M:%S UTC")
                     if value
                     else "Not checked yet"
                 ),
