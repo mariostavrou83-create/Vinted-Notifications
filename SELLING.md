@@ -20,13 +20,19 @@ owner's computer off, at the same pace a person would work.
    wardrobe via `GET /api/v2/wardrobe/{user_id}/items` and suggests the
    Thursday action for the 40 oldest live items (10+ favourites Bump, 5 to 9
    drop £1, under 5 relist). Nothing on Vinted is changed.
-2. Save one draft with photos (`POST /api/v2/photos`,
+2. **Listings review page (schema 21).** Claude sends each new listing or
+   relist to `POST /api/listings` (bearer token from the `MSJ_IMPORT_TOKEN`
+   Railway variable, at least 32 characters) with photos in posting order:
+   model shots, item shots, ruler shots last. The owner edits and approves on
+   the Listings page. Nothing goes to Vinted yet.
+3. Save one draft with photos (`POST /api/v2/photos`,
    `POST /api/v2/item_upload/drafts`), started by the owner.
-3. £1 drops after the owner approves the Thursday list
+4. £1 drops after the owner approves the Thursday list
    (`PUT /api/v2/item_upload/items/{id}`).
-4. Relists: delete (`POST /api/v2/items/{id}/delete`) right before the
+5. Relists: delete (`POST /api/v2/items/{id}/delete`) right before the
    replacement draft or listing.
-5. Scheduled weekday runs within the caps.
+6. Scheduled weekday runs within the caps: approved items go live one at a
+   time between 6:30pm and 8pm UK time.
 
 Endpoint shapes come from public open-source clients (October 2026) and must
 be confirmed live at each stage before the next one is built.
