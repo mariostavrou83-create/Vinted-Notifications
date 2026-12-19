@@ -5,7 +5,7 @@ import json
 import math
 import time
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import requests
 
@@ -32,9 +32,7 @@ def identity(config):
 
 
 def utc_label(timestamp):
-    return datetime.fromtimestamp(timestamp, timezone.utc).strftime(
-        "%d %b %Y, %H:%M:%S UTC"
-    )
+    return datetime.fromtimestamp(timestamp, UTC).strftime("%d %b %Y, %H:%M:%S UTC")
 
 
 def nonnegative_integer(value):
@@ -85,9 +83,7 @@ def parse_limits(payload):
                 reset = None
                 if isinstance(rate.get("reset"), str):
                     try:
-                        date = datetime.fromisoformat(
-                            rate["reset"].replace("Z", "+00:00")
-                        )
+                        date = datetime.fromisoformat(rate["reset"])
                         if date.tzinfo is not None:
                             reset = date.timestamp()
                     except (ValueError, OverflowError):

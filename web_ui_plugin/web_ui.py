@@ -642,6 +642,28 @@ def create_app(test_config=None):
             checkout_test=session.get("buyer_test_quote"),
         )
 
+    @app.route("/selling", methods=["GET", "POST"])
+    def selling():
+        import vinted_seller
+
+        if request.method == "POST":
+            try:
+                if request.form.get("action") != "wardrobe_review":
+                    raise ValueError("Unknown selling action.")
+                flash(vinted_seller.check_wardrobe(), "success")
+            except ValueError as exc:
+                flash(str(exc), "error")
+            return redirect(url_for("selling"))
+        review = vinted_seller.latest_review()
+        checked = (
+            datetime.fromtimestamp(
+                review["checked"], ZoneInfo("Europe/London")
+            ).strftime("%-d %b %Y, %H:%M")
+            if review
+            else ""
+        )
+        return render_template("msj_selling.html", review=review, checked=checked)
+
     @app.route("/folders", methods=["GET", "POST"])
     def folders():
         if request.method == "POST":

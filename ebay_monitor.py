@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from html import escape
@@ -49,7 +49,7 @@ def retry_delay(value, now=None):
 
 def timestamp(value):
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(value).timestamp()
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None
 
@@ -336,7 +336,7 @@ def format_alert(item, search):
             ("Listed (eBay): " + escape(item["listed_label"]) + " · minute precision")
             if item.get("public")
             else "Listed: "
-            + datetime.fromtimestamp(item["created"], timezone.utc).strftime(
+            + datetime.fromtimestamp(item["created"], UTC).strftime(
                 "%d %b %H:%M:%S UTC"
             )
         ),

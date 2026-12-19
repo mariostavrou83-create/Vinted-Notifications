@@ -6,7 +6,7 @@ import time
 import unittest
 from concurrent.futures import Future
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -21,7 +21,7 @@ import search_settings
 
 
 def iso(value):
-    return datetime.fromtimestamp(value, timezone.utc).isoformat()
+    return datetime.fromtimestamp(value, UTC).isoformat()
 
 
 def item(number, created=1010, price="15.00", **fields):

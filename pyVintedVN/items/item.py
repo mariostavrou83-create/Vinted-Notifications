@@ -1,5 +1,5 @@
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 
 class Item:
@@ -86,7 +86,7 @@ class Item:
         self.raw_timestamp = (
             real_timestamp if self.has_real_timestamp else int(time.time())
         )
-        self.created_at_ts = datetime.fromtimestamp(self.raw_timestamp, tz=timezone.utc)
+        self.created_at_ts = datetime.fromtimestamp(self.raw_timestamp, tz=UTC)
 
     def __eq__(self, other):
         """
@@ -135,7 +135,7 @@ class Item:
         """
         if not self.has_real_timestamp:
             return True
-        delta = datetime.now(timezone.utc) - self.created_at_ts
+        delta = datetime.now(UTC) - self.created_at_ts
         return delta.total_seconds() < minutes * 60
 
     # Alias for backward compatibility
