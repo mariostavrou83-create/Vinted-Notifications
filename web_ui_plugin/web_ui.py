@@ -73,7 +73,8 @@ def create_app(test_config=None):
     def protect():
         # This single callback uses eBay's cryptographic signature instead of
         # an owner cookie/CSRF form. All dashboard routes stay protected.
-        if request.endpoint == "ebay_account_deletion":
+        if request.endpoint in ("ebay_account_deletion", "import_listing"):
+            # The listing import authenticates with its own bearer token.
             return None
         if "csrf" not in session:
             session["csrf"] = secrets.token_urlsafe(32)
@@ -663,6 +664,69 @@ def create_app(test_config=None):
             else ""
         )
         return render_template("msj_selling.html", review=review, checked=checked)
+
+    @app.post("/api/listings")
+    def import_listing():
+        import listing_queue
+
+        try:
+            if not listing_queue.token_valid(request.headers.get("Authorization")):
+                return {"error": "Not authorised."}, 401
+            if not request.is_json:
+                return {"error": "Send JSON."}, 415
+            return listing_queue.import_listing(request.get_json(silent=True)), 201
+        except listing_queue.ImportRefused as exc:
+            return {"error": str(exc)}, exc.status
+
+    @app.route("/listings", methods=["GET", "POST"])
+    def review_listings():
+        import listing_queue
+
+        if request.method == "POST":
+            try:
+                listing_id = int(request.form.get("listing_id", ""))
+                action = request.form.get("action")
+                if action == "save":
+                    listing_queue.save_edits(listing_id, request.form)
+                    flash("Changes saved.", "success")
+                elif action in ("approved", "review", "rejected"):
+                    if action == "approved":
+                        # Approve also keeps any edits made in the same form.
+                        listing_queue.save_edits(listing_id, request.form)
+                    listing_queue.set_status(listing_id, action)
+                    flash(
+                        {
+                            "approved": "Approved. It goes live in the next 6:30pm to 8pm window.",
+                            "review": "Moved back to review. It won't go live.",
+                            "rejected": "Rejected. It won't go live.",
+                        }[action],
+                        "success",
+                    )
+                else:
+                    raise ValueError("Unknown listing action.")
+            except ValueError as exc:
+                flash(str(exc), "error")
+            return redirect(url_for("review_listings"))
+        rows = listing_queue.listings()
+        groups = {
+            state: [row for row in rows if row["status"] == state]
+            for state in ("review", "approved", "live", "failed", "rejected")
+        }
+        return render_template(
+            "msj_listings.html",
+            groups=groups,
+            conditions=listing_queue.CONDITIONS,
+            parcels=listing_queue.PARCELS,
+        )
+
+    @app.get("/listings/<int:listing_id>/photo/<int:position>")
+    def listing_photo(listing_id, position):
+        import listing_queue
+
+        image = listing_queue.photo(listing_id, position)
+        if image is None:
+            abort(404)
+        return send_file(io.BytesIO(image), mimetype="image/jpeg")
 
     @app.route("/folders", methods=["GET", "POST"])
     def folders():

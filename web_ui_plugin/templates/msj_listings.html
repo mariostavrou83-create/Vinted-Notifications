@@ -1,0 +1,27 @@
+{% extends 'msj_base.html' %}{% block content %}
+<div class="page-heading"><div><span class="eyebrow">NEW LISTINGS &amp; RELISTS</span><h1>Check before it goes live.</h1><p class="muted">Edit anything, then tick Approve. Only approved items go live, one at a time, between 6:30pm and 8pm on weekdays. For a relist, the old listing is deleted right before the new one goes up.</p></div></div>
+{% set titles = {'review':'To review','approved':'Approved, waiting for 6:30pm','live':'Live','failed':'Needs attention','rejected':'Rejected'} %}
+{% for state, rows in groups.items() %}{% if rows or state=='review' %}
+<section class="guide-section"><h2>{{titles[state]}} ({{rows|length}})</h2>
+{% for l in rows %}<article class="form-card listing-card">
+<div class="listing-photos">{% for position in range(l.photo_count) %}<a href="/listings/{{l.id}}/photo/{{position}}" target="_blank" rel="noopener"><img src="/listings/{{l.id}}/photo/{{position}}" alt="Photo {{position+1}} of {{l.sku}}" loading="lazy"></a>{% endfor %}</div>
+<p class="search-number">{{l.sku|upper}} · {{'RELIST of item ' ~ l.replaces_item_id if l.kind=='relist' else 'NEW'}}{% if l.cost is not none %} · COST £{{money(l.cost)}}{% endif %}{% if l.vinted_item_id %} · <a href="https://www.vinted.co.uk/items/{{l.vinted_item_id}}" target="_blank" rel="noopener">on Vinted ↗</a>{% endif %}</p>
+{% if l.notes %}<p class="how-it-looks"><b>Notes for you</b><br>{{l.notes}}</p>{% endif %}
+{% if l.error %}<div class="notice error">{{l.error}}</div>{% endif %}
+{% if state in ('review','approved') %}
+<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="listing_id" value="{{l.id}}">
+<label for="title-{{l.id}}">Title</label><input id="title-{{l.id}}" name="title" maxlength="100" required value="{{l.title}}">
+<label for="description-{{l.id}}">Description</label><textarea id="description-{{l.id}}" name="description" rows="9" maxlength="3000" required>{{l.description}}</textarea>
+<div class="price-pair"><div><label for="price-{{l.id}}">Price (£)</label><input id="price-{{l.id}}" name="price" inputmode="decimal" required value="{{money(l.price)}}"></div><div><label for="brand-{{l.id}}">Brand <span>blank for none</span></label><input id="brand-{{l.id}}" name="brand" maxlength="100" value="{{l.brand}}"></div></div>
+<label for="category-{{l.id}}">Category</label><input id="category-{{l.id}}" name="category" maxlength="300" value="{{l.category}}">
+<div class="price-pair"><div><label for="size-{{l.id}}">Size</label><input id="size-{{l.id}}" name="size" maxlength="60" value="{{l.size}}"></div><div><label for="condition-{{l.id}}">Condition</label><select id="condition-{{l.id}}" name="condition"><option value=""></option>{% for c in conditions %}<option {{'selected' if l.condition==c}}>{{c}}</option>{% endfor %}</select></div></div>
+<div class="price-pair"><div><label for="colours-{{l.id}}">Colours <span>up to 2, comma separated</span></label><input id="colours-{{l.id}}" name="colours" maxlength="70" value="{{l.colours|join(', ')}}"></div><div><label for="parcel-{{l.id}}">Parcel size</label><select id="parcel-{{l.id}}" name="parcel"><option value=""></option>{% for p in parcels %}<option {{'selected' if l.parcel==p}}>{{p}}</option>{% endfor %}</select></div></div>
+<label for="material-{{l.id}}">Material <span>only if confirmed</span></label><input id="material-{{l.id}}" name="material" maxlength="100" value="{{l.material}}">
+<div class="card-actions"><button class="secondary" name="action" value="save">Save changes</button>
+{% if state=='review' %}<button class="primary" name="action" value="approved">Approve</button>{% else %}<button class="secondary" name="action" value="review">Un-approve</button>{% endif %}
+<button class="text-button" name="action" value="rejected">Reject</button></div>
+</form>
+{% else %}<h2>{{l.title}}</h2><p class="muted">£{{money(l.price)}} · {{l.size}} · {{l.condition}}</p>{% endif %}
+</article>{% else %}<p class="muted">Nothing waiting. New listings appear here after Claude writes them.</p>{% endfor %}
+</section>{% endif %}{% endfor %}
+{% endblock %}
