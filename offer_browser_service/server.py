@@ -83,7 +83,15 @@ def allowed_request(url, method, body, job):
 
 def inquiry(data):
     from playwright.sync_api import sync_playwright
-    cookies, proxy = validate(data)
+    try:
+        cookies, proxy = validate(data)
+    except ValueError as exc:
+        category = str(exc) if str(exc) in {"input", "proxy", "cookies"} else "other"
+        print("Native inquiry validation stopped: category=" + category, flush=True)
+        if category == "cookies" and isinstance(data.get("cookies"), list):
+            print("Native inquiry cookie metadata: count=" + str(len(data["cookies"]))
+                  + " insecure=" + str(sum(c.get("secure") is not True for c in data["cookies"] if isinstance(c, dict))), flush=True)
+        raise
     print("Native inquiry stage: validated", flush=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
