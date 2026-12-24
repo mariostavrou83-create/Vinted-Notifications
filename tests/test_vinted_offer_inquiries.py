@@ -65,11 +65,14 @@ class InquiryTests(DatabaseFixture, unittest.TestCase):
     def test_gateway_scopes_consistency_token_to_one_matching_read(self):
         client = buyer.Client()
         self.addCleanup(client.session.close)
+        client.session.headers["X-CSRF-Token"] = "offline-legacy-www-token"
         path = "/messaging/main/conversations/" + CID
         created = {"conversation_id": CID, "read_after_write_token": "offline-consistency-token"}
         with patch.object(client.session, "request", return_value=response(data=created)) as request:
             client.request("POST", "/messaging/main/inquiries", {"item_ids": ["1001"], "receiver_id": "222"})
             self.assertEqual(request.call_args.args[1], "https://api.vinted.co.uk/messaging/main/inquiries")
+            self.assertEqual(request.call_args.kwargs["headers"]["X-CSRF-Token"], "75f6c9fa-dc8e-4e52-a000-e09dd4084b3e")
+            self.assertEqual(client.session.headers["X-CSRF-Token"], "offline-legacy-www-token")
             client.request("GET", "/messaging/main/conversations/123")
             self.assertNotIn("Read-After-Write-Token", request.call_args.kwargs["headers"])
             client.request("GET", path)

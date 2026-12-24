@@ -1781,7 +1781,11 @@ class Client:
             )
             if params is not None or allow_challenge or not (valid_read or valid_reply or valid_inquiry):
                 raise BuyerError("Vinted conversation request could not be verified.")
-            extra = {"headers": {"Platform": "web", "X-Next-App": "marketplace-web", "Sec-Fetch-Site": "same-site"}}
+            # The current marketplace-web API client uses this public, static
+            # CSRF header for messaging (module 243219). It is not the older
+            # www session's CSRF value; keep that value for /api/v2 requests.
+            extra = {"headers": {"Platform": "web", "X-Next-App": "marketplace-web", "Sec-Fetch-Site": "same-site",
+                                 "X-CSRF-Token": "75f6c9fa-dc8e-4e52-a000-e09dd4084b3e"}}
             pending = getattr(self, "_inquiry_read_token", None)
             if valid_read and pending and path == pending[0]:
                 extra["headers"]["Read-After-Write-Token"] = pending[1]
