@@ -1,0 +1,44 @@
+import unittest
+from unittest.mock import patch
+from offer_browser_service.server import allowed_request, validate
+from vinted_offer_browser import returned_records
+
+JOB = {"item_id": "1001", "recipient_id": "222", "account_id": "111"}
+
+
+class NativeBrowserBoundaryTests(unittest.TestCase):
+    def test_only_selected_inquiry_or_normal_refresh_can_write(self):
+        body = '{"item_ids":["1001"],"receiver_id":"222"}'
+        self.assertTrue(allowed_request("https://api.vinted.co.uk/messaging/main/inquiries", "POST", body, JOB))
+        self.assertTrue(allowed_request("https://www.vinted.co.uk/web/api/auth/refresh", "POST", None, JOB))
+        for url, method, value in (
+            ("https://api.vinted.co.uk/messaging/main/inquiries", "POST", body.replace('222', '333')),
+            ("https://api.vinted.co.uk/messaging/main/inquiries?extra=1", "POST", body),
+            ("https://www.vinted.co.uk/api/v2/transactions/8001/offers", "POST", '{}'),
+            ("https://api.vinted.co.uk/messaging/main/conversations/7001/replies", "POST", '{}'),
+            ("https://www.vinted.co.uk/api/v2/purchases/1/payment", "POST", '{}'),
+            ("https://api.vinted.co.uk/checkout/purchases", "POST", '{}'),
+            ("https://www.vinted.co.uk/web/api/auth/oauth", "POST", '{}'),
+            ("https://www.vinted.co.uk.evil.test/", "GET", None),
+            ("http://www.vinted.co.uk/", "GET", None),
+            ("https://msj-vinted-fixed.railway.internal/", "GET", None),
+            ("https://www.vinted.co.uk/api/v2/items/1001", "DELETE", None),
+        ):
+            with self.subTest(url=url, method=method):
+                self.assertFalse(allowed_request(url, method, value, JOB))
+
+    def test_cookie_scope_and_private_proxy_are_not_widened(self):
+        cookie = {"name": "access_token_web", "value": "offline-cookie", "domain": "www.vinted.co.uk",
+                  "path": "/", "secure": True, "expires": -1}
+        self.assertFalse(returned_records([cookie])[0]["domain_specified"])
+        for key, value in (("domain", ".co.uk"), ("secure", False), ("expires", float('nan')), ("name", "other_service_secret")):
+            with self.assertRaises(ValueError):
+                returned_records([{**cookie, key: value}])
+        payload = {**JOB, "cookies": [cookie], "proxy": {"server": "http://proxy.example:8080"}}
+        with patch("offer_browser_service.server.socket.getaddrinfo", return_value=[(2, 1, 6, '', ('127.0.0.1', 8080))]):
+            with self.assertRaises(ValueError):
+                validate(payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

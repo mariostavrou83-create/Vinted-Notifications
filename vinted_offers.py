@@ -1386,14 +1386,14 @@ class OfferWorker:
             stage = "conversation"
             conv_id = conversation_id(job.get("conversation_id"))
             if not conv_id:
-                data = client.request(
-                    "POST",
-                    "/messaging/main/inquiries",
-                    {
-                        "item_ids": [job["item_id"]],
-                        "receiver_id": job["recipient_id"],
-                    },
-                )
+                import vinted_offer_browser
+                if vinted_offer_browser.enabled():
+                    data = vinted_offer_browser.create(client, job)
+                else:
+                    data = client.request(
+                        "POST", "/messaging/main/inquiries",
+                        {"item_ids": [job["item_id"]], "receiver_id": job["recipient_id"]},
+                    )
                 conv_id = conversation_id(data.get("conversation_id")) if isinstance(data, dict) else None
                 if not conv_id:
                     raise OfferCheck("shape", pause=True)
@@ -1654,6 +1654,9 @@ def run():
     from vinted_offer_audit import log_on_start
     from vinted_offer_listing_recovery import recheck_price_reads_once, run_once
     from vinted_offer_inquiries import recover_obsolete_inquiries_once
+    from vinted_offer_browser import preflight
+
+    preflight()
 
     try:
         recovery = run_once()

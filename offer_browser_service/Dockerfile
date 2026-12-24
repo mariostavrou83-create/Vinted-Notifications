@@ -1,0 +1,13 @@
+FROM python:3.11-slim
+WORKDIR /worker
+RUN pip install --no-cache-dir playwright==1.63.0 \
+ && python -m playwright install --with-deps chromium \
+ && useradd --create-home --uid 10001 browser \
+ && mkdir -p /opt/browser-runtime \
+ && cp -a /root/.cache/ms-playwright/. /opt/browser-runtime/ \
+ && chmod -R a+rX /opt/browser-runtime \
+ && rm -rf /var/lib/apt/lists/* /root/.cache
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browser-runtime PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY offer_browser_service/server.py ./server.py
+USER browser
+CMD ["python", "server.py"]

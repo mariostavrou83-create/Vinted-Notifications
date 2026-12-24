@@ -1,0 +1,209 @@
+"""Private, disposable native-UI inquiry worker. Never submits offers/messages.
+
+Run in a separate non-root Railway container with no app secrets, database,
+volume or public domain. The container is the isolation boundary: Chromium's
+nested namespace sandbox is unavailable in this runtime. Browser processes
+receive only OS environment variables, not the broker authentication token.
+"""
+import hmac
+import ipaddress
+import json
+import os
+import re
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+ID = re.compile(r"[1-9][0-9]{0,23}\Z")
+CHAT = re.compile(r"/inbox/([0-9]{1,24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z")
+COOKIE_NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token"}
+LOCK = threading.Lock()
+
+
+def validate(data):
+    if not isinstance(data, dict) or set(data) != {"item_id", "recipient_id", "account_id", "cookies", "proxy"}:
+        raise ValueError("input")
+    if any(not isinstance(data[k], str) or not ID.fullmatch(data[k]) for k in ("item_id", "recipient_id", "account_id")):
+        raise ValueError("input")
+    if data["recipient_id"] == data["account_id"]:
+        raise ValueError("input")
+    proxy = data["proxy"]
+    if not isinstance(proxy, dict) or set(proxy) - {"server", "username", "password"}:
+        raise ValueError("proxy")
+    p = urlsplit(proxy.get("server", ""))
+    if p.scheme not in ("http", "https") or not p.hostname or not p.port or p.username or p.path or p.query or p.fragment:
+        raise ValueError("proxy")
+    # Only the already configured public proxy is accepted; never fall back to
+    # direct egress, a loopback target or Railway's private service network.
+    if any(not ipaddress.ip_address(row[4][0]).is_global for row in socket.getaddrinfo(p.hostname, p.port, type=socket.SOCK_STREAM)):
+        raise ValueError("proxy")
+    records = data["cookies"]
+    if not isinstance(records, list) or not 1 <= len(records) <= 20:
+        raise ValueError("cookies")
+    cookies = []
+    for c in records:
+        if (not isinstance(c, dict) or c.get("name") not in COOKIE_NAMES
+                or c.get("domain") not in (".vinted.co.uk", "vinted.co.uk", "www.vinted.co.uk", ".www.vinted.co.uk", "api.vinted.co.uk")
+                or not isinstance(c.get("value"), str) or not 1 <= len(c["value"]) <= 16384
+                or not isinstance(c.get("path"), str) or not c["path"].startswith("/")
+                or c.get("secure") is not True):
+            raise ValueError("cookies")
+        cookie = {k: c[k] for k in ("name", "value", "domain", "path", "secure")}
+        cookie["httpOnly"] = c["name"] in ("access_token_web", "refresh_token_web")
+        if c.get("expires") is not None:
+            if type(c["expires"]) not in (int, float):
+                raise ValueError("cookies")
+            cookie["expires"] = c["expires"]
+        cookies.append(cookie)
+    if not any(c["name"] == "access_token_web" for c in cookies):
+        raise ValueError("cookies")
+    return cookies, proxy
+
+
+def allowed_request(url, method, body, job):
+    try:
+        p = urlsplit(url)
+        if p.scheme != "https" or p.port not in (None, 443) or p.username or p.password:
+            return False
+        host = p.hostname or ""
+        official = host in ("www.vinted.co.uk", "api.vinted.co.uk") or host.endswith((".vinted.com", ".vinted.net"))
+        if not official:
+            return False
+        if method in ("GET", "HEAD", "OPTIONS"):
+            return True
+        if method != "POST":
+            return False
+        if host == "api.vinted.co.uk" and p.path == "/messaging/main/inquiries" and not p.query:
+            return json.loads(body or "null") == {"item_ids": [job["item_id"]], "receiver_id": job["recipient_id"]}
+        return host == "www.vinted.co.uk" and p.path == "/web/api/auth/refresh" and not p.query and not body
+    except (ValueError, TypeError):
+        return False
+
+
+def inquiry(data):
+    from playwright.sync_api import sync_playwright
+    cookies, proxy = validate(data)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            headless=True, chromium_sandbox=False, proxy=proxy, timeout=15000,
+            env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                 "HOME": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        try:
+            context = browser.new_context(locale="en-GB", accept_downloads=False, service_workers="block")
+            context.add_cookies(cookies)
+            writes = 0
+            def route(request_route):
+                nonlocal writes
+                r = request_route.request
+                if not allowed_request(r.url, r.method, r.post_data, data):
+                    request_route.abort()
+                    return
+                if r.method == "POST" and urlsplit(r.url).path == "/messaging/main/inquiries":
+                    writes += 1
+                    if writes > 1:
+                        request_route.abort()
+                        return
+                request_route.continue_()
+            context.route("**/*", route)
+            context.route_web_socket("**/*", lambda ws: ws.close())
+            page = context.new_page()
+            context.on("page", lambda opened: opened.close() if opened is not page else None)
+            page.set_default_timeout(5000)
+            page.goto("https://www.vinted.co.uk/inbox/want_it?receiver_id=" + data["recipient_id"] + "&item_id=" + data["item_id"], wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_url(re.compile(r"https://www\.vinted\.co\.uk/inbox/(?:[0-9]{1,24}|[0-9a-f-]{36})$"), timeout=25000)
+            match = CHAT.fullmatch(urlsplit(page.url).path)
+            if not match:
+                raise ValueError("conversation")
+            main = page.get_by_role("main")
+            main.locator('a[href="/items/' + data["item_id"] + '"]').first.wait_for(state="visible")
+            main.locator('a[href="/member/' + data["recipient_id"] + '"]').first.wait_for(state="visible")
+            # No button is clicked. In particular, /offers and /replies POSTs
+            # are denied above. MSJ verifies the resulting conversation again.
+            returned = [c for c in context.cookies() if c["name"] in COOKIE_NAMES]
+            return {"conversation_id": match[1], "cookies": returned}
+        finally:
+            browser.close()
+
+
+class Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def log_message(self, *_):
+        pass  # request paths, headers, bodies and cookies are never logged
+
+    def reply(self, code, value):
+        body = json.dumps(value, separators=(",", ":")).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply(200 if self.path == "/health" else 404, {"ready": self.path == "/health"})
+
+    def do_POST(self):
+        token = os.environ.get("MSJ_BROWSER_TOKEN", "")
+        provided = self.headers.get("Authorization", "")
+        if len(token) < 32 or not provided.isascii() or not hmac.compare_digest(provided, "Bearer " + token):
+            self.reply(401, {"error": "unauthorized"})
+            return
+        if self.path == "/preflight":
+            if not LOCK.acquire(blocking=False):
+                self.reply(409, {"error": "busy"})
+                return
+            try:
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(headless=True, chromium_sandbox=False, timeout=15000,
+                        env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8"})
+                    try:
+                        page = browser.new_page()
+                        page.goto("about:blank")
+                        self.reply(200, {"ready": True})
+                    finally:
+                        browser.close()
+            except Exception:
+                self.reply(503, {"ready": False})
+            finally:
+                LOCK.release()
+            return
+        if self.path != "/inquiry":
+            self.reply(404, {"error": "unsupported"})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 65536:
+                raise ValueError("size")
+            data = json.loads(self.rfile.read(size))
+        except (ValueError, TypeError):
+            self.reply(400, {"error": "invalid_input"})
+            return
+        if not LOCK.acquire(blocking=False):
+            self.reply(409, {"error": "busy"})
+            return
+        try:
+            self.reply(200, inquiry(data))
+            print("Native inquiry completed; no offer or message submitted", flush=True)
+        except Exception:
+            # Includes login/challenge/timeout: no retries or hidden fallbacks.
+            print("Native inquiry stopped; no offer or message submitted", flush=True)
+            self.reply(422, {"error": "browser_action_not_confirmed"})
+        finally:
+            LOCK.release()
+
+
+if __name__ == "__main__":
+    if len(os.environ.get("MSJ_BROWSER_TOKEN", "")) < 32:
+        raise SystemExit("Missing private worker authentication")
+    print("Private inquiry worker ready; one disposable browser at a time", flush=True)
+    Server(("::", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
