@@ -9,6 +9,7 @@ from telegram.error import BadRequest, TelegramError
 
 import photo_cards
 import telegram_shared_alerts as shared
+import vinted_autobuy
 import vinted_buyer as buyer
 import vinted_buying as buying
 from finder_incidents import queue_buy_failure
@@ -85,6 +86,12 @@ async def callback(update, context):
         or not re.fullmatch(shared.BUY_PATTERN, query.data or "")
     ):
         return
+    # Sharing alerts and the separate buying account does not give a partner
+    # permission to use MSJ's payment controls, including on old group cards.
+    msj = vinted_autobuy.selected()
+    if msj and sender.id != group.owner:
+        await photo_cards.answer(query, "Only the owner can use MSJ purchase controls.", alert=True)
+        return
     row = shared.lookup(group, message.message_id)
     if not row:
         await photo_cards.answer(query, "This shared alert is no longer available.", alert=True)
@@ -101,7 +108,9 @@ async def callback(update, context):
     body = without_legacy_valuation("\n\n".join(part for part in body.split("\n\n") if part not in DISPLAY_SECTIONS))
 
     def authorised():
-        return shared.current() == group
+        # TelegramProgress checks this both before preparation and at payment.
+        return (shared.current() == group and vinted_autobuy.selected() == msj
+                and (not msj or sender.id == group.owner))
 
     async def display(state, stop=None, *, stage=None):
         """Render under the alert's edit lock, preserving its original listing text."""
@@ -184,6 +193,9 @@ async def callback(update, context):
             await photo_cards.answer(query, "Finder is still handling this purchase. Check the alert again shortly.", alert=True)
             return
         async with attempt_lock:
+            if not authorised():
+                await photo_cards.answer(query, "Purchase access changed. Check this alert again.", alert=True)
+                return
             _, _, decision, token = query.data.split(":")
             offer = descriptor(previous, from_status=True, shared_group=group)
             if not offer or token != offer["token"]:

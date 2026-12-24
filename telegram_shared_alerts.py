@@ -262,7 +262,16 @@ def join_instructions(username):
     )
 
 
+def _shared_description():
+    from vinted_autobuy import selected
+    return "shared alerts with owner-only MSJ Autobuy" if selected() else "shared alerts and Autobuy"
+
+
 def sharing_enabled(name):
+    from vinted_autobuy import selected
+    if selected():
+        return (f"Shared alerts are on for you and {name}. Only the owner can use MSJ Autobuy. "
+                "New MSJ Home and Vinted search alerts will appear here.")
     return (
         f"Shared alerts are on. You and {name} can use Autobuy here with the connected Vinted buying account. "
         "New MSJ Home and Vinted search alerts will appear here."
@@ -299,10 +308,10 @@ async def private_setup_help(update, context):
         return
     group = current()
     if group and group.partner == user.id:
-        await update.message.reply_text("You're already linked. Open your shared group for new Finder alerts and Autobuy.")
+        await update.message.reply_text(f"You're already linked. Open your group for {_shared_description()}.")
         return
     await update.message.reply_text(
-        "Shared alerts and Autobuy work in your private group. "
+        f"Your private group supports {_shared_description()}. "
         "Ask the person who already receives Finder alerts to add Finder to the group. "
         f"Then send /join_alerts@{context.bot.username} there so they can approve you."
     )
@@ -318,7 +327,7 @@ async def share_command(update, context):
     chat = message.chat
     if str(user.id) != owner:
         if member(current(), chat, user):
-            await message.reply_text("Shared alerts and Autobuy are on in this group.")
+            await message.reply_text(f"This group has {_shared_description()}.")
         return
     username = context.bot.username
     if chat.type == "private" and str(chat.id) == owner:
@@ -338,7 +347,7 @@ async def share_command(update, context):
     ):
         group = current()
         text = (
-            "Shared alerts and Autobuy are already on in this group."
+            f"This group already has {_shared_description()}."
             if group and group.chat == chat.id
             else join_instructions(username)
         )
@@ -376,7 +385,7 @@ async def join_command(update, context):
         return
     group = current()
     if group and group.chat == chat and group.partner == user.id:
-        await message.reply_text("You're already linked. Shared alerts and Autobuy are on in this group.")
+        await message.reply_text(f"You're already linked. This group has {_shared_description()}.")
         return
     name = " ".join(user.first_name.split())[:40] or "your partner"
     request = JoinRequest(int(owner), user.id, name, uuid4().hex, time.time())
@@ -386,7 +395,7 @@ async def join_command(update, context):
             (f"{JOIN_PREFIX}{chat}", json.dumps(request._asdict())),
         )
     await message.reply_text(
-        f"{name} requested shared alerts and Autobuy. "
+        f"{name} requested {_shared_description()}. "
         "The Finder account owner can approve this request below.",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton(f"Approve {name}", callback_data=f"shared:approve:{request.token}")

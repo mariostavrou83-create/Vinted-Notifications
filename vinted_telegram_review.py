@@ -11,11 +11,13 @@ from contextlib import closing
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
+import vinted_autobuy
 import vinted_budget
 import vinted_buyer as buyer
 import vinted_buying as buying
 import vinted_network_check
 from search_settings import connection
+from vinted_accounts import account_table
 
 logger = logging.getLogger(__name__)
 REVIEW_KEY = "buyer_telegram_review"
@@ -55,7 +57,10 @@ def save_review(review):
         ).fetchone()
         if current:
             previous = buyer.decrypt(current[0].encode("ascii"))
-            if previous.get("item_id") != review.get("item_id"):
+            if (
+                previous.get("item_id") != review.get("item_id")
+                or previous.get("buyer_id") != review.get("buyer_id")
+            ):
                 archive_key = (
                     ARCHIVE_PREFIX
                     + hashlib.sha256(current[0].encode("ascii")).hexdigest()
@@ -104,6 +109,15 @@ def latest_row(item_id=None):
 def public_review(review=None):
     try:
         review = load_review() if review is None else review
+        if isinstance(review, dict):
+            with closing(connection()) as conn:
+                if vinted_autobuy.selected():
+                    vinted_autobuy.require_match(conn)
+                if not conn.execute(
+                    f"SELECT 1 FROM {vinted_autobuy.table(conn)} WHERE id=1 AND user_id=?",
+                    (review.get("buyer_id"),),
+                ).fetchone():
+                    return None
     except buyer.BuyerError:
         return None
     if not isinstance(review, dict):
@@ -128,6 +142,7 @@ def verify_limits(row, item_price, total, initial=None):
     return limits
 
 
+@vinted_autobuy.scoped
 def review_latest(*, item_id=None):
     """Create or reuse one selected checkout, never submit or approve payment."""
     result = {
@@ -152,7 +167,7 @@ def review_latest(*, item_id=None):
             return result
         with buyer.exclusive(wait_seconds=45):
             with closing(connection()) as conn, conn:
-                conn.execute("UPDATE vinted_buyer SET enabled=0 WHERE id=1")
+                conn.execute(f"UPDATE {account_table('vinted_buyer')} SET enabled=0 WHERE id=1")
             if network_signature() != verified_network:
                 raise buyer.BuyerError(
                     "The private connection settings changed. Check again."
@@ -373,6 +388,7 @@ def review_latest(*, item_id=None):
                     current = load_review()
                     if (
                         current
+                        and current.get("buyer_id") == draft.get("buyer_id")
                         and current.get("created") == draft.get("created")
                         and current.get("item_id") == draft.get("item_id")
                     ):
@@ -449,6 +465,7 @@ def reference_field_shapes(data):
     }
 
 
+@vinted_autobuy.scoped
 def reconcile_selected():
     """Read the preserved item's status, without checkout or solver submissions."""
     result = {
@@ -472,8 +489,12 @@ def reconcile_selected():
                 return result
             item_id = saved["item_id"]
             result["item_id"] = item_id
+            config = buyer.settings()
+            if saved.get("buyer_id") != config["user_id"]:
+                result["stage"] = "buyer_account_changed"
+                return result
             with closing(connection()) as conn, conn:
-                conn.execute("UPDATE vinted_buyer SET enabled=0 WHERE id=1")
+                conn.execute(f"UPDATE {account_table('vinted_buyer')} SET enabled=0 WHERE id=1")
                 row = conn.execute(
                     "SELECT * FROM alert_outbox WHERE item_id=? AND platform='vinted' "
                     "AND status='sent' ORDER BY sent_at DESC LIMIT 1",
@@ -483,10 +504,6 @@ def reconcile_selected():
                 result["stage"] = "selected_alert_missing"
                 return result
             row = dict(row)
-            config = buyer.settings()
-            if saved.get("buyer_id") != config["user_id"]:
-                result["stage"] = "buyer_account_changed"
-                return result
             client = buyer.connected_client(solve_challenges=False, allow_refresh=False)
             result["same_buyer_account"] = True
             attempt = buying.result(item_id)
@@ -612,7 +629,11 @@ def reconcile_selected():
         try:
             with buyer.exclusive(wait_seconds=45):
                 current = load_review()
-                if current and current.get("item_id") == result.get("item_id"):
+                if (
+                    current
+                    and current.get("item_id") == result.get("item_id")
+                    and current.get("buyer_id") == buyer.settings()["user_id"]
+                ):
                     current.setdefault("result", {})["reconciliation"] = result.copy()
                     save_review(current)
         except Exception:  # noqa: BLE001 -- failure remains explicitly unverified
@@ -625,6 +646,7 @@ def reconcile_selected():
         )
 
 
+@vinted_autobuy.scoped
 def approve(item_id, maximum):
     """Arm only the specifically approved reviewed alert; never send payment."""
     if not restricted():
@@ -634,6 +656,7 @@ def approve(item_id, maximum):
         not review
         or review.get("item_id") != str(item_id)
         or type(maximum) is not int
+        or review.get("buyer_id") != buyer.settings()["user_id"]
         or review.get("total") != maximum
         or review.get("result", {}).get("outcome") != "quoted"
         or not 0 <= time.time() - review.get("created", 0) <= MAX_AGE
@@ -678,7 +701,7 @@ def approve(item_id, maximum):
         review["approved"] = True
         save_review(review)
         with closing(connection()) as conn, conn:
-            conn.execute("UPDATE vinted_buyer SET enabled=1 WHERE id=1")
+            conn.execute(f"UPDATE {account_table('vinted_buyer')} SET enabled=1 WHERE id=1")
     result = {
         "outcome": "approved",
         "item_id": str(item_id),
@@ -690,11 +713,13 @@ def approve(item_id, maximum):
     return result
 
 
+@vinted_autobuy.scoped
 def approved_token(row):
     review = load_review()
     if (
         not review
         or review.get("approved") is not True
+        or review.get("buyer_id") != buyer.settings()["user_id"]
         or review.get("item_id") != str(row["item_id"])
         or review.get("query_id") != row.get("query_id")
         or not review.get("token")
@@ -711,6 +736,10 @@ def approved_token(row):
 
 
 def run_once():
+    # Legacy release flags were issued for a different buyer. They cannot
+    # prepare, approve or enable a checkout on the newly selected account.
+    if vinted_autobuy.selected():
+        return None
     enabled = run_enable_once()
     if enabled is not None:
         return enabled
@@ -764,6 +793,7 @@ def run_once():
         return None
 
 
+@vinted_autobuy.scoped
 def enable_buyer():
     """Enable owner BUY taps after verification; never create or pay a checkout."""
     result = {
@@ -777,7 +807,7 @@ def enable_buyer():
     try:
         with buyer.exclusive(wait_seconds=45):
             with closing(connection()) as conn, conn:
-                conn.execute("UPDATE vinted_buyer SET enabled=0 WHERE id=1")
+                conn.execute(f"UPDATE {account_table('vinted_buyer')} SET enabled=0 WHERE id=1")
             if restricted():
                 result["stage"] = "review_mode_enabled"
                 return result
@@ -805,9 +835,9 @@ def enable_buyer():
                 result["stage"] = "settings_changed"
                 return result
             with closing(connection()) as conn, conn:
-                conn.execute("UPDATE vinted_buyer SET enabled=1 WHERE id=1")
+                conn.execute(f"UPDATE {account_table('vinted_buyer')} SET enabled=1 WHERE id=1")
                 enabled = conn.execute(
-                    "SELECT enabled FROM vinted_buyer WHERE id=1"
+                    f"SELECT enabled FROM {account_table('vinted_buyer')} WHERE id=1"
                 ).fetchone()[0]
             if enabled != 1:
                 result["stage"] = "enable_unverified"
@@ -830,6 +860,8 @@ def enable_buyer():
 
 
 def run_enable_once():
+    if vinted_autobuy.selected():
+        return None
     value = os.environ.get("MSJ_TELEGRAM_ENABLE_ON_START", "")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value) or value.lower() in (
         "off",
@@ -860,6 +892,8 @@ def run_enable_once():
 
 
 def run_reconciliation_once():
+    if vinted_autobuy.selected():
+        return None
     value = os.environ.get("MSJ_TELEGRAM_RECONCILE_ON_START", "")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value) or value.lower() in (
         "off",

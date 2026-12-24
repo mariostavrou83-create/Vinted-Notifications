@@ -1,12 +1,16 @@
 {% set title, role = connection_targets[selected_service] %}
-{% set account = seller if role == 'seller' else buyer %}
+{% set account = autobuy if selected_service == 'autobuy' else seller if role == 'seller' else buyer %}
 {% set name = account.username or ('MSJ' if role == 'seller' else 'your buying account') %}
 <section class="form-card service-reconnect" id="{{ 'vinted-selling' if role == 'seller' else 'vinted-buying' }}">
   <a class="text-button" href="{{url_for('connections')}}">← All connections</a>
   <p class="service-account">{{ name }}</p>
   <h1>{{ title }}</h1>
   {% if selected_service in ("alerts","alerts-buyer") and home_discovery.accounts|length > 1 %}<nav class="connection-jump" aria-label="Home feed accounts"><a href="{{url_for('connections', reconnect='alerts')}}">{{seller.username or 'MSJ'}} Home</a><a href="{{url_for('connections', reconnect='alerts-buyer')}}">{{buyer.username or 'Buying account'}} Home</a></nav>{% endif %}
+  {% if autobuy_msj %}
+  <p>{{'Offers, messages, MSJ Home alerts and Autobuy share this sign-in.' if role == 'seller' else 'This sign-in is for your separate Home feed. Autobuy uses MSJ.'}}</p>
+  {% else %}
   <p>{{ 'Offers, messages and Home alerts share this MSJ sign-in.' if role == 'seller' else ('Home recommendations and Autobuy share this sign-in.' if home_discovery.accounts|length > 1 else 'Autobuy uses this buying account.') }}</p>
+  {% endif %}
   {% if account.connected %}
   <form method="post" action="{{url_for('connections', reconnect=selected_service)}}" class="check-saved">
     <input type="hidden" name="csrf" value="{{csrf}}">

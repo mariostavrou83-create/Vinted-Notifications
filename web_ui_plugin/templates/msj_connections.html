@@ -8,8 +8,8 @@
 <details id="other-connection-settings" class="other-settings"><summary>Other settings</summary>
 <nav class="connection-jump" aria-label="Connection sections"><a href="#buyer-tools">Buying settings</a><a href="#home-discovery">Home feed</a><a href="#home-routing">Home alert chats</a><a href="#monitoring">Speed &amp; cost</a><a href="#connection-tools">Tests &amp; backups</a></nav>
 <div class="connection-overview">
-<div><span>Vinted buying account</span><b>{{buyer.username if buyer.connected else 'Connect an account'}}</b><small>{% if buyer.connection_health is defined %}{{buyer.connection_health.state|replace('_',' ')}} · {% endif %}Autobuy permission {{'on' if buyer.enabled else 'off'}}</small></div>
-<div><span>Buyer proxy</span><b>{{'Saved' if buyer.network.proxy else 'Needs setup'}}</b><small>CapSolver {{'enabled' if buyer.network.enabled else 'off'}}</small></div>
+<div><span>{{'MSJ Autobuy account' if autobuy_msj else 'Vinted buying account'}}</span><b>{{autobuy.username if autobuy.connected else 'Connect an account'}}</b><small>{% if autobuy.connection_health is defined %}{{autobuy.connection_health.state|replace('_',' ')}} · {% endif %}Autobuy permission {{'on' if autobuy.enabled else 'off'}}</small></div>
+<div><span>{{'MSJ proxy' if autobuy_msj else 'Buyer proxy'}}</span><b>{{'Saved' if autobuy.network.proxy else 'Needs setup'}}</b><small>CapSolver {{'enabled' if autobuy.network.enabled else 'off'}}</small></div>
 <div><span>Vinted speed</span><b>{{resources.mode}}</b><small>{% if resources.measured_cycle is not none %}~{{resources.measured_cycle}}s measured repeat interval{% else %}Measuring repeat interval{% endif %} · <a href="#monitoring">Change mode</a></small></div>
 </div>
 {% include 'msj_buyer.html' %}

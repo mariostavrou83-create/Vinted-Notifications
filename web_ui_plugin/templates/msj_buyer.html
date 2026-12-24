@@ -1,14 +1,31 @@
+{% if not autobuy_msj %}{% set autobuy = buyer %}{% endif %}
 <section class="form-card guide-section" id="buyer-tools">
-<h2>Vinted buying account</h2>
+<h2>{{'MSJ Autobuy' if autobuy_msj else 'Vinted buying account'}}</h2>
 <p>Tap <b>Autobuy</b>, or reply <b>BUY</b> to the original Vinted alert, to purchase using your saved delivery and payment choices. Finding a listing alone never purchases it.</p>
+{% if autobuy_msj %}
+<p>Autobuy uses <b>{{autobuy.username if autobuy.connected else 'your MSJ account'}}</b>. Buying permission is <b>{{'on' if autobuy.enabled else 'off'}}</b>.</p>
+<p><a href="{{url_for('connections', reconnect='autobuy')}}">Check or reconnect MSJ for Autobuy</a></p>
+{% else %}
 {% if not accounts_separate %}<p>Buying is paused while you connect your different buying account below. Your current account continues to handle offers and messages.</p>{% endif %}
 <p>Saved buyer: <b>{{buyer.username if buyer.connected else 'Not connected'}}</b> · Autobuy permission <b>{{'on' if buyer.enabled else 'off'}}</b>.</p>
+{% endif %}
+<p><a href="{{ url_for('payment_window') }}" target="_blank" rel="noopener">Open payment standby tab</a> in the browser profile signed into your {{'MSJ account' if autobuy_msj else 'buying account'}}.</p>
+{% if autobuy.checkout_health %}
+<div class="guide-section" id="purchase-status" role="alert"><b>Autobuy checkout needs attention{% if autobuy.checkout_health.http_status %} · HTTP {{autobuy.checkout_health.http_status}}{% endif %}{% if autobuy.checkout_health.api_code is defined and autobuy.checkout_health.api_code is not none %} · Vinted code {{autobuy.checkout_health.api_code}}{% endif %}</b>
+<p>The last attempt stopped while {{autobuy.checkout_health.phase}}. {% if autobuy.checkout_health.payment_started %}Payment may have been submitted; check Vinted before retrying.{% else %}No payment was sent.{% endif %}</p>
+{% if autobuy.checkout_health.reason=='api_cookie_scope' %}<p>The saved access cookie does not apply to the required Vinted API service. No API request was sent. <a href="{{url_for('connections', reconnect='autobuy') if autobuy_msj else '#vinted-browser-cookie-details'}}">Reconnect with original browser cookie details.</a></p>
+{% elif autobuy.checkout_health.reason in ('security_challenge','forbidden') %}<p>Vinted refused this checkout request. This alone does not mean your login disconnected. For a refusal before payment, review the item in your normal Vinted app or browser and complete any required check there.</p>{% endif %}
+<p>A successful account check or reconnect does not confirm that checkout works. This warning clears after a confirmed purchase.</p><small>{{autobuy.checkout_health.checked_display}}</small></div>
+{% endif %}
+{% if autobuy_msj %}
+<details class="guide-section"><summary>Separate Home account · {{buyer.username or 'Connect an account'}}</summary>
+<p>These sign-in settings are for the additional Home feed. Purchases use your MSJ account.</p>
+{% endif %}
 {% with account=buyer, account_role='buying' %}{% include 'msj_account_connection.html' %}{% endwith %}
 {% if buyer.connected %}<p class="muted">A Finder reconnect takes effect when same-account verification succeeds. If the private browser is unavailable, you can still check the saved buyer connection.</p>{% endif %}
-<p><a href="{{ url_for('payment_window') }}" target="_blank" rel="noopener">Open payment standby tab</a> in the browser profile signed into your buying account.</p>
 <details class="guide-section" id="vinted-new-buyer">
-<summary><b>Connect a different account for buying</b></summary>
-<p>Your current selling account stays connected for offers and messages. The new account uses the same Autobuy flow, proxy, search budgets and collection shop.</p>
+<summary><b>{{'Connect a separate Home account' if autobuy_msj else 'Connect a different account for buying'}}</b></summary>
+{% if not autobuy_msj %}<p>Your current selling account stays connected for offers and messages. The new account uses the same Autobuy flow, proxy, search budgets and collection shop.</p>{% endif %}
 <form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{{csrf}}">
 <label for="new_buyer_username">New buying account's exact Vinted username</label>
 <input id="new_buyer_username" name="new_buyer_username" type="text" maxlength="100" autocomplete="off" autocapitalize="none" spellcheck="false" required>
@@ -19,17 +36,10 @@
 <label for="new_buyer_access_token">New account access_token_web value</label><input id="new_buyer_access_token" name="new_buyer_access_token" type="password" maxlength="8192" autocomplete="off" spellcheck="false">
 <label for="new_buyer_refresh_token">New account refresh_token_web value</label><input id="new_buyer_refresh_token" name="new_buyer_refresh_token" type="password" maxlength="8192" autocomplete="off" spellcheck="false">
 <p><small>Values alone do not carry their original domain and path. Use the helper details when available.</small></p></details>
-<p><small>The verified username must match. Resolve any unconfirmed payments first. Switching buyers turns Autobuy off and clears the old card preference. Reconnecting the same buyer keeps your existing choices.</small></p>
+<p><small>The verified username must match. Resolve any unconfirmed payments first. {% if not autobuy_msj %}Switching buyers turns Autobuy off and clears the old card preference. {% endif %} Reconnecting the same buyer keeps your existing choices.</small></p>
 <button class="primary" name="action" value="buyer_switch_account">Verify and connect separate buying account</button>
 </form></details>
 
-{% if buyer.checkout_health %}
-<div class="guide-section" id="purchase-status" role="alert"><b>Autobuy checkout needs attention{% if buyer.checkout_health.http_status %} · HTTP {{buyer.checkout_health.http_status}}{% endif %}{% if buyer.checkout_health.api_code is defined and buyer.checkout_health.api_code is not none %} · Vinted code {{buyer.checkout_health.api_code}}{% endif %}</b>
-<p>The last attempt stopped while {{buyer.checkout_health.phase}}. {% if buyer.checkout_health.payment_started %}Payment may have been submitted; check Vinted before retrying.{% else %}No payment was sent.{% endif %}</p>
-{% if buyer.checkout_health.reason=='api_cookie_scope' %}<p>The saved access cookie does not apply to the required Vinted API service. No API request was sent. <a href="#vinted-browser-cookie-details">Reconnect with original browser cookie details.</a></p>
-{% elif buyer.checkout_health.reason in ('security_challenge','forbidden') %}<p>Vinted refused this checkout request. This alone does not mean your login disconnected. For a refusal before payment, review the item in your normal Vinted app or browser and complete any required check there.</p>{% endif %}
-<p>A successful account check or reconnect does not confirm that checkout works. This warning clears after a confirmed purchase.</p><small>{{buyer.checkout_health.checked_display}}</small></div>
-{% endif %}
 <details class="guide-section"><summary><b>Telegram connection warnings</b></summary><p>The bot confirms successful reconnects and warns your Vinted Telegram chat about account or checkout failures. The warning explains the reason and links here. An unconfirmed renewal is reported separately from a rejected login. Repeated warnings for the same unresolved problem are suppressed. Account recovery is confirmed separately from checkout readiness.</p><p><small>Idle buyer accounts are checked about every five minutes, alongside normal account requests and expiry-driven maintenance. Delivery is checked every minute. A remote logout cannot be detected immediately. Temporary request failures are reported if no later successful account check has been recorded for 15 minutes.</small></p><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" name="action" value="buyer_connection_notice_test">Send connection-warning test</button></form><p><small>This sends one labelled test message, without checking Vinted or changing your connection or buying settings.</small></p></details>
 {% if buyer.connected %}
 <details class="guide-section" id="vinted-browser-cookie-details"><summary><b>Reconnect preserving browser cookie details</b></summary>
@@ -56,12 +66,12 @@
 <p><small>Paste your provider’s host:port:username:password row, or a complete proxy URL. Use a dedicated fixed UK IP with concurrent password access from Railway and CapSolver.</small></p>
 <label for="buyer_capsolver_key">CapSolver API key</label><input id="buyer_capsolver_key" name="buyer_capsolver_key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="256" placeholder="{{'Configured — leave blank to keep' if buyer.network.capsolver else 'Enter your CapSolver API key'}}">
 <label class="checkbox"><input type="checkbox" name="buyer_capsolver_enabled" value="yes" {{'checked' if buyer.network.enabled}}> Enable supported security checks using my CapSolver account</label>
-<p><small>Credentials are stored encrypted and these boxes clear after submission. CapSolver tasks may use paid credit. Saving connection settings turns Autobuy off; verify the connection before enabling it again.</small></p>
+<p><small>Credentials are stored encrypted and these boxes clear after submission. CapSolver tasks may use paid credit. {% if not autobuy_msj %}Saving connection settings turns Autobuy off; verify the connection before enabling it again.{% endif %}</small></p>
 <button class="primary" name="action" value="buyer_network">Save private connection settings</button></form>
 <form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" name="action" value="buyer_proxy_check">Check proxy reachability</button></form>
 <p><small>One anonymous connection check through your saved proxy. Preserves buying settings and sends no Vinted account request.</small></p>
 <form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" name="action" value="buyer_network_check">Check proxy, CapSolver and buyer account</button></form>
-<p><small>This checks UK exit stability across three fresh anonymous connections, CapSolver balance and your saved account. It keeps Autobuy off and creates no checkout or payment. A ready solver is reported separately from an accepted supported challenge.</small></p>
+<p><small>This checks UK exit stability across three fresh anonymous connections, CapSolver balance and your saved account. It creates no checkout or payment. A ready solver is reported separately from an accepted supported challenge.</small></p>
 <form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" name="action" value="buyer_alert_check">Check latest alert description and photos</button></form>
 <form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" name="action" value="buyer_alert_examples_check">Check latest alert with examples</button></form>
 <p><small>This compares an alert sent within the last hour with its listing, checks its saved example photo and reports which controls are present. It sends no messages and preserves your photo layout. Live button behavior still needs a Telegram tap.</small></p>
@@ -89,7 +99,7 @@
 <form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{{csrf}}">
 <label for="buyer_access_token">Vinted access token</label><input id="buyer_access_token" name="buyer_access_token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="8192" required>
 <label for="buyer_refresh_token">Vinted refresh token</label><input id="buyer_refresh_token" name="buyer_refresh_token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="8192" required>
-<p><small>Both fields clear after verification. {% if accounts_separate %}Reconnecting the same buying account preserves your current Autobuy permission and payment choices.{% else %}Enable Autobuy in buyer settings after the initial connection.{% endif %}</small></p>
+<p><small>Both fields clear after verification. {% if autobuy_msj %}This reconnect is only for the additional Home feed.{% elif accounts_separate %}Reconnecting the same buying account preserves your current Autobuy permission and payment choices.{% else %}Enable Autobuy in buyer settings after the initial connection.{% endif %}</small></p>
 <button class="primary" name="action" value="buyer_session">Verify and link existing session</button></form>
 </details>
 <details class="guide-section"><summary><b>Connect with a Vinted password</b></summary>
@@ -102,7 +112,9 @@
 <button class="primary" name="action" value="buyer_login">Connect Vinted buyer</button></form>
 </details>
 {% if buyer.pending_code %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label for="buyer_code">Vinted verification code</label><input id="buyer_code" name="buyer_code" autocomplete="one-time-code" maxlength="12" required><button class="primary" name="action" value="buyer_verify">Verify buyer account</button></form>{% endif %}
-{% if buyer.connected %}
+{% if buyer.connected %}<details class="guide-section"><summary>Account maintenance</summary><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" name="action" value="buyer_disconnect">{{'Disconnect the separate Home account' if autobuy_msj else 'Disconnect Vinted buyer'}}</button></form></details>{% endif %}
+{% if autobuy_msj %}</details>{% endif %}
+{% if autobuy.connected %}
 {% if telegram_review_mode %}
 <details class="guide-section" {{'open' if telegram_review and telegram_review.outcome == 'quoted' and not telegram_review.approved}}>
 <summary><b>Initial checkout checks</b></summary>
@@ -142,13 +154,14 @@
 <p>{% if checkout_test.pickup_name %}Pickup: <b>{{checkout_test.pickup_name}}</b> · {% endif %}Payment: <b>{{checkout_test.payment_label}}</b>.</p>
 <p>Buy this one item on Vinted using your saved delivery and payment choices. Payment stops if the item or total price increases. This test uses the amount shown here; your search budgets stay saved separately.</p>
 <form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="buyer_test_quote" value="{{checkout_test.token}}">
-<button class="primary" name="action" value="buyer_checkout_pay" {{'disabled' if not buyer.enabled}}>Buy test item · up to £{{'%.2f'|format(checkout_test.total/100)}}</button></form>
+<button class="primary" name="action" value="buyer_checkout_pay" {{'disabled' if not autobuy.enabled}}>Buy test item · up to £{{'%.2f'|format(checkout_test.total/100)}}</button></form>
 <p><small>This button submits real payment. A bank may require confirmation. An uncertain payment is never retried automatically.</small></p></div>{% endif %}
 <details class="guide-section"><summary><b>Delivery &amp; payment settings</b></summary>
-<form method="post" data-buyer-settings><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="buyer_browser_info" data-buyer-browser value="">
+{% if autobuy_msj %}<p>These settings apply to <b>{{autobuy.username}}</b> on Vinted.</p>{% endif %}
+<form method="post" data-buyer-settings><input type="hidden" name="autobuy_role" value="{{'seller' if autobuy_msj else 'buyer'}}"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="buyer_browser_info" data-buyer-browser value="">
 {% if required_inpost %}<p><b>Collection at your selected shop</b><br>{{ required_inpost.name }} · {{ required_inpost.postcode }}<br><small>InPost is first choice. If unavailable, Autobuy selects the lowest-priced available courier confirmed for this same shop.</small></p>
-{% else %}<label for="buyer_pickup_mode">Delivery choice</label><select id="buyer_pickup_mode" name="buyer_pickup_mode"><option value="saved" {{'selected' if buyer.pickup_mode=='saved'}}>Use my saved Vinted delivery choice</option><option value="nearest" {{'selected' if buyer.pickup_mode=='nearest'}}>Nearest pickup point to my saved Vinted address</option></select>{% endif %}
-<label for="buyer_card_last4">Saved card ending in</label><input id="buyer_card_last4" name="buyer_card_last4" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" value="{{buyer.preferred_card_last4}}" placeholder="Four ending digits">
+{% else %}<label for="buyer_pickup_mode">Delivery choice</label><select id="buyer_pickup_mode" name="buyer_pickup_mode"><option value="saved" {{'selected' if autobuy.pickup_mode=='saved'}}>Use my saved Vinted delivery choice</option><option value="nearest" {{'selected' if autobuy.pickup_mode=='nearest'}}>Nearest pickup point to my saved Vinted address</option></select>{% endif %}
+<label for="buyer_card_last4">Saved card ending in</label><input id="buyer_card_last4" name="buyer_card_last4" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" value="{{autobuy.preferred_card_last4}}" placeholder="Four ending digits">
 <p><small>Enter only the last four digits of a card already saved in Vinted. That card or an available Vinted balance is used. The bot does not need your full card number.</small></p>
 {% if autobuy_shipping_maximum %}
 <p><b>When you tap Autobuy, the item price shown on the alert is your limit.</b> Verified shipping must be under £5. Vinted fees and shipping can bring the total above the alert estimate or search budget.</p>
@@ -156,11 +169,10 @@
 <p><b>Tap Autobuy on an alert to complete its purchase.</b> A saved “Maximum total including fees &amp; postage” applies to the complete checkout. Without one, Autobuy uses the maximum item price in your search link, with Vinted fees and delivery added. <a href="/">Edit your searches →</a></p>
 <p><small>The item price must be no higher than the price in your alert. If the search link has no price maximum, the alerted item price is the limit, plus verified fees and delivery. Paused, archived or deleted searches cannot buy.</small></p>
 {% endif %}
-<label class="checkbox"><input type="checkbox" name="buyer_enabled" value="yes" {{'checked' if buyer.enabled}}> Enable payment when I tap Autobuy or reply BUY</label>
+<label class="checkbox"><input type="checkbox" name="buyer_enabled" value="yes" {{'checked' if autobuy.enabled}}> Enable payment when I tap Autobuy or reply BUY</label>
 <p><small>Set your address, delivery choice and payment method in Vinted first. A bank may still require confirmation. If the final total or delivery choice cannot be verified, the bot stops before paying. An uncertain payment is never automatically retried.</small></p>
-<button class="primary" name="action" value="buyer_limits">Save buyer settings</button></form>
+<button class="primary" name="action" value="buyer_limits">{{'Save MSJ Autobuy settings' if autobuy_msj else 'Save buyer settings'}}</button></form>
 </details>
-<details class="guide-section"><summary>Account maintenance</summary><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" name="action" value="buyer_disconnect">Disconnect Vinted buyer</button></form></details>
 {% endif %}
 <p><small>A bank may require payment confirmation. Supported security checks use your private proxy and CapSolver settings. Nothing is charged by connecting or saving these settings.</small></p>
 {% if buying %}

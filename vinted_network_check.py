@@ -168,12 +168,15 @@ def check_connection(*, buyer=None):
         "checkout_created": False,
         "payment_submitted": False,
     }
+    from vinted_accounts import account_key
+    marker = account_key(MARKER)
     client = None
     try:
         with buyer.exclusive():
             # Every outcome, including missing settings, keeps buying disabled.
             with closing(buyer.connection()) as conn, conn:
-                conn.execute("UPDATE vinted_buyer SET enabled=0 WHERE id=1")
+                from vinted_accounts import account_table
+                conn.execute(f"UPDATE {account_table('vinted_buyer')} SET enabled=0 WHERE id=1")
             result["autobuy_off"] = True
             config = buyer.network_configuration()
             missing = []
@@ -240,7 +243,7 @@ def check_connection(*, buyer=None):
             endpoint_digest, exit_digest = digest(config["proxy"]), digest(exits[0])
             with closing(buyer.connection()) as conn:
                 row = conn.execute(
-                    "SELECT value FROM parameters WHERE key=?", (MARKER,)
+                    "SELECT value FROM parameters WHERE key=?", (marker,)
                 ).fetchone()
             result["stage"] = "saved_proxy_observation"
             previous = json.loads(row[0]) if row else {}
@@ -265,7 +268,7 @@ def check_connection(*, buyer=None):
             with closing(buyer.connection()) as conn, conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO parameters(key,value) VALUES (?,?)",
-                    (MARKER, json.dumps(observation)),
+                    (marker, json.dumps(observation)),
                 )
             result["stage"] = "capsolver_balance"
             # This balance request creates no paid task. Packages and provider

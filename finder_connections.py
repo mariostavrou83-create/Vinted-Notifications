@@ -1,17 +1,40 @@
 """Connections and listing delivery for the personal, two-account Finder."""
 
 import time
+from collections.abc import Mapping
 from contextlib import closing
 
 from search_settings import connection
 from vinted_accounts import MARKER, separated
 
-SERVICES = {
+class _ServiceRoles(Mapping):
+    """Resolve the same buying role for Finder and Telegram on each use."""
+
+    def __init__(self, services):
+        self._services = services
+
+    def __iter__(self):
+        return iter(self._services)
+
+    def __len__(self):
+        return len(self._services)
+
+    def __getitem__(self, key):
+        title, role = self._services[key]
+        if key == "autobuy":
+            from vinted_autobuy import selected
+            if selected():
+                role = "seller"
+        return title, role
+
+
+_PRIMARY = {
     "offers": ("Offers & messages", "seller"),
     "alerts": ("Home & saved-search alerts", "seller"),
     "autobuy": ("Autobuy", "buyer"),
 }
-SERVICE_TARGETS = {**SERVICES, "alerts-buyer": ("Buying account Home alerts", "buyer")}
+SERVICES = _ServiceRoles(_PRIMARY)
+SERVICE_TARGETS = _ServiceRoles({**_PRIMARY, "alerts-buyer": ("Buying account Home alerts", "buyer")})
 AUTH_FAILURES = {"credentials", "refresh_rejected", "signin_redirect", "account_changed", "saved_session"}
 
 

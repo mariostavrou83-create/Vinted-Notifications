@@ -2,7 +2,7 @@
 {% block content %}
 <section class="form-card">
 <h1>Payment standby</h1>
-<p>Keep this tab open in the browser signed into your Vinted buying account. When an Autobuy payment needs its checkout window, this tab opens the original Vinted checkout. Follow any verification prompt there.</p>
+<p>Keep this tab open in the browser signed into your {{'MSJ Vinted account' if autobuy_msj else 'Vinted buying account'}}. When an Autobuy payment needs its checkout window, this tab opens the original Vinted checkout. Follow any verification prompt there.</p>
 <p id="payment-status" role="status">Waiting for a payment window…</p>
 <p>After checkout, use your browser’s Back button to return to standby. Close the tab to stop.</p>
 </section>

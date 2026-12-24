@@ -333,6 +333,9 @@ if __name__ == "__main__":
     import search_settings
 
     backup_path = search_settings.ensure_schema()
+    import vinted_autobuy
+
+    vinted_autobuy.configure()
     if backup_path:
         logger.info(
             "Search controls migration complete; verified database backup: %s",

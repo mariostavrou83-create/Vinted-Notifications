@@ -191,6 +191,11 @@ def warning_level(row, now):
 
 
 def warning_text(row):
+    from vinted_autobuy import selected
+    if selected() and current_role() == "buyer":
+        return ("Finder is checking the saved Home alerts connection. Autobuy stays on MSJ."
+                if row.get("recovery_pending") else
+                "⚠️ The separate Home alerts connection needs attention. Open Connections to reconnect it. Autobuy stays on MSJ.")
     if row.get("recovery_pending"):
         account = "MSJ" if current_role() == "seller" else "your buying account"
         return (
@@ -204,7 +209,8 @@ def warning_text(row):
             "⚠️ Vinted selling connection needs attention\n\n"
             + buyer.AUTH_REASONS.get(row["reason"], buyer.AUTH_REASONS["not_confirmed"])
             + "\n" + operation + (f" · HTTP {status}" if status else "")
-            + "\n\nOpen Connections → Selling account to check or reconnect the same account used for offers and messages."
+            + "\n\nOpen Connections → Selling account to check or reconnect the same account used for "
+            + ("offers, messages and Autobuy." if selected() else "offers and messages.")
         )
     reason, stage, status = row["reason"], row["stage"], row["http_status"]
     if row.get("identity_rejected"):
@@ -363,13 +369,14 @@ class ConnectionNotifier:
             if row.get("channel") == "checkout" or not blocked:
                 key = row.get("event_id") or (str(row.get("incident_started")) + ":" + str(row["level"]))
                 await asyncio.to_thread(queue, f"account:{role}:{key}", notice)
-            service = "offers" if role == "seller" else "autobuy"
+            from vinted_autobuy import selected
+            service = "offers" if role == "seller" else ("alerts-buyer" if selected() else "autobuy")
             url = service_url(service) if blocked or role == "seller" else dashboard_url()
             if row.get("recovery_pending"):
                 markup = None
             elif blocked and role in blocked:
                 markup = InlineKeyboardMarkup([[InlineKeyboardButton(
-                    "Reconnect MSJ" if role == "seller" else "Reconnect Autobuy",
+                    "Reconnect MSJ" if role == "seller" else ("Reconnect Home" if selected() else "Reconnect Autobuy"),
                     callback_data="finder:reconnect:" + service)]])
             else:
                 markup = InlineKeyboardMarkup([[InlineKeyboardButton("Open Vinted connection", url=url)]]) if url else None

@@ -292,6 +292,11 @@ class BuyerEventNotifier(ConnectionNotifier):
             )
 
     def notice_text(self, row):
+        from vinted_autobuy import selected
+        if selected() and row["channel"] == "connection":
+            if current_role() == "seller":
+                return "✅ MSJ verified\n\nYour saved MSJ connection is available for offers, messages and Autobuy. Checkout and payment were not tested."
+            return "✅ Vinted Home alerts account verified\n\nAutobuy stays on MSJ."
         if current_role() == "seller" and row["channel"] == "connection":
             return "✅ Vinted selling account verified\n\nYour saved selling connection is usable for offers and messages. The separate buying connection is unchanged."
         checked = buyer._display_auth_time(row["checked"])

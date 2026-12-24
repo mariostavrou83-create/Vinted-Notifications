@@ -5,6 +5,7 @@ import time
 from contextlib import closing
 
 import finder_incidents as incidents
+import vinted_autobuy
 from logger import get_logger
 from search_settings import connection
 
@@ -98,11 +99,18 @@ def browser_checkout(now):
     """Return only a validated Vinted checkout ID for the current buyer's pending window."""
     import re
 
+    from vinted_buyer import BuyerError
+
     with closing(connection()) as conn:
+        if vinted_autobuy.selected():
+            try:
+                vinted_autobuy.require_match(conn)
+            except BuyerError:
+                return None
         row = conn.execute(
-            """SELECT w.checkout_id FROM vinted_payment_watch w
+            f"""SELECT w.checkout_id FROM vinted_payment_watch w
                JOIN vinted_buy_attempts a ON a.item_id=w.item_id AND a.checkout_id=w.checkout_id
-               JOIN vinted_buyer b ON b.id=1 AND b.user_id=a.buyer_id AND b.enabled=1
+               JOIN {vinted_autobuy.table(conn)} b ON b.id=1 AND b.user_id=a.buyer_id AND b.enabled=1
                WHERE w.started BETWEEN ? AND ? AND (a.state='needs_action'
                    OR (a.state='paying' AND a.action_url IS NOT NULL AND w.started<=?))
                ORDER BY w.started DESC LIMIT 1""", (now - WINDOW, now, now - 2),

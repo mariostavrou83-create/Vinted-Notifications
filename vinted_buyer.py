@@ -24,6 +24,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 import db
 from search_settings import connection
+import vinted_autobuy
 from vinted_accounts import account_key, account_table, client_account, current_role, separated
 from vinted_http import API_HEADERS, NAVIGATION_HEADERS, BrowserSession
 from vinted_timing import (
@@ -843,7 +844,8 @@ def exclusive(*, wait_seconds=0, background=False):
     from vinted_buyer_priority import purchase_waiter, yield_to_purchase
     from vinted_purchase_control import checkpoint
 
-    with purchase_waiter() if wait_seconds > 0 and role == "buyer" and not background else nullcontext():
+    priority = wait_seconds > 0 and not background and (role == "buyer" or vinted_autobuy.in_purchase())
+    with purchase_waiter() if priority else nullcontext():
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             started = time.perf_counter()
@@ -1715,7 +1717,8 @@ class Client:
     @client_account
     def request(self, method, path, body=None, *, allow_challenge=False, params=None):
         if self.account_role == "seller" and method.upper() not in ("GET", "HEAD") and re.search(r"/(?:purchases|payments|checkout|checkout_build)(?:/|$)", path):
-            raise BuyerError("The selling connection cannot submit a purchase or payment.")
+            if not vinted_autobuy.can_submit(self, method.upper(), path):
+                raise BuyerError("The selling connection cannot submit a purchase or payment.")
         from vinted_purchase_control import checkpoint
 
         checkpoint()
@@ -2264,7 +2267,8 @@ def save_connected(client):
         saved = client.exported()
         sealed = encrypt(saved)
         reconnecting = (
-            current_role() == "buyer" and previous["user_id"] == user_id
+            (current_role() == "buyer" or vinted_autobuy.selected())
+            and previous["user_id"] == user_id
             and previous["saved"] and previous["verified_at"] and separated(conn)
         )
         conn.execute(
@@ -2293,7 +2297,7 @@ def reserve_connection_attempt():
             f"""UPDATE {account_table('vinted_buyer')} SET login_attempt=?,pending=NULL,
             enabled=CASE WHEN ? AND session IS NOT NULL AND user_id IS NOT NULL
                    AND verified_at>0 THEN enabled ELSE 0 END WHERE id=1""",
-            (time.time(), current_role() == "buyer" and separated(conn)),
+            (time.time(), (current_role() == "buyer" or vinted_autobuy.selected()) and separated(conn)),
         )
 
 
@@ -3098,6 +3102,7 @@ def connected_client(
         from vinted_buyer_events import record_connected
 
         record_connected(client._verified_session)
+        vinted_autobuy.bind_client(client, user_id)
         return client
     except BuyerError as exc:
         # A bounded recovery must refer to the exact session used by this

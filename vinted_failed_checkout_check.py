@@ -22,6 +22,9 @@ def check(item_id, expected_updated):
     state, permissions and budgets are never reset. Checkout references are
     retained encrypted separately, including after an ambiguous build failure.
     """
+    from vinted_autobuy import selected
+    if selected():
+        raise buyer.BuyerError("Use a fresh listing check with the selected Autobuy account.")
     if not isinstance(item_id, str) or not re.fullmatch(r"[0-9]{1,24}", item_id):
         raise buyer.BuyerError("Choose a stopped purchase from Purchase history.")
     with buyer.exclusive():

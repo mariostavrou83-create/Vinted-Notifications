@@ -17,6 +17,9 @@ RESULT = "buyer_session_recovery_result"
 
 
 def recovery_release():
+    from vinted_autobuy import selected
+    if selected():
+        return None
     value = os.environ.get("MSJ_BUYER_RECOVERY_ON_LINK", "")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value) or value.lower() in (
         "off",

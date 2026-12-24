@@ -8,7 +8,7 @@
 {% endif %}
 <div class="service-connections">
 {% for service, (title, role) in connection_services.items() %}
-  {% set account = seller if role == 'seller' else buyer %}
+  {% set account = autobuy if service == 'autobuy' else seller if role == 'seller' else buyer %}
   {% set health = account.connection_health|default({}) %}
   {% set both_home = service == 'alerts' and home_discovery.accounts|length > 1 %}
   {% set needs_login = role in reconnect or health.state == 'reconnect_required' or (both_home and reconnect) %}
@@ -29,8 +29,9 @@
       {% for feed in home_discovery.accounts %}<p>{{feed.label}} Home · {{ 'Checking saved sign-in' if feed.role in recovering else 'Reconnect needed' if feed.role in reconnect else feed.state }}</p>{% endfor %}
       {% if not home_discovery.enabled %}<p>Home is paused in your alert settings.</p>{% endif %}
       <p>Last Home alert on Telegram · {{ home_discovery.last_sent or 'None in the past 24 hours' }}</p>
-    {% else %}<p>Buying permission {{ 'on' if buyer.enabled else 'off' }}.</p>
-      {% if buyer.checkout_health %}<p class="attention">Last checkout needs attention. <a href="#purchase-status">View purchase status</a></p>{% endif %}
+    {% else %}<p>Buying permission {{ 'on' if account.enabled else 'off' }}.</p>
+      {% if autobuy_msj %}<p>Purchases use the MSJ account. <a href="#buyer-tools">Delivery and payment settings</a></p>{% endif %}
+      {% if account.checkout_health %}<p class="attention">Last checkout needs attention. <a href="#purchase-status">View purchase status</a></p>{% endif %}
     {% endif %}
     </div>
     <a class="primary" aria-label="{{ 'View' if checking else 'Reconnect' }} {{ title }}" href="{{ url_for('connections', reconnect='alerts-buyer' if both_home and 'buyer' in blocked_accounts and 'seller' not in reconnect else service) }}">{{ 'View connection' if checking else 'Reconnect' }}</a>

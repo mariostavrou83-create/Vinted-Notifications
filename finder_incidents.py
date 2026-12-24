@@ -17,11 +17,17 @@ from telegram.error import RetryAfter, TelegramError
 
 from search_settings import connection
 from vinted_connection_notices import ConnectionNotifier, dashboard_url
+import vinted_autobuy
 
 logger = logging.getLogger(__name__)
 STATE = "finder_operations_health_v1"
 PREFIX = "finder_operations_event_"
 _wake = None
+RECONNECT_SERVICES = {
+    "seller_reconnect": "alerts",
+    "home_reconnect": "alerts-buyer",
+    "reconnect": "autobuy",
+}
 HOME_ERRORS = {
     "credentials": "Vinted rejected the saved sign-in",
     "account_changed": "the account identity changed",
@@ -76,7 +82,7 @@ def enqueue(conn, key, kind, message, now, *, target="alerts", review_item=None,
         shared = message.split("\n", 1)[0]
     else:
         shared = message
-    if kind == "Listing alerts" or target not in {"reconnect", "seller_reconnect"}:
+    if kind == "Listing alerts" or target not in RECONNECT_SERVICES:
         enqueue_group(conn, "incident:" + key, shared, now)
     if review_item is not None:
         value["review_item"] = review_item
@@ -156,7 +162,10 @@ def observe(conn, now, started, previous_poll=0):
         if code in HOME_ERRORS and checked > 0 and checked >= max(last_page or 0, home.changed_at):
             status = row.get("http_status")
             detail = HOME_ERRORS[code] + (f" (HTTP {status})" if status else "")
-            target = ("seller_reconnect" if role == "seller" else "reconnect") if code in {"credentials", "account_changed", "account_unavailable", "saved_session"} else "alerts"
+            target = "alerts"
+            if code in {"credentials", "account_changed", "account_unavailable", "saved_session"}:
+                target = ("seller_reconnect" if role == "seller" else
+                          "home_reconnect" if vinted_autobuy.selected() else "reconnect")
             signals[feed_label] = (code, f"{detail} at {uk(checked)}.", target)
         elif last_page and last_page >= home.changed_at and now - last_page < 300 and code == "checked":
             signals[feed_label] = (
@@ -186,21 +195,24 @@ def observe(conn, now, started, previous_poll=0):
             signals[detail_label] = (
                 "", f"An individual listing check succeeded at {uk(last_ok)}.", "alerts",
             )
-    account = conn.execute("""SELECT b.enabled, b.user_id IS NOT NULL AND b.session IS NOT NULL AS connected,
+    table = vinted_autobuy.table(conn)
+    notice = "vinted_seller_connection_notice" if table == "vinted_seller" else "vinted_connection_notice"
+    account_name = "the MSJ account" if vinted_autobuy.selected() else "the buying account"
+    account = conn.execute(f"""SELECT b.enabled, b.user_id IS NOT NULL AND b.session IS NOT NULL AS connected,
         b.verified_at,a.checked,a.reason,a.stage,a.http_status,n.checked AS rejected_at,n.identity_rejected,n.recovery_pending
-        FROM vinted_buyer b LEFT JOIN vinted_buyer_access a ON a.id=b.id
-        LEFT JOIN vinted_connection_notice n ON n.id=b.id AND n.buyer_id=b.user_id WHERE b.id=1""").fetchone()
+        FROM {table} b LEFT JOIN {table}_access a ON a.id=b.id
+        LEFT JOIN {notice} n ON n.id=b.id AND n.buyer_id=b.user_id WHERE b.id=1""").fetchone()
     if account and account["enabled"]:
         verified = account["verified_at"] or 0
         if not account["connected"]:
             signals["Autobuy account"] = (
                 "disconnected",
-                "Reconnect the buying account to use Autobuy.",
+                f"Reconnect {account_name} to use Autobuy.",
                 "reconnect",
             )
         elif account["recovery_pending"] and (account["rejected_at"] or 0) >= verified and account["rejected_at"] is not None:
             signals["Autobuy account"] = (
-                "recovering", "Autobuy is temporarily unavailable. Finder is retrying the buying account sign-in automatically.", "buyer"
+                "recovering", f"Autobuy is temporarily unavailable. Finder is retrying {account_name} sign-in automatically.", "buyer"
             )
         elif (
             account["identity_rejected"] and (account["rejected_at"] or 0) >= verified
@@ -220,13 +232,13 @@ def observe(conn, now, started, previous_poll=0):
         ):
             signals["Autobuy account"] = (
                 "credentials",
-                "Vinted rejected the buying account sign-in. Reconnect before using Autobuy.",
+                f"Vinted rejected {account_name} sign-in. Reconnect before using Autobuy.",
                 "reconnect",
             )
         elif verified and now - verified <= 300:
             signals["Autobuy account"] = (
                 "",
-                f"Buying account identity verified at {uk(verified)}.",
+                f"{'MSJ' if vinted_autobuy.selected() else 'Buying account'} identity verified at {uk(verified)}.",
                 "buyer",
             )
     active = conn.execute("""SELECT q.id,h.last_success,h.failures,h.last_attempt,f.last_check FROM queries q
@@ -390,11 +402,13 @@ def check_health(now):
             from vinted_accounts import separated
             if separated(conn):
                 blocked, _ = gate(conn)
-                roles = ", ".join("MSJ" if role == "seller" else "Autobuy" for role in blocked)
+                other_role = "Separate Home account" if vinted_autobuy.selected() else "Autobuy"
+                roles = ", ".join("MSJ" if role == "seller" else other_role for role in blocked)
                 detail = (f"Listing alerts are paused in the bot and group. {roles} needs reconnecting."
                           if blocked else "Both accounts verified. Listing alerts follow your saved pause settings.")
-                signals["Listing alerts"] = (",".join(blocked), detail,
-                    ("seller_reconnect" if "seller" in blocked else "reconnect") if blocked else "alerts")
+                target = ("seller_reconnect" if "seller" in blocked else
+                          "home_reconnect" if vinted_autobuy.selected() else "reconnect")
+                signals["Listing alerts"] = (",".join(blocked), detail, target if blocked else "alerts")
                 if blocked:
                     signals.pop("30-minute listing update", None)
             for label, (code, detail, target) in signals.items():
@@ -484,9 +498,9 @@ def recent(conn):
 
 
 def target_url(target):
-    if target == "seller_reconnect":
+    if target in RECONNECT_SERVICES and (target != "reconnect" or vinted_autobuy.selected()):
         from finder_connections import service_url
-        return service_url("alerts")
+        return service_url(RECONNECT_SERVICES[target])
     base = dashboard_url(reconnect=target == "reconnect")
     return (
         base.split("/connections#", 1)[0] + "/vinted-home"
@@ -504,13 +518,19 @@ async def deliver(notifier):
             return
         key, event = claimed
         try:
-            url = target_url(event["target"])
+            target = event["target"]
+            # Old queued Home incidents used the same key as Autobuy.
+            if (target == "reconnect" and vinted_autobuy.selected()
+                    and event.get("kind") in ("Listing alerts", "Buying account Home")):
+                target = "home_reconnect"
+            url = target_url(target)
             label = {
                 "seller_reconnect": "Reconnect MSJ alerts",
-                "reconnect": "Reconnect buying account",
-                "buyer": "Open buying account",
+                "home_reconnect": "Reconnect separate Home account",
+                "reconnect": "Reconnect MSJ Autobuy" if vinted_autobuy.selected() else "Reconnect buying account",
+                "buyer": "Open MSJ Autobuy" if vinted_autobuy.selected() else "Open buying account",
                 "alerts": "Open Finder",
-            }[event["target"]]
+            }[target]
             if "payment_watch" in event:
                 from vinted_payment_watch import delivery_button
                 button = await asyncio.to_thread(delivery_button, *event["payment_watch"])
@@ -518,8 +538,8 @@ async def deliver(notifier):
                     await asyncio.to_thread(finish, key, event["lease"], time.time())
                     continue
                 label, url = button
-            if event["target"] in {"reconnect", "seller_reconnect"} and "payment_watch" not in event:
-                service = "alerts" if event["target"] == "seller_reconnect" else "autobuy"
+            if target in RECONNECT_SERVICES and "payment_watch" not in event:
+                service = RECONNECT_SERVICES[target]
                 rows = [[InlineKeyboardButton(label, callback_data="finder:reconnect:" + service)]]
             else:
                 rows = [[InlineKeyboardButton(label, url=url)]] if url else []

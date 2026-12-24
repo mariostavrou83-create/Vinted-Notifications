@@ -66,10 +66,11 @@ async def check(update, context):
         text += " Tap below to open your private Finder page in Telegram."
     else:
         blocked, _ = await asyncio.to_thread(gate)
-        text = f"{title}: Vinted verified the {'MSJ' if role == 'seller' else 'Autobuy'} account."
+        other_label = "separate Home" if SERVICE_TARGETS["autobuy"][1] == "seller" else "Autobuy"
+        text = f"{title}: Vinted verified the {'MSJ' if role == 'seller' else other_label} account."
         if blocked:
             text += " Listing alerts are still on hold for " + ", ".join(
-                "MSJ" if name == "seller" else "Autobuy" for name in blocked) + "."
+                "MSJ" if name == "seller" else other_label for name in blocked) + "."
         else:
             text += " Both accounts are connected. Your alert pause settings apply."
     url = service_url(service)

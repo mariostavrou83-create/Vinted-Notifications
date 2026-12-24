@@ -13,6 +13,7 @@ from telegram.error import TelegramError
 
 import db
 import photo_cards
+import vinted_autobuy
 import vinted_buyer as buyer
 from logger import get_logger
 from search_settings import connection
@@ -35,7 +36,7 @@ def purchase_access(chat, user, *, from_status):
         return False, None
     if private_owner(chat.id):
         return True, None
-    if from_status:
+    if from_status and not vinted_autobuy.selected():
         from telegram_shared_alerts import private_partner
 
         group = private_partner(chat, user)
@@ -114,6 +115,9 @@ async def confirm_reminder(update, context):
         if from_status:
             return
     else:
+        if group is not None and vinted_autobuy.selected():
+            await photo_cards.answer(query, "Only the owner can confirm MSJ purchases.", alert=True)
+            return
         try:
             await asyncio.to_thread(
                 resolve_owned, item_id, offer["updated"], decision,
@@ -218,7 +222,7 @@ async def purchase_status_command(update, context):
     if group:
         from telegram_shared_alerts import private_partner
 
-        if private_partner(chat, user) != group:
+        if vinted_autobuy.selected() or private_partner(chat, user) != group:
             return
     text, offer = purchase_prompt(saved, from_status=True, shared_group=group)
     rows = buttons({"owner_resolution": offer}, prefix="status:purchase")

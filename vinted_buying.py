@@ -1,24 +1,28 @@
 """User-tapped purchases with price limits and persistent payment idempotency."""
 
 import asyncio
+import fcntl
 import json
 import math
 import os
 import re
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from telegram import InlineKeyboardButton, LinkPreviewOptions
 from telegram.error import BadRequest, TelegramError
 
 import db
+import vinted_autobuy
 import vinted_budget
 import vinted_buyer as buyer
 import vinted_pickup_policy as pickup_policy
 from logger import get_logger
 from search_settings import connection
+from vinted_accounts import account_table
 from vinted_progress import bind_progress, report
 from vinted_purchase_control import (
     STOPPED,
@@ -58,6 +62,46 @@ def alert_item_price(row):
     return cents({"amount": row["price"], "currency_code": row["currency"]})
 
 
+@contextmanager
+def _purchase_slot():
+    """Keep a live checkout from being reclaimed under a different role."""
+    # Same-role taps already queue on the session lock. During an account
+    # switch, the two roles have different locks but share the payment ledger.
+    path = Path(db.DB_PATH).resolve().parent / "vinted-purchase.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise buyer.BuyerError(
+                "Another purchase is still running. Check its status first.",
+                reason="busy",
+            ) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _verify_payment_settings(conn, buyer_id, preferences, browser_info):
+    """Check the selected buyer in the transaction that authorises payment."""
+    table = account_table("vinted_buyer")
+    if table != vinted_autobuy.table(conn) or (
+        vinted_autobuy.selected() and vinted_autobuy.require_match(conn) != buyer_id
+    ):
+        raise buyer.BuyerError("Your selected buyer account changed before payment.")
+    row = conn.execute(
+        f"SELECT pickup_mode,preferred_card_last4,browser_info FROM {table} "
+        "WHERE id=1 AND user_id=? AND enabled=1 AND length(session)>0 AND verified_at>0",
+        (buyer_id,),
+    ).fetchone()
+    if (
+        not row
+        or choice_preferences(row) != preferences
+        or json.loads(row["browser_info"]) != browser_info
+    ):
+        raise buyer.BuyerError("Your buyer account or preferences changed before payment.")
+
+
 def record(
     item_id,
     state,
@@ -69,8 +113,12 @@ def record(
     buyer_id=None,
     transaction_id=None,
     watch=None,
+    payment_settings=None,
 ):
     with closing(connection()) as conn, conn:
+        if payment_settings is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            _verify_payment_settings(conn, buyer_id, *payment_settings)
         conn.execute(
             "UPDATE vinted_buy_attempts SET state=?,message=?,checkout_id=COALESCE(?,checkout_id),total=COALESCE(?,total),action_url=?,buyer_id=COALESCE(?,buyer_id),transaction_id=COALESCE(?,transaction_id),updated=? WHERE item_id=?",
             (
@@ -122,7 +170,7 @@ def claim(row, *, recover_preparing=False):
         ).fetchone()
         retryable = {"failed_before_payment", "cancelled"}
         if recover_preparing:
-            # Only the caller holding buyer.exclusive() may recover this state:
+            # Only the caller holding _purchase_slot() may recover this state:
             # no live checkout can hold the same process-wide lock. Payment is
             # never sent until the distinct durable 'paying' marker is saved.
             retryable.add("preparing")
@@ -166,6 +214,7 @@ def resolve_failed(item_id, expected_updated):
     return resolve_owned(item_id, expected_updated, "miss")
 
 
+@vinted_autobuy.reconciliation
 def resolve_owned(item_id, expected_updated, decision, *, close_item_id=None,
                   from_purchase_status=False, shared_group=None):
     """Record an authorised got/miss decision without contacting Vinted."""
@@ -1263,6 +1312,7 @@ def payment_action_url(paid):
     return value
 
 
+@vinted_autobuy.scoped
 def ready(row):
     config = buyer.settings()
     if not config["connected"]:
@@ -1397,6 +1447,7 @@ def checkout_item_evidence(items):
     return json.dumps(evidence, separators=(",", ":"))
 
 
+@vinted_autobuy.scoped
 def check_checkout(url, *, prepare_test=False):
     """Load a selected existing checkout; never claim or submit a payment."""
     purchase_id = checkout_link_id(url)
@@ -1564,12 +1615,13 @@ def check_checkout(url, *, prepare_test=False):
                 client.session.close()
 
 
+@vinted_autobuy.scoped
 def saved_browser_info():
     with closing(connection()) as conn:
         info = json.loads(
-            conn.execute("SELECT browser_info FROM vinted_buyer WHERE id=1").fetchone()[
-                0
-            ]
+            conn.execute(
+                f"SELECT browser_info FROM {account_table('vinted_buyer')} WHERE id=1"
+            ).fetchone()[0]
         )
     if not isinstance(info, dict) or not info:
         raise buyer.BuyerError(
@@ -1618,9 +1670,10 @@ def record_payment_result(item_id, paid, total, *, watch):
         )
 
 
+@vinted_autobuy.scoped
 def buy_checkout_quote(token, *, alert_row=None):
     """Explicit one-off test using a checked item and its quoted all-in ceiling."""
-    from vinted_telegram_review import restricted
+    from vinted_telegram_review import approved_token, restricted
 
     if restricted() and alert_row is None:
         raise buyer.BuyerError(
@@ -1661,7 +1714,7 @@ def buy_checkout_quote(token, *, alert_row=None):
         raise buyer.BuyerError(message)
     item_id, purchase_id = quote["item_id"], quote["checkout_id"]
     report("waiting")
-    with buyer.exclusive(wait_seconds=45):
+    with buyer.exclusive(wait_seconds=45), _purchase_slot():
         checkpoint()
         saved = result(item_id)
         control = purchase_control()
@@ -1677,8 +1730,6 @@ def buy_checkout_quote(token, *, alert_row=None):
         config = buyer.settings()
         limits = None
         if alert_row is not None:
-            from vinted_telegram_review import approved_token
-
             if restricted() and approved_token(alert_row) != token:
                 raise buyer.BuyerError(
                     "The item approval changed. Review again. No payment was sent."
@@ -1783,6 +1834,10 @@ def buy_checkout_quote(token, *, alert_row=None):
             info = saved_browser_info()
             guard_new_payment(item_id)
             with payment_gate():
+                if restricted() and (alert_row is None or approved_token(alert_row) != token):
+                    raise buyer.BuyerError(
+                        "The item approval changed. Review again. No payment was sent."
+                    )
                 record(
                     item_id,
                     "paying",
@@ -1790,6 +1845,7 @@ def buy_checkout_quote(token, *, alert_row=None):
                     total=total,
                     buyer_id=current["user_id"],
                     transaction_id=quote.get("transaction_id"),
+                    payment_settings=(quote["preferences"], info),
                     watch=((alert_row or {}).get("title"), funding["payment_due"]),
                 )
             payment_started = True
@@ -1845,6 +1901,7 @@ def buy_checkout_quote(token, *, alert_row=None):
         return result(item_id)
 
 
+@vinted_autobuy.scoped
 def check_listing(item_id):
     """Owner-triggered preflight; no claim, conversation, checkout or payment."""
     item_id = str(item_id)
@@ -1906,6 +1963,7 @@ def check_listing(item_id):
 
 
 @timed_operation("purchase")
+@vinted_autobuy.scoped
 def buy(row, *, progress=None):
     """Run the unchanged authorised purchase once with optional stage feedback."""
     with bind_progress(progress):
@@ -1935,7 +1993,7 @@ def _buy(row):
     # Keep a Telegram tap queued during a bounded session renewal, rather than
     # making the owner tap again. Maintenance itself never waits on a purchase.
     report("waiting")
-    with buyer.exclusive(wait_seconds=45):
+    with buyer.exclusive(wait_seconds=45), _purchase_slot():
         checkpoint()
         saved = result(item_id)
         control = purchase_control()
@@ -1947,6 +2005,7 @@ def _buy(row):
         ):
             return saved
         config, limits = ready(row)
+        initial_preferences = choice_preferences(config)
         guard_new_payment(item_id)
         if not claim(row, recover_preparing=True):
             return result(item_id)
@@ -2035,9 +2094,16 @@ def _buy(row):
                 pass
             phase = "checking the final total and delivery choice"
             # Read the current controls again immediately before payment.
-            config = buyer.settings()
-            if not config["enabled"] or not config["connected"]:
+            current = buyer.settings()
+            if not current["enabled"] or not current["connected"]:
                 raise buyer.BuyerError("Autobuy was disabled before payment.")
+            if (
+                current["user_id"] != config["user_id"]
+                or choice_preferences(current) != initial_preferences
+            ):
+                raise buyer.BuyerError(
+                    "Your buyer account or preferences changed before payment."
+                )
             report("selecting_delivery")
             checkpoint()
             checkout = configure_checkout_choices(client, checkout, config, shipping_maximum=limits.shipping_maximum)
@@ -2046,7 +2112,7 @@ def _buy(row):
                 not current["enabled"]
                 or not current["connected"]
                 or current["user_id"] != config["user_id"]
-                or choice_preferences(current) != choice_preferences(config)
+                or choice_preferences(current) != initial_preferences
             ):
                 raise buyer.BuyerError(
                     "Your buyer account or preferences changed before payment."
@@ -2068,6 +2134,7 @@ def _buy(row):
                     total=total,
                     buyer_id=current["user_id"],
                     transaction_id=str(transaction_id),
+                    payment_settings=(initial_preferences, info),
                     watch=(row.get("title"), payment_due),
                 )
             payment_started = True
@@ -2201,6 +2268,7 @@ def transaction_binding(transaction, transaction_id, item_id, buyer_id):
     )
 
 
+@vinted_autobuy.reconciliation
 def check_payment(item_id, *, verify_paid=False):
     """Read an existing bound order/payment; never create or replay payment."""
     with buyer.exclusive():

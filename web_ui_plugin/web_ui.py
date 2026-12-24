@@ -771,7 +771,8 @@ def create_app(test_config=None):
 
     @app.get("/connections/payment-window")
     def payment_window():
-        return render_template("msj_payment_window.html")
+        import vinted_autobuy
+        return render_template("msj_payment_window.html", autobuy_msj=vinted_autobuy.selected())
 
     @app.get("/connections/payment-window/status")
     def payment_window_status():
@@ -802,9 +803,11 @@ def create_app(test_config=None):
 
     @app.route("/connections", methods=["GET", "POST"])
     def connections():
+        import vinted_autobuy
         import vinted_buyer
         from finder_connections import SERVICE_TARGETS, SERVICES, gate
 
+        autobuy_msj = vinted_autobuy.selected()
         selected = request.args.get("reconnect") or ("offers" if request.args.get("account") == "selling" else None)
         if selected is not None and selected not in SERVICE_TARGETS:
             abort(404)
@@ -827,7 +830,9 @@ def create_app(test_config=None):
                             return redirect(url_for("connections", reconnect=selected), code=303)
                     else:
                         account.verify_code(request.form.get("code", "").strip(), reconnect=True)
-                    flash("Vinted verified your MSJ account." if role == "seller" else "Vinted verified your Autobuy account.", "success")
+                    flash("Vinted verified your MSJ account." if role == "seller" else
+                          "Vinted verified your Home account." if autobuy_msj else
+                          "Vinted verified your Autobuy account.", "success")
                     return redirect(url_for("connections"), code=303)
                 if action == "save":
                     ebay_store.save_configuration(request.form)
@@ -1045,7 +1050,8 @@ def create_app(test_config=None):
                         vinted_seller.check_saved_connection(solve_challenges=False)
                     else:
                         vinted_seller.check_saved_connection()
-                    flash("Vinted verified your saved selling account.", "success")
+                    flash("Vinted verified your saved MSJ account for Autobuy." if selected == "autobuy"
+                          else "Vinted verified your saved selling account.", "success")
                     if request.args.get("reconnect"):
                         return redirect(url_for("connections"), code=303)
                     return redirect(url_for("connections", account="selling", _anchor="vinted-selling"), code=303)
@@ -1053,7 +1059,8 @@ def create_app(test_config=None):
                     import vinted_seller
                     records = vinted_buyer.parse_browser_session_records(request.form.get("seller_session_records", ""))
                     vinted_seller.link_browser_session_records(records)
-                    flash("Vinted verified and reconnected your existing selling account. Your buying account and buying settings were kept.", "success")
+                    flash("Vinted reconnected your MSJ account. Your Autobuy settings were kept." if autobuy_msj
+                          else "Vinted verified and reconnected your existing selling account. Your buying account and buying settings were kept.", "success")
                     return redirect(url_for("connections"), code=303)
                 elif action == "buyer_session":
                     flash(
@@ -1092,9 +1099,14 @@ def create_app(test_config=None):
                         "success",
                     )
                 elif action == "buyer_limits":
-                    vinted_buyer.save_limits(request.form)
+                    # A tab from before an account switch must never enable
+                    # payment or overwrite card preferences on another account.
+                    if request.form.get("autobuy_role", "buyer") != SERVICE_TARGETS["autobuy"][1]:
+                        raise ValueError("The Autobuy account changed. Reload Connections and check the account before saving.")
+                    vinted_autobuy.save_limits(request.form)
                     session.pop("buyer_test_quote", None)
                     flash(
+                        "MSJ Autobuy settings saved." if autobuy_msj else
                         "Buyer settings saved. Tap Autobuy to purchase within the search's total budget, or its URL item-price limit plus fees and delivery when no total budget is saved.",
                         "success",
                     )
@@ -1135,7 +1147,8 @@ def create_app(test_config=None):
                 elif action == "buyer_disconnect":
                     reconnect.cancel_current()
                     vinted_buyer.disconnect()
-                    flash("Vinted buyer disconnected. Autobuy is off.", "success")
+                    flash("Separate Home account disconnected. MSJ Autobuy settings were kept." if autobuy_msj
+                          else "Vinted buyer disconnected. Autobuy is off.", "success")
                 else:
                     from ebay_connections import test_connection
 
@@ -1188,8 +1201,11 @@ def create_app(test_config=None):
                 if action.startswith(("buyer_", "seller_")):
                     # Refreshing an error page must never resubmit credentials.
                     return redirect(url_for("connections"), code=303)
+        buyer_settings = vinted_buyer.settings()
         return render_template(
             "msj_connections.html",
+            autobuy_msj=autobuy_msj,
+            autobuy=vinted_autobuy.settings() if autobuy_msj else buyer_settings,
             connection_services=SERVICES,
             selected_service=selected,
             connection_targets=SERVICE_TARGETS,
@@ -1205,7 +1221,7 @@ def create_app(test_config=None):
             required_inpost=vinted_pickup_policy.required_point(),
             seller=__import__("vinted_seller").settings(),
             accounts_separate=__import__("vinted_accounts").separated(),
-            buyer=vinted_buyer.settings(),
+            buyer=buyer_settings,
             buyer_connection_result=vinted_buyer.public_connection_result(),
             buyer_auth_results=vinted_buyer.public_auth_results(),
             buying=__import__("vinted_buying").history(),
