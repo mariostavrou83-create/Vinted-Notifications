@@ -2,7 +2,7 @@
 import copy
 import unittest
 from contextlib import closing
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import search_settings
 import test_vinted_offers as fixture
@@ -113,6 +113,40 @@ class InquiryRecoveryTests(unittest.TestCase):
         self.f.setUp()
         self.addCleanup(self.f.tearDown)
         self.f.enable()
+
+    def test_existing_inbox_recovery_only_caches_verified_eligible_chat(self):
+        from vinted_offer_inbox import cache_existing
+        self.f.add()
+        job = self.f.jobs()[0]
+        row = {"id": CID, "conversation_type": "inquiry", "data": {"inventory_items": [{"id": "1001"}]},
+               "opposite_users": [{"data": {"id": "222"}}]}
+        client = Mock(_verified_session=("111", b"offline", {}))
+        client.request.return_value = inquiry()
+        jobs = {("1001", "222"): job}
+        self.assertEqual(cache_existing(client, [row], jobs), {"cached": 1})
+        client.request.assert_called_once_with("GET", "/messaging/main/conversations/" + CID)
+        saved = self.f.jobs()[0]
+        self.assertEqual(saved["conversation_id"], CID)
+        self.assertEqual(saved["transaction_id"], "8001")
+        self.assertEqual(saved["status"], "queued")
+        self.assertIsNone(saved["offer_id"])
+
+    def test_existing_inbox_recovery_rejects_wrong_buyer_and_existing_offer(self):
+        from vinted_offer_inbox import cache_existing
+        self.f.add()
+        job = self.f.jobs()[0]
+        row = {"id": CID, "conversation_type": "inquiry", "data": {"inventory_items": [{"id": "1001"}]},
+               "opposite_users": [{"data": {"id": "222"}}]}
+        client = Mock(_verified_session=("111", b"offline", {}))
+        payload = inquiry()
+        payload["opposite_users"][0]["data"]["id"] = "333"
+        client.request.return_value = payload
+        self.assertEqual(cache_existing(client, [row], {("1001", "222"): job}), {"recipient": 1})
+        payload = inquiry()
+        payload["messages"] = [{"data": {"entity_type": "offer_message"}}]
+        client.request.return_value = payload
+        self.assertEqual(cache_existing(client, [row], {("1001", "222"): job}), {"existing_offer": 1})
+        self.assertIsNone(self.f.jobs()[0]["conversation_id"])
 
     def skip(self, **fields):
         job = self.f.add(item=1001 + len(self.f.jobs()))
