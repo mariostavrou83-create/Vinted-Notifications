@@ -8,15 +8,18 @@ receive only OS environment variables, not the broker authentication token.
 import hmac
 import ipaddress
 import json
+import multiprocessing
 import os
 import re
+import signal
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 ID = re.compile(r"[1-9][0-9]{0,23}\Z")
-CHAT = re.compile(r"/inbox/([0-9]{1,24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z")
+INQUIRY_URL = "https://api.vinted.co.uk/messaging/main/inquiries"
+CONVERSATION_ID = re.compile(r"(?:[0-9]{1,24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z")
 COOKIE_NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token", "datadome"}
 LOCK = threading.Lock()
 
@@ -32,23 +35,18 @@ class VintedRefused(Exception):
     pass
 
 
+def refusal_media(response):
+    media = response.headers.get("content-type", "").split(";", 1)[0].lower()
+    return media if media in {"text/html", "text/plain", "application/json"} else "other"
+
+
 def open_page(page, url, stage):
-    response = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+    wait = "commit" if stage == "conversation" else "domcontentloaded"
+    response = page.goto(url, wait_until=wait, timeout=20000)
     status = response.status if response else 0
     print("Native inquiry page: stage=" + stage + " http=" + str(status), flush=True)
     if status == 403:
-        # Diagnose the refusal using fixed booleans only. Never log page text,
-        # challenge parameters, headers, cookies or authentication material.
-        body = response.text().lower()
-        print("Native inquiry refusal type: " + ",".join(label + "=" + str(marker in body)
-              for label, marker in (("browser_check", "captcha-delivery.com"),
-                                    ("datadome", "datadome"),
-                                    ("cloudflare", "cloudflare"),
-                                    ("access_denied", "access denied"),
-                                    ("proxy", "proxy"), ("forbidden", "forbidden"),
-                                    ("robots", "robots_denied"), ("unauthorized", "unauthorized"))), flush=True)
-        media = response.headers.get("content-type", "").split(";", 1)[0].lower()
-        print("Native inquiry refusal media: " + (media if media in {"text/html", "text/plain", "application/json"} else "other"), flush=True)
+        print("Native inquiry refusal media: " + refusal_media(response), flush=True)
         raise VintedRefused()
     if status >= 400:
         raise ValueError("page_unavailable")
@@ -127,14 +125,70 @@ def allowed_request(url, method, body, job):
             return True
         if method != "POST":
             return False
-        if host == "api.vinted.co.uk" and p.path == "/messaging/main/inquiries" and not p.query:
+        if url == INQUIRY_URL:
             return json.loads(body or "null") == {"item_ids": [job["item_id"]], "receiver_id": job["recipient_id"]}
         return host == "www.vinted.co.uk" and p.path == "/web/api/auth/refresh" and not p.query and not body
     except (ValueError, TypeError):
         return False
 
 
-def inquiry(data):
+class NativeInquiry:
+    """Allow one selected site inquiry and bind its result to the exact request."""
+
+    def __init__(self, job):
+        self.job = job
+        self.started = False
+        self.sent = False
+        self.stopped = False
+
+    def route(self, route):
+        request = route.request
+        if self.stopped or not request_allowed(request, self.job):
+            return route.abort()
+        if request.method == "POST" and request.url == INQUIRY_URL:
+            if not self.started or self.sent:
+                return route.abort()
+            self.sent = True
+        return route.continue_()
+
+    def terminal_response(self, response):
+        if response.url != INQUIRY_URL:
+            return False
+        method = response.request.method
+        if method not in ("OPTIONS", "POST"):
+            return False
+        status = response.status
+        print("Native inquiry API response: method=" + method + " http=" + str(status), flush=True)
+        if method == "OPTIONS" and 200 <= status < 300:
+            return False
+        self.stopped = True
+        return True
+
+    def open(self, page):
+        url = ("https://www.vinted.co.uk/inbox/want_it?receiver_id=" + self.job["recipient_id"]
+               + "&item_id=" + self.job["item_id"])
+        # Subscribe before navigating. Never wait for a URL change after a
+        # failed preflight or POST, or rely on localized, rendered links.
+        with page.expect_response(self.terminal_response, timeout=25000) as result:
+            self.started = True
+            open_page(page, url, "conversation")
+        response = result.value
+        if response.status == 403:
+            print("Native inquiry refusal media: " + refusal_media(response), flush=True)
+            raise VintedRefused()
+        if (not 200 <= response.status < 300 or response.request.method != "POST"
+                or not self.sent or not request_allowed(response.request, self.job)):
+            raise ValueError("inquiry")
+        payload = response.json()
+        cid = payload.get("conversation_id") if isinstance(payload, dict) else None
+        if type(cid) not in (str, int) or not CONVERSATION_ID.fullmatch(str(cid)):
+            raise ValueError("conversation")
+        # MSJ independently checks the account, then GETs and validates the
+        # conversation, recipient and item before it can submit an offer.
+        return str(cid)
+
+
+def inquiry(data, report):
     from playwright.sync_api import sync_playwright
     try:
         cookies, proxy = validate(data)
@@ -156,55 +210,79 @@ def inquiry(data):
             print("Native inquiry stage: browser_started", flush=True)
             context = browser.new_context(locale="en-GB", accept_downloads=False, service_workers="block")
             context.add_cookies(cookies)
-            writes = 0
-            def route(request_route):
-                nonlocal writes
-                r = request_route.request
-                if not request_allowed(r, data):
-                    request_route.abort()
-                    return
-                if r.method == "POST" and urlsplit(r.url).path == "/messaging/main/inquiries":
-                    writes += 1
-                    if writes > 1:
-                        request_route.abort()
-                        return
-                request_route.continue_()
-            context.route("**/*", route)
+            action = NativeInquiry(data)
+            context.route("**/*", action.route)
             context.route_web_socket("**/*", lambda ws: ws.close())
             page = context.new_page()
-            def observe_response(response):
-                p = urlsplit(response.url)
-                if p.hostname == "api.vinted.co.uk" and p.path == "/messaging/main/inquiries":
-                    print("Native inquiry API response: http=" + str(response.status), flush=True)
-            page.on("response", observe_response)
             context.on("page", lambda opened: opened.close() if opened is not page else None)
             page.set_default_timeout(5000)
             # Use the site's normal entry page before opening the conversation,
             # allowing its ordinary first-party session initialization to run.
             open_page(page, "https://www.vinted.co.uk/", "homepage")
-            open_page(page, "https://www.vinted.co.uk/inbox/want_it?receiver_id=" + data["recipient_id"] + "&item_id=" + data["item_id"], "conversation")
-            page.wait_for_url(re.compile(r"https://www\.vinted\.co\.uk/inbox/(?:[0-9]{1,24}|[0-9a-f-]{36})$"), timeout=25000)
-            match = CHAT.fullmatch(urlsplit(page.url).path)
-            print("Native inquiry stage: conversation_loaded", flush=True)
-            if not match:
-                raise ValueError("conversation")
-            main = page.get_by_role("main")
-            main.locator('a[href="/items/' + data["item_id"] + '"]').first.wait_for(state="visible")
-            main.locator('a[href="/member/' + data["recipient_id"] + '"]').first.wait_for(state="visible")
-            # No button is clicked. In particular, /offers and /replies POSTs
-            # are denied above. MSJ verifies the resulting conversation again.
+            cid = action.open(page)
             returned = [c for c in context.cookies() if c["name"] in COOKIE_NAMES]
-            return {"conversation_id": match[1], "cookies": returned}
-        except Exception as exc:
-            print("Native inquiry interrupted before cleanup: error_type=" + type(exc).__name__, flush=True)
-            if 'page' in locals():
-                path = urlsplit(page.url).path
-                location = "conversation" if CHAT.fullmatch(path) else "new_conversation" if path == "/inbox/want_it" else "login" if "login" in path else "other"
-                print("Native inquiry final page: location=" + location + " inquiry_requests=" + str(writes), flush=True)
-            raise
+            report(200, {"conversation_id": cid, "cookies": returned})
+        except VintedRefused:
+            report(403, {"error": "vinted_refused"})
         finally:
             print("Native inquiry stage: browser_closing", flush=True)
             browser.close()
+
+
+def preflight(data, report):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, channel="chromium", chromium_sandbox=False,
+                                     timeout=30000, env=browser_environment())
+        try:
+            browser.new_page().goto("about:blank", timeout=5000)
+            report(200, {"ready": True})
+        finally:
+            browser.close()
+
+
+def browser_child(action, data, sender):
+    # Give the disposable browser its own process group and no broker token.
+    os.setsid()
+    os.environ.pop("MSJ_BROWSER_TOKEN", None)
+    try:
+        def report(code, result):
+            # Send the confirmed outcome before any potentially stuck cleanup.
+            sender.send_bytes(json.dumps([code, result], separators=(",", ":")).encode())
+        action(data, report)
+    except Exception as exc:
+        print("Native browser stopped: error_type=" + type(exc).__name__, flush=True)
+    finally:
+        sender.close()
+
+
+def run_browser(action, data, timeout=80):
+    # Playwright timeouts alone cannot interrupt a blocked driver or close().
+    # Bound both operations below the calling service's 100-second timeout.
+    ctx = multiprocessing.get_context("spawn")
+    receiver, sender = ctx.Pipe(duplex=False)
+    child = ctx.Process(target=browser_child, args=(action, data, sender))
+    try:
+        child.start()
+        sender.close()
+        if not receiver.poll(timeout):
+            raise TimeoutError("browser_deadline")
+        code, result = json.loads(receiver.recv_bytes(65536))
+        return code, result
+    finally:
+        sender.close()
+        receiver.close()
+        if child.pid is not None:
+            child.join(timeout=2)
+            if child.is_alive():
+                print("Native browser cleanup: deadline reached", flush=True)
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    # Startup stalled before the child created its own group.
+                    child.kill()
+                child.join(timeout=2)
+            child.close()
 
 
 class Server(ThreadingHTTPServer):
@@ -237,58 +315,35 @@ class Handler(BaseHTTPRequestHandler):
         if len(token) < 32 or not provided.isascii() or not hmac.compare_digest(provided, "Bearer " + token):
             self.reply(401, {"error": "unauthorized"})
             return
-        if self.path == "/preflight":
-            if not LOCK.acquire(blocking=False):
-                self.reply(409, {"error": "busy"})
-                return
-            try:
-                from playwright.sync_api import sync_playwright
-                with sync_playwright() as pw:
-                    browser = pw.chromium.launch(headless=True, channel="chromium", chromium_sandbox=False, timeout=30000,
-                        env=browser_environment())
-                    try:
-                        page = browser.new_page()
-                        page.goto("about:blank")
-                        self.reply(200, {"ready": True})
-                    finally:
-                        browser.close()
-            except Exception:
-                self.reply(503, {"ready": False})
-            finally:
-                LOCK.release()
-            return
-        if self.path != "/inquiry":
+        if self.path not in ("/preflight", "/inquiry"):
             self.reply(404, {"error": "unsupported"})
             return
-        try:
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 65536:
-                raise ValueError("size")
-            data = json.loads(self.rfile.read(size))
-        except (ValueError, TypeError):
-            self.reply(400, {"error": "invalid_input"})
-            return
+        data = None
+        if self.path == "/inquiry":
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 65536:
+                    raise ValueError("size")
+                data = json.loads(self.rfile.read(size))
+            except (ValueError, TypeError):
+                self.reply(400, {"error": "invalid_input"})
+                return
         if not LOCK.acquire(blocking=False):
             self.reply(409, {"error": "busy"})
             return
         try:
-            self.reply(200, inquiry(data))
-            print("Native inquiry completed; no offer or message submitted", flush=True)
-        except VintedRefused:
-            print("Native inquiry refused by Vinted: http=403; no offer submitted", flush=True)
-            self.reply(403, {"error": "vinted_refused"})
+            action = preflight if self.path == "/preflight" else inquiry
+            code, result = run_browser(action, data)
         except Exception as exc:
-            # Includes login/challenge/timeout: no retries or hidden fallbacks.
-            print("Native inquiry stopped; no offer or message submitted; error_type=" + type(exc).__name__, flush=True)
-            detail = str(exc).lower()
-            print("Native inquiry failure flags: " + ",".join(label + "=" + str(term in detail)
-                  for label, term in (("launch", "browser_type.launch"), ("navigation", "page.goto"),
-                    ("conversation_wait", "wait_for_url"), ("proxy", "err_proxy"),
-                    ("tunnel", "err_tunnel"), ("closed", "has been closed"),
-                    ("sandbox", "no usable sandbox"), ("memory", "out of memory"))), flush=True)
-            self.reply(422, {"error": "browser_action_not_confirmed"})
+            # Unknown outcomes are never retried or treated as confirmed.
+            print("Native browser unconfirmed: error_type=" + type(exc).__name__, flush=True)
+            if self.path == "/preflight":
+                code, result = 503, {"ready": False}
+            else:
+                code, result = 422, {"error": "browser_action_not_confirmed"}
         finally:
             LOCK.release()
+        self.reply(code, result)
 
 
 if __name__ == "__main__":

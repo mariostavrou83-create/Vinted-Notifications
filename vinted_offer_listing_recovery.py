@@ -87,11 +87,11 @@ def run_once(payload=None, now=None):
             return "already_applied"
         config = conn.execute("SELECT * FROM vinted_offer_settings WHERE id=1").fetchone()
         control = conn.execute(
-            "SELECT * FROM vinted_offer_events WHERE action IN ('live','preview','paused') "
+            "SELECT * FROM vinted_offer_events WHERE action IN ('live','inbox','preview','paused') "
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
         active = conn.execute(
-            "SELECT id,action FROM vinted_offer_events WHERE action IN ('live','preview') "
+            "SELECT id,action FROM vinted_offer_events WHERE action IN ('live','inbox','preview') "
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
         account = conn.execute(f"SELECT user_id,session,verified_at FROM {account_table('vinted_buyer')} WHERE id=1").fetchone()

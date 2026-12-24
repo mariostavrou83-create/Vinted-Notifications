@@ -67,7 +67,7 @@ def _health(conn, now):
         return None, None
     config = dict(row)
     activation = conn.execute(
-        "SELECT id FROM vinted_offer_events WHERE action IN ('live','preview') ORDER BY id DESC LIMIT 1"
+        "SELECT id FROM vinted_offer_events WHERE action IN ('live','inbox','preview') ORDER BY id DESC LIMIT 1"
     ).fetchone()
     active_id = activation[0] if activation else 0
     reason = config["pause_reason"]
@@ -76,7 +76,7 @@ def _health(conn, now):
             return config, None  # An owner's explicit pause is not a failure.
         reason = reason if reason in PAUSE_REASONS else "shape"
         return config, (f"{active_id}:paused:{reason}", "paused", reason, now)
-    if config["mode"] not in ("live", "preview"):
+    if config["mode"] not in ("live", "inbox", "preview"):
         return config, None
     heartbeat = config["heartbeat"]
     if heartbeat is None or heartbeat < now - STALE_HEARTBEAT:
@@ -126,7 +126,7 @@ class OfferNotifier(ConnectionNotifier):
                 if row["warned"] or now - row["started"] < grace:
                     return None
             else:
-                healthy = config["mode"] in ("live", "preview")
+                healthy = config["mode"] in ("live", "inbox", "preview")
                 if row["active"]:
                     recover = bool(healthy and row["warned"] and row["account_id"] == config["account_id"])
                     conn.execute(
@@ -165,7 +165,7 @@ class OfferNotifier(ConnectionNotifier):
             return False
         if row["delivery_kind"] == "warning":
             return bool(current[2] and candidate and candidate[0] == row["incident_key"])
-        return bool(current[3] and not candidate and config["mode"] in ("live", "preview"))
+        return bool(current[3] and not candidate and config["mode"] in ("live", "inbox", "preview"))
 
     def finish(self, row, message_id=None, delay=DELIVERY_RETRY):
         with closing(connection()) as conn, conn:
@@ -185,6 +185,10 @@ class OfferNotifier(ConnectionNotifier):
 
     def notice_text(self, row):
         if row["delivery_kind"] == "recovered":
+            if row["mode"] == "inbox":
+                return ("Vinted offers · Existing chats only\n\n"
+                        "MSJ is checking favourites against existing buyer chats. New chats are off. "
+                        "Check Offers for confirmed sends.")
             detail = ("Live offers are running again." if row["mode"] == "live"
                       else "Offer preview is running again; no offers are being sent in preview mode.")
             return "✅ Vinted offers recovered\n\n" + detail + " The queue keeps its existing send spacing and duplicate protection. Open Offers for the latest results."

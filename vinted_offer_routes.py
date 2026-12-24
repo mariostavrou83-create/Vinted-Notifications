@@ -47,6 +47,7 @@ def install(app):
                 {
                     "paused": "Offers paused. Any send already in flight may finish.",
                     "preview": "Preview started. Favourites and prices will be checked; no offers will be sent.",
+                    "inbox": "MSJ will only send 5% offers in existing chats that match a favourite.",
                     "live": "5% offers started. New likes wait five minutes, then get priority; sends stay at least three minutes apart.",
                 }[mode],
                 "success",

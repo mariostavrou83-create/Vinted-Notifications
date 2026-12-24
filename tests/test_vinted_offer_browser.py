@@ -1,10 +1,136 @@
+import os
+import time
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch, Mock
-from offer_browser_service.server import allowed_request, request_allowed, validate, open_page, VintedRefused
-from vinted_offer_browser import returned_records, call, WorkerUnavailable
+from offer_browser_service.server import (
+    INQUIRY_URL, NativeInquiry, VintedRefused, allowed_request, open_page,
+    request_allowed, run_browser, validate,
+)
+from vinted_offer_browser import returned_records, call, WorkerUnavailable, VintedRefused as CloudRefused
 import requests
 
 JOB = {"item_id": "1001", "recipient_id": "222", "account_id": "111"}
+BODY = '{"item_ids":["1001"],"receiver_id":"222"}'
+
+
+def simulated_browser(mode, report):
+    if "MSJ_BROWSER_TOKEN" in os.environ:
+        raise AssertionError("Broker credentials reached the browser")
+    if mode == "stuck":
+        time.sleep(30)
+    report(403, {"error": "vinted_refused"})
+    if mode == "slow_cleanup":
+        time.sleep(30)
+
+
+class InquiryResponseTests(unittest.TestCase):
+    def response(self, method, status, cid="7001", url=INQUIRY_URL, body=BODY):
+        request = Mock(method=method, url=url, post_data=body)
+        response = Mock(request=request, status=status, url=url)
+        response.headers = {"content-type": "application/json; private-header"}
+        response.json.return_value = {"conversation_id": cid}
+        response.text.return_value = "private-response"
+        return response
+
+    def page(self, action, responses, send=True):
+        page = Mock()
+
+        @contextmanager
+        def wait(predicate, timeout):
+            self.assertEqual(timeout, 25000)
+            page.goto.assert_not_called()
+            result = Mock()
+            yield result
+            for response in responses:
+                if response.request.method == "POST" and send:
+                    action.route(Mock(request=response.request))
+                if predicate(response):
+                    result.value = response
+                    return
+            raise TimeoutError()
+
+        page.expect_response.side_effect = wait
+        page.goto.return_value.status = 200
+        return page
+
+    def test_refusal_is_terminal_for_options_or_post_without_body_or_retry(self):
+        for method in ("OPTIONS", "POST"):
+            with self.subTest(method=method), patch("builtins.print") as output:
+                action = NativeInquiry(JOB)
+                refused = self.response(method, 403)
+                page = self.page(action, [refused, self.response("POST", 200)])
+                with self.assertRaises(VintedRefused):
+                    action.open(page)
+                page.goto.assert_called_once()
+                page.wait_for_url.assert_not_called()
+                refused.json.assert_not_called()
+                refused.text.assert_not_called()
+                logs = str(output.call_args_list)
+                self.assertIn("method=" + method + " http=403", logs)
+                self.assertNotIn("private", logs)
+                later = Mock(request=self.response("POST", 200).request)
+                action.route(later)
+                later.abort.assert_called_once()
+                later.continue_.assert_not_called()
+
+    def test_only_exact_approved_post_response_confirms_inquiry(self):
+        action = NativeInquiry(JOB)
+        page = self.page(action, [
+            self.response("POST", 403, url=INQUIRY_URL + "?other=1"),
+            self.response("GET", 403), self.response("OPTIONS", 204),
+            self.response("POST", 201, 7001),
+        ])
+        self.assertEqual(action.open(page), "7001")
+        page.get_by_role.assert_not_called()
+        page.goto.assert_called_once()
+
+    def test_preflight_alone_errors_and_unknown_results_do_not_confirm(self):
+        for response, send in [
+            (self.response("OPTIONS", 204), True),
+            (self.response("OPTIONS", 429), True),
+            (self.response("POST", 401), True),
+            (self.response("POST", 200, "invalid/id"), True),
+            (self.response("POST", 200, True), True),
+            (self.response("POST", 200, body=BODY.replace("222", "555")), True),
+            (self.response("POST", 200), False),
+        ]:
+            action = NativeInquiry(JOB)
+            with self.subTest(status=response.status), self.assertRaises((ValueError, TimeoutError)):
+                action.open(self.page(action, [response], send))
+
+    def test_duplicate_inquiry_denied_even_before_response(self):
+        action = NativeInquiry(JOB)
+        route = Mock(request=self.response("POST", 200).request)
+        action.route(route)
+        route.continue_.assert_not_called()
+        action.started = True
+        action.route(route)
+        action.route(route)
+        self.assertEqual(route.abort.call_count, 2)
+        route.continue_.assert_called_once()
+
+    @patch.dict("os.environ", {"MSJ_BROWSER_TOKEN": "x" * 40})
+    def test_stuck_cleanup_preserves_refusal_and_next_browser_can_run(self):
+        self.assertEqual(run_browser(simulated_browser, "slow_cleanup", timeout=5),
+                         (403, {"error": "vinted_refused"}))
+        self.assertEqual(run_browser(simulated_browser, "ok", timeout=5)[0], 403)
+
+    def test_hung_browser_is_stopped_before_caller_deadline(self):
+        with self.assertRaises(TimeoutError):
+            run_browser(simulated_browser, "stuck", timeout=0.2)
+
+    @patch.dict("os.environ", {"MSJ_BROWSER_TOKEN": "x" * 40})
+    def test_private_refusal_reaches_caller_without_retry(self):
+        with patch("vinted_offer_browser.requests.Session") as factory:
+            session = factory.return_value.__enter__.return_value
+            session.get.return_value = Mock(status_code=200)
+            session.get.return_value.json.return_value = {"ready": True}
+            session.post.return_value = Mock(status_code=403, content=b'{"error":"vinted_refused"}')
+            session.post.return_value.json.return_value = {"error": "vinted_refused"}
+            with self.assertRaises(CloudRefused):
+                call("/inquiry", JOB)
+            session.post.assert_called_once()
 
 
 class NativeBrowserBoundaryTests(unittest.TestCase):

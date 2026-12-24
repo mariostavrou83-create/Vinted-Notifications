@@ -31,7 +31,8 @@ SCAN_GAP = 60
 PAGE_GAP = 5
 PAGE_SIZE = 20
 LEASE_SECONDS = 120
-MODES = {"paused", "preview", "live"}
+SEND_MODES = {"live", "inbox"}
+MODES = {"paused", "preview"} | SEND_MODES
 ROUNDINGS = {"half_pound", "penny"}
 HISTORIES = {"today", "new", "all", "three_months"}
 
@@ -48,6 +49,7 @@ MESSAGES = {
     "unavailable": "The item is sold, reserved, hidden or unavailable.",
     "not_owned": "Vinted did not confirm that this item belongs to your connected account.",
     "price": "A valid GBP price could not be confirmed, or the discounted price is below £1.",
+    "incomplete_history": "Skipped because the full negotiation history was unavailable.",
     "existing_offer": "This conversation already contains an offer or negotiation.",
     "recipient": "The conversation did not confirm the expected item, seller and recipient.",
     "cancelled": "Removed from the queue by you.",
@@ -339,6 +341,8 @@ def migrate(conn):
         id INTEGER PRIMARY KEY AUTOINCREMENT, happened REAL NOT NULL,
         job_id INTEGER REFERENCES vinted_offer_jobs(id),
         action TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '')""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_offer_job_events
+        ON vinted_offer_events(job_id,action)""")
 
 
 def retry_deadline(config):
@@ -850,6 +854,11 @@ def snapshot():
                 (config["account_id"],),
             )
         )
+        linked = conn.execute(
+            """SELECT COUNT(*) FROM vinted_offer_jobs WHERE account_id=?
+            AND status IN ('queued','ready') AND conversation_id IS NOT NULL""",
+            (config["account_id"],),
+        ).fetchone()[0]
         events = [
             dict(row)
             for row in conn.execute(
@@ -873,6 +882,7 @@ def snapshot():
         "config": config,
         "jobs": jobs,
         "counts": counts,
+        "linked": linked,
         "events": events,
         "pause_message": MESSAGES.get(config["pause_reason"], ""),
         "send_gap": SEND_GAP,
@@ -880,9 +890,9 @@ def snapshot():
         "worker_online": bool(
             config["heartbeat"] and config["heartbeat"] > time.time() - 60
         ),
-        "cooling_down": config["mode"] in {"live", "preview"}
+        "cooling_down": config["mode"] in {"live", "inbox", "preview"}
         and retry_deadline(config) > time.time(),
-        "retry_unverified": config["mode"] in {"live", "preview"}
+        "retry_unverified": config["mode"] in {"live", "inbox", "preview"}
         and read_retry_unverified(config),
     }
 
@@ -901,10 +911,10 @@ def _recover_auth(conn, now):
     if config["mode"] != "paused" or reason not in ("auth", "restricted", "cookie_scope"):
         return
     control = conn.execute(
-        "SELECT id,action,reason,happened FROM vinted_offer_events WHERE action IN ('live','preview','paused') ORDER BY id DESC LIMIT 1"
+        "SELECT id,action,reason,happened FROM vinted_offer_events WHERE action IN ('live','inbox','preview','paused') ORDER BY id DESC LIMIT 1"
     ).fetchone()
     active = conn.execute(
-        "SELECT id,action FROM vinted_offer_events WHERE action IN ('live','preview') ORDER BY id DESC LIMIT 1"
+        "SELECT id,action FROM vinted_offer_events WHERE action IN ('live','inbox','preview') ORDER BY id DESC LIMIT 1"
     ).fetchone()
     account = conn.execute(
         f"SELECT user_id,verified_at,session FROM {account_table('vinted_buyer')} WHERE id=1"
@@ -972,10 +982,10 @@ def _recover(now):
             # Upgrade only an automatic legacy cooldown with a recorded active
             # mode. A manual pause, account change or uncertain write stays put.
             control = conn.execute(
-                "SELECT action,reason FROM vinted_offer_events WHERE action IN ('live','preview','paused') ORDER BY id DESC LIMIT 1"
+                "SELECT action,reason FROM vinted_offer_events WHERE action IN ('live','inbox','preview','paused') ORDER BY id DESC LIMIT 1"
             ).fetchone()
             active = conn.execute(
-                "SELECT action FROM vinted_offer_events WHERE action IN ('live','preview') ORDER BY id DESC LIMIT 1"
+                "SELECT action FROM vinted_offer_events WHERE action IN ('live','inbox','preview') ORDER BY id DESC LIMIT 1"
             ).fetchone()
             account = conn.execute(
                 f"SELECT user_id,verified_at,session FROM {account_table('vinted_buyer')} WHERE id=1"
@@ -1045,7 +1055,7 @@ def _recover(now):
             _recover_auth(conn, now)
         if (
             config["renewal_retry_until"] > now
-            and config["mode"] in ("live", "preview")
+            and config["mode"] in ("live", "inbox", "preview")
             and seller_verified_after(conn, config["account_id"], config["renewal_wait_started"], now)
         ):
             # Only the local wait for the old session can end early. Leave
@@ -1060,7 +1070,7 @@ def _recover(now):
                 "SELECT mode,pause_reason,cooldown_until,renewal_retry_until FROM vinted_offer_settings WHERE id=1"
             ).fetchone()
             if (
-                current["mode"] in {"live", "preview"}
+                current["mode"] in {"live", "inbox", "preview"}
                 and current["pause_reason"] == "cooldown"
                 and retry_deadline(current) <= now
             ):
@@ -1180,7 +1190,7 @@ def _read_cooldown(now):
         row = conn.execute(
             "SELECT mode,cooldown_until,renewal_retry_until FROM vinted_offer_settings WHERE id=1"
         ).fetchone()
-        if row["mode"] in {"live", "preview"}:
+        if row["mode"] in {"live", "inbox", "preview"}:
             conn.execute(
                 "UPDATE vinted_offer_settings SET pause_reason='cooldown' WHERE id=1"
             )
@@ -1199,6 +1209,8 @@ class OfferWorker:
         )
         self.clock = clock or time.time
         self.inventory = SellerItems(self.clock)
+        from vinted_offer_inbox import InboxScan
+        self.inbox = InboxScan()
         self.coverage = WardrobeCoverage()
         self.item_reader = item_reader or self.inventory.read
         self.storage_notice_after = 0
@@ -1318,37 +1330,55 @@ class OfferWorker:
                 return None
             if fresh["next_send"] > now:
                 return None
-            statuses = ("queued", "ready") if fresh["mode"] == "live" else ("queued",)
+            statuses = ("queued", "ready") if fresh["mode"] in SEND_MODES else ("queued",)
             cutoff = history_cutoff(fresh, now)
             conn.execute(
                 """UPDATE vinted_offer_jobs SET status='skipped',reason='outside_history'
                 WHERE account_id=? AND status IN ('queued','ready') AND liked_at<?""",
                 (fresh["account_id"], cutoff),
             )
+            # A refusal still pauses all sends. On a later resume, check a
+            # different favourite first so one blocked pair cannot monopolise the queue.
+            failed = None
+            if fresh["mode"] == "live":
+                failed = conn.execute(
+                    """SELECT item_id,recipient_id FROM vinted_offer_jobs WHERE account_id=?
+                    AND status IN ('queued','ready') AND conversation_id IS NULL
+                    AND reason IN ('restricted','shape') ORDER BY id DESC LIMIT 1""",
+                    (fresh["account_id"],),
+                ).fetchone()
             row = conn.execute(
                 "SELECT *,EXISTS(SELECT 1 FROM vinted_offer_events e "
                 "WHERE e.job_id=vinted_offer_jobs.id AND e.action IN ('availability_recheck','inquiry_recheck')) "
                 "AS availability_recovered FROM vinted_offer_jobs WHERE account_id=? AND status IN ("
                 + ",".join("?" for _ in statuses)
                 + ") AND liked_at>=? AND liked_at<=? AND lease_until<=? "
-                "ORDER BY CASE WHEN liked_at>=? AND NOT availability_recovered "
-                "THEN 0 ELSE 1 END,liked_at,id LIMIT 1",
+                "AND (? != 'inbox' OR conversation_id IS NOT NULL) "
+                "AND offer_id IS NULL AND sent_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM vinted_offer_events e WHERE e.job_id=vinted_offer_jobs.id "
+                "AND e.action IN ('sending','uncertain','sent','opened_on_vinted')) "
+                "ORDER BY CASE WHEN conversation_id IS NULL AND (item_id=? OR recipient_id=?) THEN 1 ELSE 0 END, "
+                "CASE WHEN liked_at>=? AND NOT availability_recovered "
+                "THEN 0 ELSE 1 END,CASE WHEN ? THEN -liked_at ELSE liked_at END,id LIMIT 1",
                 (
                     fresh["account_id"],
                     *statuses,
                     cutoff,
-                    now - LIKE_DELAY if fresh["mode"] == "live" else now + 60,
+                    now - LIKE_DELAY if fresh["mode"] in SEND_MODES else now + 60,
                     now,
+                    fresh["mode"],
+                    *(failed or (None, None)),
                     (
                         fresh["priority_since"]
                         if fresh["priority_since"] is not None
                         else now
                     ),
+                    failed is not None,
                 ),
             ).fetchone()
             if not row:
                 return None
-            if fresh["mode"] == "live" and (row["availability_recovered"] or row["liked_at"] < (
+            if fresh["mode"] in SEND_MODES and (row["availability_recovered"] or row["liked_at"] < (
                 fresh["priority_since"] or now
             )):
                 # Keep the next send slot free for a new like due within the
@@ -1356,12 +1386,13 @@ class OfferWorker:
                 upcoming = conn.execute(
                     """SELECT MIN(liked_at) FROM vinted_offer_jobs WHERE account_id=?
                     AND status IN ('queued','ready') AND liked_at>=?
-                    AND liked_at>? AND liked_at<?""",
+                    AND liked_at>? AND liked_at<? AND (? != 'inbox' OR conversation_id IS NOT NULL)""",
                     (
                         fresh["account_id"],
                         fresh["priority_since"] or now,
                         now - LIKE_DELAY,
                         now + SEND_GAP - LIKE_DELAY,
+                        fresh["mode"],
                     ),
                 ).fetchone()[0]
                 if upcoming is not None:
@@ -1386,7 +1417,14 @@ class OfferWorker:
             stage = "conversation"
             conv_id = conversation_id(job.get("conversation_id"))
             if not conv_id:
+                if config["mode"] != "live" or job.get("conversation_id") is not None or job.get("transaction_id"):
+                    raise OfferCheck("shape", pause=True)
+                current = state()
+                if current["revision"] != config["revision"] or current["mode"] != "live":
+                    _finish(job["id"], "queued", "stale")
+                    return
                 import vinted_offer_browser
+                logger.info("Vinted offers opening inquiry: queue_id=%s", job["id"])
                 if vinted_offer_browser.enabled():
                     data = vinted_offer_browser.create(client, job)
                 else:
@@ -1406,6 +1444,8 @@ class OfferWorker:
             conv_id, transaction_id = checked_inquiry(
                 client.request("GET", f"/messaging/main/conversations/{conv_id}"), conv_id, job
             )
+            if job.get("transaction_id") is not None and job["transaction_id"] != transaction_id:
+                raise OfferCheck("recipient", pause=True)
             yield_to_purchase()
             with closing(connection()) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -1418,7 +1458,9 @@ class OfferWorker:
                     f"SELECT user_id FROM {account_table('vinted_buyer')} WHERE id=1"
                 ).fetchone()
                 if (
-                    current["mode"] != "live"
+                    current["mode"] not in SEND_MODES
+                    or current["mode"] != config["mode"]
+                    or current["account_id"] != job["account_id"]
                     or current["revision"] != config["revision"]
                     or not saved
                     or str(saved[0]) != job["account_id"]
@@ -1565,6 +1607,7 @@ class OfferWorker:
             self.recent_key = recent_key
             self.recent_scan = {"page": 1, "latest": 0, "watermark": 0, "next_scan": 0}
         needs_scan = config["next_scan"] <= now
+        needs_inbox = self.inbox.due(config, now)
         needs_recent = config["scan_page"] > 1 and self.recent_scan["next_scan"] <= now
         needs_coverage = self.coverage.next_scan <= now or self.coverage.account != config["account_id"]
         with closing(connection()) as conn:
@@ -1580,18 +1623,21 @@ class OfferWorker:
             pending = conn.execute(
                 """SELECT 1 FROM vinted_offer_jobs WHERE account_id=?
                 AND (status='queued' OR (? AND status='ready'))
+                AND (? != 'inbox' OR conversation_id IS NOT NULL)
                 AND liked_at>=? AND liked_at<=? AND lease_until<=? LIMIT 1""",
                 (
                     config["account_id"],
-                    config["mode"] == "live",
+                    config["mode"] in SEND_MODES,
+                    config["mode"],
                     history_cutoff(config, now),
-                    now - LIKE_DELAY if config["mode"] == "live" else now + 60,
+                    now - LIKE_DELAY if config["mode"] in SEND_MODES else now + 60,
                     now,
                 ),
             ).fetchone()
         if (
             not needs_scan
             and not needs_recent
+            and not needs_inbox
             and not needs_coverage
             and (not pending or config["next_send"] > now)
         ):
@@ -1615,13 +1661,22 @@ class OfferWorker:
                 elif needs_scan and config["scan_page"] == 1:
                     self.scan(client, config)
                     config = state()
+                if recent_key != (config["account_id"], config["revision"]):
+                    return
+                if needs_inbox:
+                    yield_to_purchase()
+                    self.inbox.scan(client, config, self.clock())
+                    config = state()
+                    if recent_key != (config["account_id"], config["revision"]):
+                        return
                 # At most one history page per tick cannot starve ready offers.
                 yield_to_purchase()
                 job = self.claim(config)
                 if job:
                     self.process(client, config, job)
                 config = state()
-                if config["mode"] != "paused" and retry_deadline(config) <= self.clock():
+                if (recent_key == (config["account_id"], config["revision"])
+                        and config["mode"] != "paused" and retry_deadline(config) <= self.clock()):
                     if needs_coverage:
                         self.coverage.scan(client, config, self.clock())
                     if config["next_scan"] <= self.clock():
@@ -1654,11 +1709,6 @@ def run():
     from vinted_offer_audit import log_on_start
     from vinted_offer_listing_recovery import recheck_price_reads_once, run_once
     from vinted_offer_inquiries import recover_obsolete_inquiries_once
-    from vinted_offer_browser import preflight
-    from vinted_offer_inbox import probe_once
-
-    preflight()
-    probe_once()
 
     try:
         recovery = run_once()

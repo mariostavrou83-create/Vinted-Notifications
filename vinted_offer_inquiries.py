@@ -94,6 +94,12 @@ def checked_inquiry(payload, expected_id, job):
     transaction_id = identifier(data.get("transaction_id"))
     if not transaction_id or not isinstance(messages, list):
         raise OfferCheck("shape", pause=True)
+    pagination = payload.get("pagination", {})
+    if not isinstance(pagination, dict):
+        raise OfferCheck("shape", pause=True)
+    if (pagination.get("has_next") or pagination.get("has_previous")
+            or pagination.get("next_cursor") or pagination.get("previous_cursor")):
+        raise OfferCheck("incomplete_history")
     for message in messages:
         content = message.get("data") if isinstance(message, dict) else None
         if not isinstance(content, dict):
