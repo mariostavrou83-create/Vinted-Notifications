@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch, Mock
-from offer_browser_service.server import allowed_request, validate
+from offer_browser_service.server import allowed_request, request_allowed, validate
 from vinted_offer_browser import returned_records, call, WorkerUnavailable
 import requests
 
@@ -8,6 +8,24 @@ JOB = {"item_id": "1001", "recipient_id": "222", "account_id": "111"}
 
 
 class NativeBrowserBoundaryTests(unittest.TestCase):
+    def test_binary_requests_are_denied_without_decoding(self):
+        class BinaryRequest:
+            method = "POST"
+            url = "https://www.vinted.co.uk/analytics"
+            @property
+            def post_data(self):
+                raise AssertionError("Unapproved binary body must not be accessed")
+        self.assertFalse(request_allowed(BinaryRequest(), JOB))
+
+    def test_existing_security_cookie_scope_is_preserved(self):
+        auth = {"name": "access_token_web", "value": "offline-cookie", "domain": "www.vinted.co.uk",
+                "path": "/", "secure": True, "expires": -1}
+        security = {**auth, "name": "datadome"}
+        records = returned_records([auth, security])
+        self.assertEqual(records[1]["domain"], "www.vinted.co.uk")
+        self.assertFalse(records[1]["domain_specified"])
+        self.assertTrue(records[1]["secure"])
+
     def test_ancillary_cookie_is_narrowed_to_https_auth_must_already_be_secure(self):
         auth = {"name": "access_token_web", "value": "offline-cookie", "domain": "www.vinted.co.uk",
                 "path": "/", "secure": True, "expires": -1}

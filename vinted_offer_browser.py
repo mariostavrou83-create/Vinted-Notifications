@@ -6,13 +6,17 @@ import time
 import requests
 
 logger = logging.getLogger(__name__)
-NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token"}
+NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token", "datadome"}
 DOMAINS = {".vinted.co.uk", "vinted.co.uk", "www.vinted.co.uk", ".www.vinted.co.uk", "api.vinted.co.uk"}
 BASE = "http://msj-offer-browser.railway.internal:8080"
 
 
 class WorkerUnavailable(Exception):
     """No inquiry was submitted because the private worker was not ready."""
+
+
+class VintedRefused(Exception):
+    pass
 
 
 def await_worker(session):
@@ -46,6 +50,8 @@ def call(path, payload=None):
                                 timeout=(5, 100), allow_redirects=False)
         if response.status_code != 200 or len(response.content) > 65536:
             logger.info("Private inquiry worker response: http=%s", response.status_code)
+            if response.status_code == 403 and len(response.content) < 1024 and response.json().get("error") == "vinted_refused":
+                raise VintedRefused()
             raise ValueError("Private browser did not confirm the action")
         return response.json()
 
@@ -102,6 +108,8 @@ def create(client, job):
             raise ValueError("Conversation not confirmed")
     except WorkerUnavailable:
         raise BuyerError("The private browser is waking up", 503, reason="network") from None
+    except VintedRefused:
+        raise BuyerError("Vinted refused the cloud browser", 403, reason="forbidden") from None
     except Exception as exc:
         logger.info("Vinted native inquiry was not confirmed: queue_id=%s error_type=%s", job["id"], type(exc).__name__)
         raise BuyerError("The native Vinted conversation needs checking", reason="browser_unconfirmed") from None

@@ -17,8 +17,27 @@ from urllib.parse import urlsplit
 
 ID = re.compile(r"[1-9][0-9]{0,23}\Z")
 CHAT = re.compile(r"/inbox/([0-9]{1,24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z")
-COOKIE_NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token"}
+COOKIE_NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token", "datadome"}
 LOCK = threading.Lock()
+
+
+class VintedRefused(Exception):
+    pass
+
+
+def request_allowed(request, job):
+    # Binary analytics requests must be denied without decoding their body.
+    p = urlsplit(request.url)
+    body = None
+    if request.method == "POST":
+        if (p.hostname, p.path) not in (("api.vinted.co.uk", "/messaging/main/inquiries"),
+                                       ("www.vinted.co.uk", "/web/api/auth/refresh")):
+            return False
+        try:
+            body = request.post_data
+        except UnicodeDecodeError:
+            return False
+    return allowed_request(request.url, request.method, body, job)
 
 
 def validate(data):
@@ -97,6 +116,7 @@ def inquiry(data):
                   + " insecure=" + str(sum(c.get("secure") is not True for c in data["cookies"] if isinstance(c, dict))), flush=True)
         raise
     print("Native inquiry stage: validated", flush=True)
+    print("Native inquiry existing security cookie: present=" + str(any(c["name"] == "datadome" for c in cookies)), flush=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             headless=True, chromium_sandbox=False, proxy=proxy, timeout=30000,
@@ -111,7 +131,7 @@ def inquiry(data):
             def route(request_route):
                 nonlocal writes
                 r = request_route.request
-                if not allowed_request(r.url, r.method, r.post_data, data):
+                if not request_allowed(r, data):
                     request_route.abort()
                     return
                 if r.method == "POST" and urlsplit(r.url).path == "/messaging/main/inquiries":
@@ -127,6 +147,8 @@ def inquiry(data):
             page.set_default_timeout(5000)
             response = page.goto("https://www.vinted.co.uk/inbox/want_it?receiver_id=" + data["recipient_id"] + "&item_id=" + data["item_id"], wait_until="domcontentloaded", timeout=20000)
             print("Native inquiry stage: page_loaded http=" + str(response.status if response else 0), flush=True)
+            if response and response.status == 403:
+                raise VintedRefused()
             page.wait_for_url(re.compile(r"https://www\.vinted\.co\.uk/inbox/(?:[0-9]{1,24}|[0-9a-f-]{36})$"), timeout=25000)
             match = CHAT.fullmatch(urlsplit(page.url).path)
             print("Native inquiry stage: conversation_loaded", flush=True)
@@ -210,6 +232,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.reply(200, inquiry(data))
             print("Native inquiry completed; no offer or message submitted", flush=True)
+        except VintedRefused:
+            print("Native inquiry refused by Vinted: http=403; no offer submitted", flush=True)
+            self.reply(403, {"error": "vinted_refused"})
         except Exception as exc:
             # Includes login/challenge/timeout: no retries or hidden fallbacks.
             print("Native inquiry stopped; no offer or message submitted; error_type=" + type(exc).__name__, flush=True)
