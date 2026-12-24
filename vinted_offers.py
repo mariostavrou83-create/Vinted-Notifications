@@ -27,6 +27,7 @@ from vinted_offer_inquiries import checked_inquiry, conversation_id
 logger = logging.getLogger(__name__)
 SEND_GAP = 180
 LIKE_DELAY = 300
+CHAT_SETUP_MARGIN = 30
 SCAN_GAP = 60
 PAGE_GAP = 5
 PAGE_SIZE = 20
@@ -1239,6 +1240,46 @@ def _read_cooldown(now):
             )
 
 
+def _initialise_live_priority(config, now):
+    """Separate the existing backlog once, without moving the boundary on restarts."""
+    key = "offer_new_like_priority_v2"
+    if config["mode"] not in SEND_MODES:
+        return config
+    with closing(connection()) as conn, conn:
+        if conn.execute("SELECT 1 FROM parameters WHERE key=?", (key,)).fetchone():
+            return config
+        conn.execute("BEGIN IMMEDIATE")
+        current = dict(conn.execute("SELECT * FROM vinted_offer_settings WHERE id=1").fetchone())
+        if (current["revision"] != config["revision"] or current["mode"] != config["mode"]
+                or current["account_id"] != config["account_id"]):
+            return current
+        if not conn.execute("INSERT OR IGNORE INTO parameters(key,value) VALUES (?,?)",
+                            (key, str(now))).rowcount:
+            return current
+        # Include likes still maturing or just due during deployment. Likes
+        # arriving after this fixed boundary stay ahead even across a restart.
+        cutoff = max(current["priority_since"] or 0, now - 2 * LIKE_DELAY)
+        conn.execute("UPDATE vinted_offer_settings SET priority_since=? WHERE id=1", (cutoff,))
+        current["priority_since"] = cutoff
+        return current
+
+
+def _reserved_slot(conn, config, now, margin):
+    """Return the earliest new-like deadline that a backlog send would block."""
+    latest_send = now + SEND_GAP + margin
+    return conn.execute(
+        """SELECT MIN(MAX(liked_at+?,lease_until)) FROM vinted_offer_jobs j WHERE account_id=?
+        AND status IN ('queued','ready') AND liked_at>=? AND liked_at<=?
+        AND lease_until<=? AND (? != 'inbox' OR conversation_id IS NOT NULL)
+        AND offer_id IS NULL AND sent_at IS NULL AND reason NOT IN ('shape','restricted')
+        AND NOT EXISTS (SELECT 1 FROM vinted_offer_events e WHERE e.job_id=j.id
+            AND e.action IN ('availability_recheck','inquiry_recheck','sending',
+                             'uncertain','sent','opened_on_vinted'))""",
+        (LIKE_DELAY, config["account_id"], max(config["priority_since"] or now, history_cutoff(config, now)),
+         latest_send - LIKE_DELAY, latest_send, config["mode"]),
+    ).fetchone()[0]
+
+
 class OfferWorker:
     def __init__(self, *, client_factory=None, clock=None, item_reader=None):
         self.client_factory = client_factory or (
@@ -1431,9 +1472,9 @@ class OfferWorker:
                 "AND offer_id IS NULL AND sent_at IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM vinted_offer_events e WHERE e.job_id=vinted_offer_jobs.id "
                 "AND e.action IN ('sending','uncertain','sent','opened_on_vinted')) "
-                "ORDER BY CASE WHEN conversation_id IS NULL AND (item_id=? OR recipient_id=?) THEN 1 ELSE 0 END, "
-                "CASE WHEN liked_at>=? AND NOT availability_recovered "
-                "THEN 0 ELSE 1 END,CASE WHEN reason='browser_retry' THEN 0 ELSE 1 END,liked_at,id LIMIT 1",
+                "ORDER BY CASE WHEN liked_at>=? AND NOT availability_recovered THEN 0 ELSE 1 END, "
+                "CASE WHEN conversation_id IS NULL AND (item_id=? OR recipient_id=?) THEN 1 ELSE 0 END, "
+                "CASE WHEN reason='browser_retry' THEN 0 ELSE 1 END,liked_at,id LIMIT 1",
                 (
                     fresh["account_id"],
                     *statuses,
@@ -1441,41 +1482,24 @@ class OfferWorker:
                     now - LIKE_DELAY if fresh["mode"] in SEND_MODES else now + 60,
                     now,
                     fresh["mode"],
+                    fresh["priority_since"] if fresh["priority_since"] is not None else now,
                     failed["item_id"] if failed else None,
                     failed["recipient_id"] if failed else None,
-                    (
-                        fresh["priority_since"]
-                        if fresh["priority_since"] is not None
-                        else now
-                    ),
                 ),
             ).fetchone()
             if not row:
                 return None
-            if fresh["mode"] in SEND_MODES and (row["availability_recovered"] or row["liked_at"] < (
+            backlog = bool(row["availability_recovered"] or row["liked_at"] < (
                 fresh["priority_since"] or now
-            )):
-                # Keep the next send slot free for a new like due within the
-                # global spacing, instead of letting the history delay it.
-                upcoming = conn.execute(
-                    """SELECT MIN(liked_at) FROM vinted_offer_jobs WHERE account_id=?
-                    AND status IN ('queued','ready') AND liked_at>=?
-                    AND liked_at>? AND liked_at<? AND (? != 'inbox' OR conversation_id IS NOT NULL)""",
-                    (
-                        fresh["account_id"],
-                        fresh["priority_since"] or now,
-                        now - LIKE_DELAY,
-                        now + SEND_GAP - LIKE_DELAY,
-                        fresh["mode"],
-                    ),
-                ).fetchone()[0]
-                if upcoming is not None:
-                    return None
+            ))
+            if (fresh["mode"] in SEND_MODES and backlog
+                    and _reserved_slot(conn, fresh, now, CHAT_SETUP_MARGIN) is not None):
+                return None
             conn.execute(
                 "UPDATE vinted_offer_jobs SET status='checking',lease_until=? WHERE id=?",
                 (now + LEASE_SECONDS, row["id"]),
             )
-            return dict(row)
+            return dict(row, backlog=backlog)
 
     def process(self, client, config, job):
         sending = False
@@ -1557,7 +1581,10 @@ class OfferWorker:
                         (job["id"],),
                     )
                     return
-                if current["next_send"] > now:
+                # A slow chat lookup may have used up the available gap.
+                # Keep the validated conversation for a later recheck.
+                if (current["next_send"] > now or
+                        (job.get("backlog") and _reserved_slot(conn, current, now, 5) is not None)):
                     conn.execute(
                         "UPDATE vinted_offer_jobs SET status='queued',lease_until=0 WHERE id=?",
                         (job["id"],),
@@ -1606,7 +1633,9 @@ class OfferWorker:
                     "UPDATE vinted_offer_settings SET last_sent=?,next_send=MAX(next_send,?) WHERE id=1",
                     (now, now + SEND_GAP),
                 )
-            logger.info("Vinted offers: sent queue_id=%s item_id=%s", job["id"], job["item_id"])
+            logger.info("Vinted offers: sent queue_id=%s item_id=%s group=%s age_s=%d",
+                        job["id"], job["item_id"], "backlog" if job.get("backlog") else "new",
+                        now - job["liked_at"])
         except InventoryPending:
             _finish(job["id"], "queued", "inventory")
         except OfferCheck as exc:
@@ -1678,16 +1707,28 @@ class OfferWorker:
         now = self.clock()
         _recover(now)
         config = state()
+        if self.recent_key != (config["account_id"], config["revision"]):
+            config = _initialise_live_priority(config, now)
         if now >= self.queue_log_after:
             with closing(connection()) as conn:
                 counts = dict(conn.execute(
                     "SELECT status,COUNT(*) FROM vinted_offer_jobs WHERE account_id=? GROUP BY status",
                     (config["account_id"],),
                 ))
-            logger.info("Vinted offers queue: mode=%s history=%s waiting=%s sent=%s uncertain=%s page=%s",
+                fresh_waiting, fresh_due = conn.execute(
+                    """SELECT COUNT(*),COUNT(CASE WHEN liked_at<=? THEN 1 END)
+                    FROM vinted_offer_jobs j WHERE account_id=? AND liked_at>=?
+                    AND status IN ('queued','ready','checking')
+                    AND NOT EXISTS (SELECT 1 FROM vinted_offer_events e WHERE e.job_id=j.id
+                        AND e.action IN ('availability_recheck','inquiry_recheck'))""",
+                    (now - LIKE_DELAY, config["account_id"], config["priority_since"] or now),
+                ).fetchone()
+            logger.info("Vinted offers queue: mode=%s history=%s waiting=%s sent=%s uncertain=%s page=%s "
+                        "new_waiting=%s new_due=%s",
                         config["mode"], config["history"],
                         sum(counts.get(s, 0) for s in ("queued", "ready", "checking")),
-                        counts.get("sent", 0), counts.get("uncertain", 0), config["scan_page"])
+                        counts.get("sent", 0), counts.get("uncertain", 0), config["scan_page"],
+                        fresh_waiting, fresh_due)
             self.queue_log_after = now + 180
         if config["mode"] == "paused" or retry_deadline(config) > now:
             return
@@ -1723,14 +1764,15 @@ class OfferWorker:
                     now,
                 ),
             ).fetchone()
-        if (
-            not needs_scan
-            and not needs_recent
-            and not needs_inbox
-            and not needs_coverage
-            and (not pending or config["next_send"] > now)
-        ):
-            return
+            if not (needs_scan or needs_recent or needs_inbox or needs_coverage):
+                if not pending or config["next_send"] > now:
+                    return
+                # Waiting for a protected slot needs no Vinted session or
+                # repeated identity requests. Keep normal scan ticks running.
+                if config["mode"] in SEND_MODES:
+                    reserved = _reserved_slot(conn, config, now, CHAT_SETUP_MARGIN)
+                    if reserved is not None and reserved > now:
+                        return
         client = None
         try:
             with buyer.exclusive():
