@@ -5,6 +5,7 @@ RUN pip install --no-cache-dir playwright==1.63.0 \
  && apt-get update && apt-get install -y --no-install-recommends xvfb xauth \
  && useradd --create-home --uid 10001 browser \
  && mkdir -p /opt/browser-runtime \
+ && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix \
  && cp -a /root/.cache/ms-playwright/. /opt/browser-runtime/ \
  && chmod -R a+rX /opt/browser-runtime \
  && rm -rf /var/lib/apt/lists/* /root/.cache

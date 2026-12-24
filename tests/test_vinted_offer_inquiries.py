@@ -24,6 +24,17 @@ def inquiry():
 
 
 class InquiryTests(DatabaseFixture, unittest.TestCase):
+    def test_inbox_gateway_allows_read_only(self):
+        client = buyer.Client()
+        self.addCleanup(client.session.close)
+        with patch.object(client.session, "request", return_value=response(data={"conversations": []})) as request:
+            client.request("GET", "/messaging/main/inbox")
+            self.assertEqual(request.call_args.args[1], "https://api.vinted.co.uk/messaging/main/inbox")
+            for method in ("POST", "PUT", "DELETE"):
+                with self.assertRaises(buyer.BuyerError):
+                    client.request(method, "/messaging/main/inbox")
+            self.assertEqual(request.call_count, 1)
+
     def test_error_diagnostics_keep_only_protocol_words(self):
         self.assertEqual(failure_evidence({"code": "ReceiverBlocked", "message": "The receiver is blocked"}),
                          {"code": "receiver blocked", "message": "the receiver is blocked"})

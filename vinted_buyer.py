@@ -1722,7 +1722,7 @@ class Client:
         notifications_gateway = path == NOTIFICATIONS_PATH
         orders_gateway = path == ORDER_LIST_PATH
         inquiry_gateway = path == "/messaging/main/inquiries"
-        messaging_gateway = inquiry_gateway or bool(re.fullmatch(
+        messaging_gateway = inquiry_gateway or path == "/messaging/main/inbox" or bool(re.fullmatch(
             r"/messaging/main/conversations/(?:[0-9]{1,24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/replies)?",
             path,
         ))

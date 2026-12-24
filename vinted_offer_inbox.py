@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 def probe_once():
-    marker = "offer_inbox_read_probe_v1"
+    marker = "offer_inbox_read_probe_v2"
     with closing(connection()) as conn, conn:
         if conn.execute("SELECT 1 FROM parameters WHERE key=?", (marker,)).fetchone():
             return
