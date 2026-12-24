@@ -43,7 +43,7 @@ def call(path, payload=None):
         await_worker(session)
         response = session.post(BASE + path, json=payload,
                                 headers={"Authorization": "Bearer " + token},
-                                timeout=(5, 60), allow_redirects=False)
+                                timeout=(5, 100), allow_redirects=False)
         if response.status_code != 200 or len(response.content) > 65536:
             logger.info("Private inquiry worker response: http=%s", response.status_code)
             raise ValueError("Private browser did not confirm the action")

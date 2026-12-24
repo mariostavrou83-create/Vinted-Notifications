@@ -99,7 +99,7 @@ def inquiry(data):
     print("Native inquiry stage: validated", flush=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
-            headless=True, chromium_sandbox=False, proxy=proxy, timeout=15000,
+            headless=True, chromium_sandbox=False, proxy=proxy, timeout=30000,
             env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
                  "HOME": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
         )
@@ -213,6 +213,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             # Includes login/challenge/timeout: no retries or hidden fallbacks.
             print("Native inquiry stopped; no offer or message submitted; error_type=" + type(exc).__name__, flush=True)
+            detail = str(exc).lower()
+            print("Native inquiry failure flags: " + ",".join(label + "=" + str(term in detail)
+                  for label, term in (("launch", "browser_type.launch"), ("navigation", "page.goto"),
+                    ("conversation_wait", "wait_for_url"), ("proxy", "err_proxy"),
+                    ("tunnel", "err_tunnel"), ("closed", "has been closed"),
+                    ("sandbox", "no usable sandbox"), ("memory", "out of memory"))), flush=True)
             self.reply(422, {"error": "browser_action_not_confirmed"})
         finally:
             LOCK.release()
