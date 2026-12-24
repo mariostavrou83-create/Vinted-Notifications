@@ -65,7 +65,8 @@ class InquiryTests(DatabaseFixture, unittest.TestCase):
     def test_gateway_scopes_consistency_token_to_one_matching_read(self):
         client = buyer.Client()
         self.addCleanup(client.session.close)
-        client.session.headers["X-CSRF-Token"] = "offline-legacy-www-token"
+        client.csrf = "offline-legacy-www-token"
+        client.headers()
         path = "/messaging/main/conversations/" + CID
         created = {"conversation_id": CID, "read_after_write_token": "offline-consistency-token"}
         with patch.object(client.session, "request", return_value=response(data=created)) as request:
