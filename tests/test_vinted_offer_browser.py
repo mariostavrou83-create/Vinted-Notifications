@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch, Mock
-from offer_browser_service.server import allowed_request, request_allowed, validate
+from offer_browser_service.server import allowed_request, request_allowed, validate, open_page, VintedRefused
 from vinted_offer_browser import returned_records, call, WorkerUnavailable
 import requests
 
@@ -8,6 +8,17 @@ JOB = {"item_id": "1001", "recipient_id": "222", "account_id": "111"}
 
 
 class NativeBrowserBoundaryTests(unittest.TestCase):
+    def test_refused_navigation_stops_without_retry_or_sensitive_logging(self):
+        page = Mock()
+        response = page.goto.return_value
+        response.status = 403
+        response.text.return_value = "datadome captcha-delivery.com private-challenge-value"
+        with patch("builtins.print") as output:
+            with self.assertRaises(VintedRefused):
+                open_page(page, "https://www.vinted.co.uk/", "homepage")
+        page.goto.assert_called_once()
+        self.assertNotIn("private-challenge-value", str(output.call_args_list))
+
     def test_binary_requests_are_denied_without_decoding(self):
         class BinaryRequest:
             method = "POST"

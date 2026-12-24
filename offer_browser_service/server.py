@@ -25,6 +25,25 @@ class VintedRefused(Exception):
     pass
 
 
+def open_page(page, url, stage):
+    response = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+    status = response.status if response else 0
+    print("Native inquiry page: stage=" + stage + " http=" + str(status), flush=True)
+    if status == 403:
+        # Diagnose the refusal using fixed booleans only. Never log page text,
+        # challenge parameters, headers, cookies or authentication material.
+        body = response.text().lower()
+        print("Native inquiry refusal type: " + ",".join(label + "=" + str(marker in body)
+              for label, marker in (("browser_check", "captcha-delivery.com"),
+                                    ("datadome", "datadome"),
+                                    ("cloudflare", "cloudflare"),
+                                    ("access_denied", "access denied"))), flush=True)
+        raise VintedRefused()
+    if status >= 400:
+        raise ValueError("page_unavailable")
+    return response
+
+
 def request_allowed(request, job):
     # Binary analytics requests must be denied without decoding their body.
     p = urlsplit(request.url)
@@ -145,10 +164,10 @@ def inquiry(data):
             page = context.new_page()
             context.on("page", lambda opened: opened.close() if opened is not page else None)
             page.set_default_timeout(5000)
-            response = page.goto("https://www.vinted.co.uk/inbox/want_it?receiver_id=" + data["recipient_id"] + "&item_id=" + data["item_id"], wait_until="domcontentloaded", timeout=20000)
-            print("Native inquiry stage: page_loaded http=" + str(response.status if response else 0), flush=True)
-            if response and response.status == 403:
-                raise VintedRefused()
+            # Use the site's normal entry page before opening the conversation,
+            # allowing its ordinary first-party session initialization to run.
+            open_page(page, "https://www.vinted.co.uk/", "homepage")
+            open_page(page, "https://www.vinted.co.uk/inbox/want_it?receiver_id=" + data["recipient_id"] + "&item_id=" + data["item_id"], "conversation")
             page.wait_for_url(re.compile(r"https://www\.vinted\.co\.uk/inbox/(?:[0-9]{1,24}|[0-9a-f-]{36})$"), timeout=25000)
             match = CHAT.fullmatch(urlsplit(page.url).path)
             print("Native inquiry stage: conversation_loaded", flush=True)
