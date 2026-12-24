@@ -10,6 +10,43 @@ from vinted_accounts import seller_table
 
 logger = logging.getLogger(__name__)
 
+# Only protocol/business words may leave an error response. Names, messages,
+# URLs, cookies and arbitrary identifiers are never included in diagnostics.
+_ERROR_WORDS = frozenset("""
+access account action active actor already allowed anonymous are as at banned be
+because been belong belongs blocked bot buyer by can cannot cant challenge chat
+check closed code conflict connected consent conversation conversations could
+country create created creating creation csrf current deleted denied disabled do
+does eligible enabled error exceeded expired failed failure favourite favorite
+feature forbidden from have has in inactive inquiry inquiries invalid is item
+items limit limited locked login marketplace member message messages messaging
+missing must no not of on only operation own owner ownership paid participant
+participants payment permission private profile purchase rate read receiver
+recipient rejected request required restricted restriction role same security
+seller sender sending sent session should some state status suspended that the
+their them this to token transaction unauthorized unavailable unsupported user
+users valid verification verified was with without you your yourself
+""".split())
+
+
+def failure_evidence(payload):
+    def words(value):
+        if not isinstance(value, str):
+            return "missing"
+        # Split enum labels and CamelCase without emitting unrecognised text.
+        value = re.sub(r"([a-z])([A-Z])", r"\1 \2", value[:1024]).lower()
+        return " ".join(word if word in _ERROR_WORDS else "?"
+                        for word in re.findall(r"[a-z]+", value)[:60]) or "empty"
+    if not isinstance(payload, dict):
+        return {"code": "missing", "message": "missing"}
+    return {key: words(payload.get(key)) for key in ("code", "message")}
+
+
+def log_failure(payload, status):
+    detail = failure_evidence(payload)
+    logger.info("Vinted inquiry refusal: http=%s code_words=%s message_words=%s",
+                status, detail["code"], detail["message"])
+
 
 def conversation_id(value):
     if isinstance(value, bool) or not isinstance(value, (str, int)):

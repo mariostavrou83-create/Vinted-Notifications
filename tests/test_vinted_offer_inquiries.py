@@ -10,7 +10,7 @@ import vinted_buyer as buyer
 import vinted_offers as offers
 from test_vinted_network import response
 from test_search_controls import DatabaseFixture
-from vinted_offer_inquiries import checked_inquiry, conversation_id, recover_obsolete_inquiries_once
+from vinted_offer_inquiries import checked_inquiry, conversation_id, recover_obsolete_inquiries_once, failure_evidence
 
 CID = "01a1a36a-3a23-7d6b-902b-bc85860d0ebf"
 JOB = {"recipient_id": "222", "item_id": "1001", "account_id": "111"}
@@ -24,6 +24,13 @@ def inquiry():
 
 
 class InquiryTests(DatabaseFixture, unittest.TestCase):
+    def test_error_diagnostics_keep_only_protocol_words(self):
+        self.assertEqual(failure_evidence({"code": "ReceiverBlocked", "message": "The receiver is blocked"}),
+                         {"code": "receiver blocked", "message": "the receiver is blocked"})
+        rendered = str(failure_evidence({"code": "PRIVATE_SECRETVALUE", "message": "mario@example.com secretcredential123", "access_token": "private-token"}))
+        for secret in ("secretvalue", "mario", "example", "secretcredential", "123", "private-token"):
+            self.assertNotIn(secret, rendered)
+
     def test_uuid_inquiry_binds_recipient_and_item(self):
         self.assertEqual(checked_inquiry(inquiry(), CID, JOB), (CID, "8001"))
         for value in (True, None, "../inquiries", "7001/replies", CID + "?x=1"):

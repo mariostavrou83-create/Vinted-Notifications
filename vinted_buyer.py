@@ -2041,6 +2041,9 @@ class Client:
                         ),
                     )
         except BuyerError as error:
+            if inquiry_gateway:
+                from vinted_offer_inquiries import log_failure
+                log_failure(data, error.status)
             # Roll back the entire rejected response before adding a solved
             # security cookie. A payment response never authorizes a replay.
             if error.status == 403 or error.reason == "security_challenge":

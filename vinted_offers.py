@@ -1498,6 +1498,8 @@ class OfferWorker:
                             job["id"], job["item_id"], reason, stage)
             else:
                 _finish(job["id"], "queued", reason)
+                logger.info("Vinted offers request refused: queue_id=%s item_id=%s reason=%s stage=%s http=%s",
+                            job["id"], job["item_id"], reason, stage, exc.status)
                 if reason == "cooldown":
                     _read_cooldown(self.clock())
                 else:
