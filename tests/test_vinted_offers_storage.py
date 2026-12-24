@@ -70,7 +70,7 @@ class OfferStorageTests(unittest.TestCase):
 
     def test_storage_lock_before_send_reservation_does_not_post_and_checking_recovers(self):
         def lock_after_checked_conversation(method, path, body):
-            if method == "GET" and path == "/api/v2/conversations/7001":
+            if method == "GET" and path == "/messaging/main/conversations/7001":
                 self.hold_lock()
 
         self.fixture.client.fail = lock_after_checked_conversation

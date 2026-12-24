@@ -22,6 +22,7 @@ import vinted_seller as buyer
 from search_settings import connection
 from vinted_accounts import seller_table as account_table, seller_verified_after
 from vinted_buyer_priority import yield_to_purchase
+from vinted_offer_inquiries import checked_inquiry, conversation_id
 
 logger = logging.getLogger(__name__)
 SEND_GAP = 180
@@ -1294,7 +1295,7 @@ class OfferWorker:
             )
             row = conn.execute(
                 "SELECT *,EXISTS(SELECT 1 FROM vinted_offer_events e "
-                "WHERE e.job_id=vinted_offer_jobs.id AND e.action='availability_recheck') "
+                "WHERE e.job_id=vinted_offer_jobs.id AND e.action IN ('availability_recheck','inquiry_recheck')) "
                 "AS availability_recovered FROM vinted_offer_jobs WHERE account_id=? AND status IN ("
                 + ",".join("?" for _ in statuses)
                 + ") AND liked_at>=? AND liked_at<=? AND lease_until<=? "
@@ -1351,25 +1352,17 @@ class OfferWorker:
                 _finish(job["id"], "ready", checked_at=self.clock(), **info)
                 return
             stage = "conversation"
-            conv_id = identifier(job.get("conversation_id"))
+            conv_id = conversation_id(job.get("conversation_id"))
             if not conv_id:
                 data = client.request(
                     "POST",
-                    "/api/v2/conversations",
+                    "/messaging/main/inquiries",
                     {
-                        "initiator": "seller_enters_notification",
-                        "item_id": int(job["item_id"]),
-                        "opposite_user_id": int(job["recipient_id"]),
+                        "item_ids": [job["item_id"]],
+                        "receiver_id": job["recipient_id"],
                     },
                 )
-                conversation = (
-                    data.get("conversation") if isinstance(data, dict) else None
-                )
-                conv_id = (
-                    identifier(conversation.get("id"))
-                    if isinstance(conversation, dict)
-                    else None
-                )
+                conv_id = conversation_id(data.get("conversation_id")) if isinstance(data, dict) else None
                 if not conv_id:
                     raise OfferCheck("shape", pause=True)
                 with closing(connection()) as conn, conn:
@@ -1378,8 +1371,8 @@ class OfferWorker:
                         (conv_id, job["id"]),
                     )
             yield_to_purchase()
-            conv_id, transaction_id = checked_conversation(
-                client.request("GET", f"/api/v2/conversations/{conv_id}"), job
+            conv_id, transaction_id = checked_inquiry(
+                client.request("GET", f"/messaging/main/conversations/{conv_id}"), conv_id, job
             )
             yield_to_purchase()
             with closing(connection()) as conn, conn:
@@ -1626,6 +1619,7 @@ def run():
     """A small dedicated worker; no sleeping or offer work in the fast poller."""
     from vinted_offer_audit import log_on_start
     from vinted_offer_listing_recovery import recheck_price_reads_once, run_once
+    from vinted_offer_inquiries import recover_obsolete_inquiries_once
 
     try:
         recovery = run_once()
@@ -1634,6 +1628,9 @@ def run():
         rechecks = recheck_price_reads_once()
         if rechecks:
             logger.info("Vinted offers repaired listing reads: requeued=%s", rechecks)
+        inquiry_rechecks = recover_obsolete_inquiries_once()
+        if inquiry_rechecks:
+            logger.info("Vinted offers repaired conversation reads: requeued=%s", inquiry_rechecks)
     except Exception as exc:
         logger.warning("Vinted offers listing recovery unavailable: %s", type(exc).__name__)
     log_on_start()

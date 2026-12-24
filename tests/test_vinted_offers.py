@@ -74,9 +74,17 @@ class FakeClient:
                     },
                 )
             }
-        if path == "/api/v2/conversations":
-            self.item_id, self.recipient_id = body["item_id"], body["opposite_user_id"]
-            return {"conversation": {"id": 7001}}
+        if path == "/messaging/main/inquiries":
+            self.item_id, self.recipient_id = body["item_ids"][0], body["receiver_id"]
+            return {"conversation_id": "7001", "transaction_id": "8001"}
+        if path == "/messaging/main/conversations/7001":
+            return {
+                "id": "7001", "conversation_type": "inquiry", "allow_reply": True,
+                "data": {"transaction_id": "8001", "current_user_side": "seller",
+                         "items": [{"inventory_item_id": str(self.item_id), "is_deleted": False}]},
+                "opposite_users": [{"data": self.conversation_changes.get("opposite_user", {"id": self.recipient_id})}],
+                "messages": [{"message_type": "transaction", "data": message} for message in self.messages],
+            }
         if path == "/api/v2/conversations/7001":
             result = {
                 "id": 7001,
@@ -667,7 +675,7 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
         self.worker.tick()
         self.assertEqual(self.jobs()[0]["status"], "sent")
         self.assertEqual(
-            sum(path == "/api/v2/conversations" for _, path, _ in self.client.calls), 1
+            sum(path == "/messaging/main/inquiries" for _, path, _ in self.client.calls), 1
         )
         self.assertFalse(offers.recheck(job_id))
         self.assertEqual(len(self.client.writes()), 1)
@@ -714,7 +722,7 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
         self.add()
 
         def pause_in_read(method, path, body):
-            if path == "/api/v2/conversations/7001":
+            if path == "/messaging/main/conversations/7001":
                 offers.pause("")
 
         self.client.fail = pause_in_read
@@ -783,7 +791,7 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
         self.add()
 
         def unavailable(method, path, body):
-            if path == "/api/v2/conversations/7001":
+            if path == "/messaging/main/conversations/7001":
                 raise buyer.BuyerError("unavailable", 502)
 
         self.client.fail = unavailable

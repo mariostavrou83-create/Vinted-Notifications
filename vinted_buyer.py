@@ -1721,8 +1721,9 @@ class Client:
         checkpoint()
         notifications_gateway = path == NOTIFICATIONS_PATH
         orders_gateway = path == ORDER_LIST_PATH
-        messaging_gateway = bool(re.fullmatch(
-            r"/messaging/main/conversations/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:/replies)?",
+        inquiry_gateway = path == "/messaging/main/inquiries"
+        messaging_gateway = inquiry_gateway or bool(re.fullmatch(
+            r"/messaging/main/conversations/(?:[0-9]{1,24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/replies)?",
             path,
         ))
         pickup_gateway = bool(
@@ -1762,7 +1763,14 @@ class Client:
             }
         elif messaging_gateway:
             gateway_name = "messages"
-            valid_read = method == "GET" and not path.endswith("/replies") and body is None
+            valid_read = method == "GET" and not inquiry_gateway and not path.endswith("/replies") and body is None
+            valid_inquiry = (
+                inquiry_gateway and method == "POST" and isinstance(body, dict)
+                and set(body) == {"item_ids", "receiver_id"}
+                and isinstance(body["item_ids"], list) and len(body["item_ids"]) == 1
+                and all(isinstance(value, str) and re.fullmatch(r"[0-9]{1,24}", value)
+                        for value in [*body["item_ids"], body["receiver_id"]])
+            )
             valid_reply = (
                 method == "POST" and path.endswith("/replies")
                 and isinstance(body, dict)
@@ -1771,9 +1779,13 @@ class Client:
                 and body["is_personal_data_sharing_check_skipped"] is False
                 and body["photo_temp_uuids"] is None
             )
-            if params is not None or allow_challenge or not (valid_read or valid_reply):
+            if params is not None or allow_challenge or not (valid_read or valid_reply or valid_inquiry):
                 raise BuyerError("Vinted conversation request could not be verified.")
             extra = {"headers": {"Platform": "web", "X-Next-App": "marketplace-web", "Sec-Fetch-Site": "same-site"}}
+            pending = getattr(self, "_inquiry_read_token", None)
+            if valid_read and pending and path == pending[0]:
+                extra["headers"]["Read-After-Write-Token"] = pending[1]
+                self._inquiry_read_token = None
         elif pickup_gateway:
             gateway_name = "pickup"
             if (
@@ -2050,6 +2062,13 @@ class Client:
             record_auth("renewed", "renewal", response.status_code)
         if stage == "identity":
             self._last_identity_http_status = response.status_code
+        if inquiry_gateway and isinstance(data, dict):
+            token, conversation_id = data.get("read_after_write_token"), data.get("conversation_id")
+            if (isinstance(token, str) and 0 < len(token) <= 8192
+                    and all(32 <= ord(char) < 127 for char in token)
+                    and isinstance(conversation_id, str)
+                    and re.fullmatch(r"(?:[0-9]{1,24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", conversation_id)):
+                self._inquiry_read_token = ("/messaging/main/conversations/" + conversation_id, token)
         self.persist_session()
         return data
 
