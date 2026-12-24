@@ -1,12 +1,40 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from offer_browser_service.server import allowed_request, validate
-from vinted_offer_browser import returned_records
+from vinted_offer_browser import returned_records, call, WorkerUnavailable
+import requests
 
 JOB = {"item_id": "1001", "recipient_id": "222", "account_id": "111"}
 
 
 class NativeBrowserBoundaryTests(unittest.TestCase):
+    @patch("vinted_offer_browser.time.sleep")
+    @patch.dict("os.environ", {"MSJ_BROWSER_TOKEN": "x" * 40})
+    def test_waking_worker_retries_health_but_never_inquiry(self, sleep):
+        session = Mock()
+        ready = Mock(status_code=200)
+        ready.json.return_value = {"ready": True}
+        session.get.side_effect = [requests.ConnectionError(), ready]
+        session.post.side_effect = requests.ReadTimeout()
+        with patch("vinted_offer_browser.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            with self.assertRaises(requests.ReadTimeout):
+                call("/inquiry", JOB)
+        self.assertEqual(session.get.call_count, 2)
+        self.assertEqual(session.post.call_count, 1)
+
+    @patch("vinted_offer_browser.time.sleep")
+    @patch.dict("os.environ", {"MSJ_BROWSER_TOKEN": "x" * 40})
+    def test_unavailable_worker_does_not_receive_inquiry(self, sleep):
+        session = Mock()
+        session.get.side_effect = requests.ConnectionError()
+        with patch("vinted_offer_browser.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            with self.assertRaises(WorkerUnavailable):
+                call("/inquiry", JOB)
+        self.assertEqual(session.get.call_count, 3)
+        session.post.assert_not_called()
+
     def test_only_selected_inquiry_or_normal_refresh_can_write(self):
         body = '{"item_ids":["1001"],"receiver_id":"222"}'
         self.assertTrue(allowed_request("https://api.vinted.co.uk/messaging/main/inquiries", "POST", body, JOB))

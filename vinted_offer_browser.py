@@ -2,12 +2,32 @@
 import logging
 import math
 import os
+import time
 import requests
 
 logger = logging.getLogger(__name__)
 NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token"}
 DOMAINS = {".vinted.co.uk", "vinted.co.uk", "www.vinted.co.uk", ".www.vinted.co.uk", "api.vinted.co.uk"}
 BASE = "http://msj-offer-browser.railway.internal:8080"
+
+
+class WorkerUnavailable(Exception):
+    """No inquiry was submitted because the private worker was not ready."""
+
+
+def await_worker(session):
+    # Railway may need to wake this private service. Only the read-only health
+    # request is retried; the conversation POST is submitted at most once.
+    for attempt in range(3):
+        try:
+            response = session.get(BASE + "/health", timeout=(5, 5), allow_redirects=False)
+            if response.status_code == 200 and response.json().get("ready") is True:
+                return
+        except (requests.RequestException, ValueError, AttributeError):
+            pass
+        if attempt < 2:
+            time.sleep(1)
+    raise WorkerUnavailable()
 
 
 def enabled():
@@ -20,10 +40,12 @@ def call(path, payload=None):
         raise ValueError("Private browser is not configured")
     with requests.Session() as session:
         session.trust_env = False
+        await_worker(session)
         response = session.post(BASE + path, json=payload,
                                 headers={"Authorization": "Bearer " + token},
                                 timeout=(5, 60), allow_redirects=False)
         if response.status_code != 200 or len(response.content) > 65536:
+            logger.info("Private inquiry worker response: http=%s", response.status_code)
             raise ValueError("Private browser did not confirm the action")
         return response.json()
 
@@ -76,9 +98,11 @@ def create(client, job):
         records = returned_records(result.get("cookies"))
         if not cid:
             raise ValueError("Conversation not confirmed")
-    except Exception:
-        logger.info("Vinted native inquiry was not confirmed: queue_id=%s", job["id"])
-        raise BuyerError("The native Vinted conversation needs checking", 403, reason="forbidden") from None
+    except WorkerUnavailable:
+        raise BuyerError("The private browser is waking up", 503, reason="network") from None
+    except Exception as exc:
+        logger.info("Vinted native inquiry was not confirmed: queue_id=%s error_type=%s", job["id"], type(exc).__name__)
+        raise BuyerError("The native Vinted conversation needs checking", reason="browser_unconfirmed") from None
     # Restore only scoped cookies from our own browser. The identity request
     # must still verify this same account before any rotation is saved.
     with client.accepted_response_cookies("identity"):

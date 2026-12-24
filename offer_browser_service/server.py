@@ -84,6 +84,7 @@ def allowed_request(url, method, body, job):
 def inquiry(data):
     from playwright.sync_api import sync_playwright
     cookies, proxy = validate(data)
+    print("Native inquiry stage: validated", flush=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             headless=True, chromium_sandbox=False, proxy=proxy, timeout=15000,
@@ -91,6 +92,7 @@ def inquiry(data):
                  "HOME": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
         )
         try:
+            print("Native inquiry stage: browser_started", flush=True)
             context = browser.new_context(locale="en-GB", accept_downloads=False, service_workers="block")
             context.add_cookies(cookies)
             writes = 0
@@ -111,9 +113,11 @@ def inquiry(data):
             page = context.new_page()
             context.on("page", lambda opened: opened.close() if opened is not page else None)
             page.set_default_timeout(5000)
-            page.goto("https://www.vinted.co.uk/inbox/want_it?receiver_id=" + data["recipient_id"] + "&item_id=" + data["item_id"], wait_until="domcontentloaded", timeout=20000)
+            response = page.goto("https://www.vinted.co.uk/inbox/want_it?receiver_id=" + data["recipient_id"] + "&item_id=" + data["item_id"], wait_until="domcontentloaded", timeout=20000)
+            print("Native inquiry stage: page_loaded http=" + str(response.status if response else 0), flush=True)
             page.wait_for_url(re.compile(r"https://www\.vinted\.co\.uk/inbox/(?:[0-9]{1,24}|[0-9a-f-]{36})$"), timeout=25000)
             match = CHAT.fullmatch(urlsplit(page.url).path)
+            print("Native inquiry stage: conversation_loaded", flush=True)
             if not match:
                 raise ValueError("conversation")
             main = page.get_by_role("main")
@@ -194,9 +198,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.reply(200, inquiry(data))
             print("Native inquiry completed; no offer or message submitted", flush=True)
-        except Exception:
+        except Exception as exc:
             # Includes login/challenge/timeout: no retries or hidden fallbacks.
-            print("Native inquiry stopped; no offer or message submitted", flush=True)
+            print("Native inquiry stopped; no offer or message submitted; error_type=" + type(exc).__name__, flush=True)
             self.reply(422, {"error": "browser_action_not_confirmed"})
         finally:
             LOCK.release()
