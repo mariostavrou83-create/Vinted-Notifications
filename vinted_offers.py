@@ -470,6 +470,33 @@ def cancel(job_id):
         return bool(changed)
 
 
+def open_on_vinted(job_id, *, now=None):
+    """Transfer an unattempted offer to the owner without recording a send."""
+    now = time.time() if now is None else now
+    with closing(connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        config = dict(conn.execute("SELECT * FROM vinted_offer_settings WHERE id=1").fetchone())
+        job = conn.execute("SELECT * FROM vinted_offer_jobs WHERE id=?", (job_id,)).fetchone()
+        saved = conn.execute(f"SELECT user_id FROM {account_table('vinted_buyer')} WHERE id=1").fetchone()
+        if (config["mode"] != "paused" or config["next_send"] > now or not job
+                or job["account_id"] != config["account_id"]
+                or not saved or str(saved[0]) != job["account_id"]
+                or job["status"] not in ("queued", "ready")
+                or job["offer_id"] is not None or job["sent_at"] is not None
+                or job["liked_at"] < history_cutoff(config, now)
+                or job["liked_at"] + LIKE_DELAY > now
+                or not identifier(job["item_id"]) or not identifier(job["recipient_id"])
+                or conn.execute("SELECT 1 FROM vinted_offer_events WHERE job_id=? AND action='sending'", (job_id,)).fetchone()):
+            return None
+        # Removing it before redirecting prevents the background worker ever
+        # sending a duplicate, even if the owner resumes it in another tab.
+        conn.execute("UPDATE vinted_offer_jobs SET status='skipped',reason='vinted_handoff',lease_until=0 WHERE id=?", (job_id,))
+        conn.execute("UPDATE vinted_offer_settings SET next_send=? WHERE id=1", (now + SEND_GAP,))
+        event(conn, "opened_on_vinted", job_id=job_id, now=now)
+        return (buyer.BASE + "/inbox/want_it?receiver_id=" + job["recipient_id"]
+                + "&item_id=" + job["item_id"])
+
+
 def recheck(job_id):
     """Owner-triggered recovery of a check failure, never an attempted send."""
     with closing(connection()) as conn, conn:
@@ -831,12 +858,17 @@ def snapshot():
         ]
     for job in jobs:
         job["message"] = MESSAGES.get(job["reason"], "")
+        if job["reason"] == "vinted_handoff":
+            job["message"] = "Opened on Vinted. Check the chat to confirm whether you sent it. MSJ will not send this offer automatically."
         job["item_url"] = buyer.BASE + "/items/" + job["item_id"]
         job["conversation_url"] = (
             buyer.BASE + "/inbox/" + job["conversation_id"]
             if job["conversation_id"]
             else None
         )
+        if job["reason"] == "vinted_handoff" and identifier(job["item_id"]) and identifier(job["recipient_id"]):
+            job["conversation_url"] = (buyer.BASE + "/inbox/want_it?receiver_id="
+                                       + job["recipient_id"] + "&item_id=" + job["item_id"])
     return {
         "config": config,
         "jobs": jobs,

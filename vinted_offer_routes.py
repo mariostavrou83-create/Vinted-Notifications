@@ -76,6 +76,14 @@ def install(app):
         flash("Offer removed from the queue.", "success")
         return redirect(url_for("offers_page"))
 
+    @app.post("/offers/<int:job_id>/open-vinted")
+    def offers_open_vinted(job_id):
+        destination = offers.open_on_vinted(job_id)
+        if not destination:
+            flash("Keep automatic offers paused, wait three minutes between offers, then refresh. Only waiting offers with no attempted send can be opened this way.", "error")
+            return redirect(url_for("offers_page"))
+        return redirect(destination, code=303)
+
     @app.post("/offers/<int:job_id>/recheck")
     def offers_recheck(job_id):
         if not offers.recheck(job_id):

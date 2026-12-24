@@ -148,6 +148,39 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
                 for r in conn.execute("SELECT * FROM vinted_offer_jobs ORDER BY id")
             ]
 
+    def test_native_handoff_removes_job_before_opening_and_never_counts_as_sent(self):
+        self.enable(mode="paused")
+        first, second = self.add(), self.add(item=1002)
+        self.assertEqual(offers.open_on_vinted(first, now=NOW),
+                         buyer.BASE + "/inbox/want_it?receiver_id=222&item_id=1001")
+        self.assertEqual(self.jobs()[0]["reason"], "vinted_handoff")
+        self.assertIsNone(self.jobs()[0]["sent_at"])
+        self.assertIsNone(offers.open_on_vinted(first, now=NOW + 180))
+        self.assertIsNone(offers.open_on_vinted(second, now=NOW + 179))
+        self.enable()
+        self.now = NOW + 181
+        self.worker.tick()
+        self.assertEqual(self.jobs()[0]["status"], "skipped")
+        self.assertEqual(self.jobs()[1]["status"], "sent")
+        self.assertEqual(len(self.client.writes()), 1)
+
+    def test_native_handoff_rejects_live_changed_account_young_or_attempted_jobs(self):
+        self.enable()
+        job_id = self.add()
+        self.assertIsNone(offers.open_on_vinted(job_id, now=NOW))
+        self.enable(mode="paused")
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_offer_jobs SET account_id='333' WHERE id=?", (job_id,))
+        self.assertIsNone(offers.open_on_vinted(job_id, now=NOW))
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_offer_jobs SET account_id='111',liked_at=? WHERE id=?", (NOW, job_id))
+        self.assertIsNone(offers.open_on_vinted(job_id, now=NOW))
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_offer_jobs SET liked_at=? WHERE id=?", (NOW - 300, job_id))
+            offers.event(conn, "sending", job_id=job_id, now=NOW)
+        self.assertIsNone(offers.open_on_vinted(job_id, now=NOW))
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+
     def test_new_like_waits_full_five_minutes_across_worker_restart(self):
         self.enable(history="three_months")
         self.add(at=NOW)
@@ -1646,6 +1679,7 @@ class OfferRouteTests(DashboardTests):
         self.assertIn(b"Offers to favourites", self.client.get("/offers").data)
         self.assertEqual(self.client.post("/offers/pause").status_code, 400)
         self.assertEqual(self.client.post("/offers/1/recheck").status_code, 400)
+        self.assertEqual(self.client.post("/offers/1/open-vinted").status_code, 400)
         self.assertEqual(
             self.client.post(
                 "/offers/1/recheck", data={"csrf": "offline-csrf"}
