@@ -12,6 +12,7 @@ class NativeBrowserBoundaryTests(unittest.TestCase):
         page = Mock()
         response = page.goto.return_value
         response.status = 403
+        response.headers = {"content-type": "text/html"}
         response.text.return_value = "datadome captcha-delivery.com private-challenge-value"
         with patch("builtins.print") as output:
             with self.assertRaises(VintedRefused):

@@ -21,6 +21,13 @@ COOKIE_NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token"
 LOCK = threading.Lock()
 
 
+def browser_environment():
+    return {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+            "DISPLAY": os.environ.get("DISPLAY", ""),
+            "XAUTHORITY": os.environ.get("XAUTHORITY", "")}
+
+
 class VintedRefused(Exception):
     pass
 
@@ -37,7 +44,11 @@ def open_page(page, url, stage):
               for label, marker in (("browser_check", "captcha-delivery.com"),
                                     ("datadome", "datadome"),
                                     ("cloudflare", "cloudflare"),
-                                    ("access_denied", "access denied"))), flush=True)
+                                    ("access_denied", "access denied"),
+                                    ("proxy", "proxy"), ("forbidden", "forbidden"),
+                                    ("robots", "robots_denied"), ("unauthorized", "unauthorized"))), flush=True)
+        media = response.headers.get("content-type", "").split(";", 1)[0].lower()
+        print("Native inquiry refusal media: " + (media if media in {"text/html", "text/plain", "application/json"} else "other"), flush=True)
         raise VintedRefused()
     if status >= 400:
         raise ValueError("page_unavailable")
@@ -138,9 +149,8 @@ def inquiry(data):
     print("Native inquiry existing security cookie: present=" + str(any(c["name"] == "datadome" for c in cookies)), flush=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
-            headless=True, chromium_sandbox=False, proxy=proxy, timeout=30000,
-            env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                 "HOME": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+            headless=False, chromium_sandbox=False, proxy=proxy, timeout=30000,
+            env=browser_environment(),
         )
         try:
             print("Native inquiry stage: browser_started", flush=True)
@@ -221,8 +231,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 from playwright.sync_api import sync_playwright
                 with sync_playwright() as pw:
-                    browser = pw.chromium.launch(headless=True, chromium_sandbox=False, timeout=15000,
-                        env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8"})
+                    browser = pw.chromium.launch(headless=False, chromium_sandbox=False, timeout=30000,
+                        env=browser_environment())
                     try:
                         page = browser.new_page()
                         page.goto("about:blank")

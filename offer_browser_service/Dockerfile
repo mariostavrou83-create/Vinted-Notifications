@@ -2,6 +2,7 @@ FROM python:3.11-slim
 WORKDIR /worker
 RUN pip install --no-cache-dir playwright==1.63.0 \
  && python -m playwright install --with-deps chromium \
+ && apt-get update && apt-get install -y --no-install-recommends xvfb xauth \
  && useradd --create-home --uid 10001 browser \
  && mkdir -p /opt/browser-runtime \
  && cp -a /root/.cache/ms-playwright/. /opt/browser-runtime/ \
@@ -10,4 +11,4 @@ RUN pip install --no-cache-dir playwright==1.63.0 \
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browser-runtime PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY offer_browser_service/server.py ./server.py
 USER browser
-CMD ["python", "server.py"]
+CMD ["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp", "python", "server.py"]
