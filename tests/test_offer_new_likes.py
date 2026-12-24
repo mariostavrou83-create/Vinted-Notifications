@@ -133,3 +133,29 @@ class NewLikeSchedulingTests(unittest.TestCase):
         self.assertFalse(self.f.client.writes())
         self.tick(300)
         self.assertEqual(self.sent(), [(300, "222")])
+
+    def test_check_front_page_every_minute_without_losing_either_cursor(self):
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_offer_settings SET scan_page=89,next_scan=?,next_send=?",
+                         (NOW + 2000, NOW + 2000))
+        self.f.client.notifications = [
+            fixture.notification(item=5000+i, recipient=3000+i, at=NOW-60)
+            for i in range(400)
+        ]
+        self.tick(0)
+        for seconds in range(5, 60, 5):
+            self.tick(seconds)
+        scan = self.f.worker.recent_scan.copy()
+        self.assertGreater(scan["page"], 10)
+        self.f.client.notifications.insert(0, fixture.notification(recipient=9999, at=NOW+59))
+        self.tick(60)
+        discovered = [j for j in self.f.jobs() if j["recipient_id"] == "9999"]
+        self.assertEqual(len(discovered), 1)
+        self.assertEqual(discovered[0]["liked_at"], NOW+59)
+        self.assertEqual(offers.state()["scan_page"], 89)
+        for key in ("page", "latest", "watermark"):
+            self.assertEqual(self.f.worker.recent_scan[key], scan[key])
+        self.tick(65)
+        self.assertEqual(self.f.worker.recent_scan["page"], scan["page"]+1)
+        self.assertEqual(offers.state()["scan_page"], 89)
+        self.assertFalse(self.f.client.writes())

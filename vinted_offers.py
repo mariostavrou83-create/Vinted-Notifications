@@ -1294,11 +1294,17 @@ class OfferWorker:
         self.storage_notice_after = 0
         self.queue_log_after = 0
         self.recent_key = None
+        self.front_due = 0
         self.recent_scan = {"page": 1, "latest": 0, "watermark": 0, "next_scan": 0}
 
     def scan(self, client, config, *, recent=False):
         now = self.clock()
         page = self.recent_scan["page"] if recent else config["scan_page"]
+        # During a long catch-up, check the first page independently of both
+        # pagination cursors. Do not advance the watermark past unread pages.
+        front_only = recent and page > 1 and now >= self.front_due
+        if front_only:
+            page = 1
         data = client.request(
             "GET",
             buyer.NOTIFICATIONS_PATH,
@@ -1369,6 +1375,14 @@ class OfferWorker:
             if added or unknown or (not recent and finished and page > 2):
                 logger.info("Vinted favourites page: page=%s recent=%s added=%s unsupported=%s complete=%s",
                             page, recent, added, unknown, finished)
+            if page == 1:
+                self.front_due = now + SCAN_GAP
+            if front_only:
+                self.recent_scan["next_scan"] = now + PAGE_GAP
+                conn.execute(
+                    "UPDATE vinted_offer_settings SET last_scan=? WHERE id=1", (now,)
+                )
+                return
             if recent:
                 self.recent_scan = {
                     "page": 1 if finished else page + 1,
@@ -1735,6 +1749,7 @@ class OfferWorker:
         recent_key = (config["account_id"], config["revision"])
         if recent_key != self.recent_key:
             self.recent_key = recent_key
+            self.front_due = 0
             self.recent_scan = {"page": 1, "latest": 0, "watermark": 0, "next_scan": 0}
         needs_scan = config["next_scan"] <= now
         needs_inbox = self.inbox.due(config, now)
