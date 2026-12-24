@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 def probe_once():
-    marker = "offer_inbox_read_probe_v3"
+    marker = "offer_inbox_read_probe_v4"
     with closing(connection()) as conn, conn:
         if conn.execute("SELECT 1 FROM parameters WHERE key=?", (marker,)).fetchone():
             return
@@ -43,6 +43,16 @@ def probe_once():
                     matches += (str(item.get("inventory_item_id")), str(user.get("id"))) in pairs
             first = rows[0] if rows and isinstance(rows[0], dict) else {}
             info = first.get("data") or {}
+            inventory = info.get("inventory_items", []) if isinstance(info, dict) else []
+            first_item = inventory[0] if isinstance(inventory, list) and inventory else None
+            users = first.get("opposite_users", [])
+            first_user = users[0] if isinstance(users, list) and users else None
+            user_data = first_user.get("data") if isinstance(first_user, dict) else None
+            logger.info("Vinted inbox shape: inventory_type=%s item_fields=%s user_fields=%s user_data_fields=%s cursor_type=%s",
+                        type(inventory).__name__, ",".join(sorted(first_item)) if isinstance(first_item, dict) else type(first_item).__name__,
+                        ",".join(sorted(first_user)) if isinstance(first_user, dict) else type(first_user).__name__,
+                        ",".join(sorted(user_data)) if isinstance(user_data, dict) else type(user_data).__name__,
+                        type((data.get("pagination") or {}).get("next_cursor")).__name__)
             logger.info("Vinted offer inbox probe: rows=%s matching_pairs=%s row_fields=%s data_fields=%s has_next=%s",
                         len(rows), matches, ",".join(sorted(first)),
                         ",".join(sorted(info)) if isinstance(info, dict) else "other",

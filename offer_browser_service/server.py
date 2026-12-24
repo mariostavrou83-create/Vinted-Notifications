@@ -149,7 +149,7 @@ def inquiry(data):
     print("Native inquiry existing security cookie: present=" + str(any(c["name"] == "datadome" for c in cookies)), flush=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
-            headless=False, chromium_sandbox=False, proxy=proxy, timeout=30000,
+            headless=True, channel="chromium", chromium_sandbox=False, proxy=proxy, timeout=30000,
             env=browser_environment(),
         )
         try:
@@ -231,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 from playwright.sync_api import sync_playwright
                 with sync_playwright() as pw:
-                    browser = pw.chromium.launch(headless=False, chromium_sandbox=False, timeout=30000,
+                    browser = pw.chromium.launch(headless=True, channel="chromium", chromium_sandbox=False, timeout=30000,
                         env=browser_environment())
                     try:
                         page = browser.new_page()
