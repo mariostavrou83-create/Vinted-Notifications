@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 def probe_once():
-    marker = "offer_inbox_read_probe_v2"
+    marker = "offer_inbox_read_probe_v3"
     with closing(connection()) as conn, conn:
         if conn.execute("SELECT 1 FROM parameters WHERE key=?", (marker,)).fetchone():
             return
@@ -19,9 +19,12 @@ def probe_once():
             "AND account_id=(SELECT account_id FROM vinted_offer_settings WHERE id=1)"
         )}
     client = None
+    stage = "session_lock"
     try:
-        with buyer.exclusive():
+        with buyer.exclusive(wait_seconds=30):
+            stage = "identity"
             client = buyer.connected_client(solve_challenges=False)
+            stage = "inbox_read"
             data = client.request("GET", "/messaging/main/inbox")
             rows = data.get("conversations") if isinstance(data, dict) else None
             if not isinstance(rows, list) or len(rows) > 100:
@@ -45,7 +48,9 @@ def probe_once():
                         ",".join(sorted(info)) if isinstance(info, dict) else "other",
                         (data.get("pagination") or {}).get("has_next") is True)
     except Exception as exc:
-        logger.info("Vinted offer inbox probe stopped: error_type=%s http=%s", type(exc).__name__, getattr(exc, "status", None))
+        reason = getattr(exc, "reason", "other")
+        reason = reason if reason in {"busy", "saved_session", "credentials", "forbidden", "network", "cooldown", "account_changed"} else "other"
+        logger.info("Vinted offer inbox probe stopped: stage=%s error_type=%s http=%s reason=%s", stage, type(exc).__name__, getattr(exc, "status", None), reason)
     finally:
         if client is not None:
             client.session.close()
