@@ -66,7 +66,9 @@ def returned_records(cookies):
     records = []
     for c in cookies:
         if (not isinstance(c, dict) or c.get("name") not in NAMES or c.get("domain") not in DOMAINS
-                or c.get("secure") is not True or not isinstance(c.get("value"), str)
+                or type(c.get("secure")) is not bool
+                or (c.get("name") in ("access_token_web", "refresh_token_web") and c["secure"] is not True)
+                or not isinstance(c.get("value"), str)
                 or not 1 <= len(c["value"]) <= 16384
                 or not isinstance(c.get("path"), str) or not c["path"].startswith("/")):
             raise ValueError("Cookie scope could not be verified")

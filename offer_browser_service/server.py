@@ -47,9 +47,13 @@ def validate(data):
                 or c.get("domain") not in (".vinted.co.uk", "vinted.co.uk", "www.vinted.co.uk", ".www.vinted.co.uk", "api.vinted.co.uk")
                 or not isinstance(c.get("value"), str) or not 1 <= len(c["value"]) <= 16384
                 or not isinstance(c.get("path"), str) or not c["path"].startswith("/")
-                or c.get("secure") is not True):
+                or type(c.get("secure")) is not bool
+                or (c["name"] in ("access_token_web", "refresh_token_web") and c["secure"] is not True)):
             raise ValueError("cookies")
         cookie = {k: c[k] for k in ("name", "value", "domain", "path", "secure")}
+        # Ancillary cookies may be set without Secure by Vinted. Narrow their
+        # transport to HTTPS in this worker; never loosen an auth cookie.
+        cookie["secure"] = True
         cookie["httpOnly"] = c["name"] in ("access_token_web", "refresh_token_web")
         if c.get("expires") is not None:
             if type(c["expires"]) not in (int, float):

@@ -8,6 +8,18 @@ JOB = {"item_id": "1001", "recipient_id": "222", "account_id": "111"}
 
 
 class NativeBrowserBoundaryTests(unittest.TestCase):
+    def test_ancillary_cookie_is_narrowed_to_https_auth_must_already_be_secure(self):
+        auth = {"name": "access_token_web", "value": "offline-cookie", "domain": "www.vinted.co.uk",
+                "path": "/", "secure": True, "expires": -1}
+        anon = {**auth, "name": "anon_id", "secure": False}
+        payload = {**JOB, "cookies": [auth, anon], "proxy": {"server": "http://proxy.example:8080"}}
+        with patch("offer_browser_service.server.socket.getaddrinfo", return_value=[(2, 1, 6, '', ('8.8.8.8', 8080))]):
+            cookies, _ = validate(payload)
+            self.assertTrue(all(c["secure"] for c in cookies))
+            with self.assertRaises(ValueError):
+                validate({**payload, "cookies": [{**auth, "secure": False}]})
+        self.assertTrue(all(c["secure"] for c in returned_records([auth, anon])))
+
     @patch("vinted_offer_browser.time.sleep")
     @patch.dict("os.environ", {"MSJ_BROWSER_TOKEN": "x" * 40})
     def test_waking_worker_retries_health_but_never_inquiry(self, sleep):
