@@ -336,6 +336,11 @@ if __name__ == "__main__":
     import vinted_autobuy
 
     vinted_autobuy.configure()
+    from alert_delivery import log_listing_health
+    from contextlib import closing
+
+    with closing(search_settings.connection()) as health_conn:
+        log_listing_health(health_conn, time.time())
     if backup_path:
         logger.info(
             "Search controls migration complete; verified database backup: %s",

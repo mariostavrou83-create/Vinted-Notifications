@@ -94,6 +94,14 @@ def migrate(conn):
             mark_disconnected(conn, role, access[0])
 
 
+def msj_only(conn):
+    """Only MSJ is required when it handles both purchases and the sole Home feed."""
+    from vinted_autobuy import selected
+    from vinted_home_controls import source_roles
+
+    return selected() and source_roles(conn) == ("seller",)
+
+
 def gate(conn=None):
     """Return accounts requiring sign-in, and the earliest eligible listing time."""
     if conn is None:
@@ -105,7 +113,7 @@ def gate(conn=None):
         CASE g.role WHEN 'seller' THEN s.session IS NOT NULL AND s.user_id IS NOT NULL AND s.verified_at>0
                     ELSE b.session IS NOT NULL AND b.user_id IS NOT NULL AND b.verified_at>0 END AS saved
         FROM finder_listing_accounts g LEFT JOIN vinted_seller s ON s.id=1 LEFT JOIN vinted_buyer b ON b.id=1
-        ORDER BY g.role DESC""").fetchall()
+        WHERE g.role='seller' OR ? ORDER BY g.role DESC""", (not msj_only(conn),)).fetchall()
     return tuple(role for role, blocked, _, saved in rows if blocked is not None or not saved), max(
         (resumed for _, _, resumed, _ in rows), default=0
     )

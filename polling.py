@@ -30,6 +30,9 @@ HEALTH_FLUSH_SECONDS = 1
 HEALTH_BUSY_TIMEOUT_MS = 50
 SERVER_RECOVERY_SUCCESSES = 20
 RATE_RECOVERY_SECONDS = 600
+AUTH_RECOVERY_SECONDS = 300
+AUTH_RESTART_WINDOW = 1800
+AUTH_DEADLINE_KEY = "vinted_catalogue_auth_cooldown_until"
 
 
 class CoolingDown(Exception):
@@ -50,6 +53,9 @@ class RequestBudget:
         self.rate_limit_until = 0.0
         self.raise_rate_at = 0.0
         self.last_valid_start = float("-inf")
+        self.auth_rate = 0
+        self.auth_healthy_since = None
+        self.auth_deadline = 0.0
 
     def remaining(self):
         with self.lock:
@@ -59,12 +65,21 @@ class RequestBudget:
         if self.remaining() > 0:
             raise CoolingDown("Vinted cooldown is active")
 
-    def pause(self, seconds, *, rate_limited=False):
+    def pause_auth_refusal(self, seconds=60):
+        """Share a refusal across every session and restart without burst credits."""
+        self.pause(seconds, auth_refused=True)
+
+    def pause(self, seconds, *, rate_limited=False, auth_refused=False):
         with self.lock:
             now = time.monotonic()
             deadline = now + seconds
             self.until = max(self.until, deadline)
             self.restricted_until = max(self.restricted_until, self.until)
+            self.auth_healthy_since = None
+            if auth_refused:
+                self.auth_rate = 1
+            if self.auth_rate and self.until > now:
+                self.auth_deadline = time.time() + (self.until - now)
             if rate_limited:
                 # Concurrent 429s can extend one wait, but halve capacity once.
                 if now >= self.rate_limit_until:
@@ -82,9 +97,20 @@ class RequestBudget:
             ):
                 self.rate_percent = min(100, self.rate_percent + 10)
                 self.raise_rate_at = now + RATE_RECOVERY_SECONDS
-            if self.rate_percent == 100:
+            if not self.auth_rate and self.rate_percent == 100:
                 return configured
             ceiling = configured or resource_controls.DEFAULT_REQUESTS_PER_SECOND
+            if self.auth_rate:
+                # Time alone cannot prove recovery. In fast mode retain a
+                # bounded pace instead of releasing every overdue worker at once.
+                if (
+                    self.auth_healthy_since is not None
+                    and self.last_valid_start - self.auth_healthy_since >= AUTH_RECOVERY_SECONDS
+                    and self.last_valid_start >= max(self.until, now - 60)
+                ):
+                    self.auth_rate = min(ceiling, self.auth_rate + 1)
+                    self.auth_healthy_since = self.last_valid_start
+                ceiling = min(ceiling, self.auth_rate)
             return ceiling * self.rate_percent / 100
 
     def recovery_remaining(self):
@@ -104,6 +130,7 @@ class RequestBudget:
         with self.lock:
             previous_error = self.last_server_error
             self.last_server_error = now
+            self.auth_healthy_since = None
             self.server_successes = 0
             if self.until > now:
                 return self.until - now
@@ -116,6 +143,10 @@ class RequestBudget:
     def server_success(self, started):
         """Recover future 5xx delay without shortening any current deadline."""
         with self.lock:
+            if self.auth_rate and started >= self.until and (
+                self.auth_healthy_since is None or started > self.last_valid_start + 60
+            ):
+                self.auth_healthy_since = started
             self.last_valid_start = max(self.last_valid_start, started)
             # Earlier in-flight requests are not evidence that the failing
             # service recovered. Each newer 5xx invalidates partial evidence.
@@ -126,6 +157,29 @@ class RequestBudget:
             )
             if self.server_successes == SERVER_RECOVERY_SUCCESSES:
                 self.server_delay = 0.0
+
+    def failed_fetch(self, started):
+        """A failed catalogue read breaks a run of healthy responses."""
+        with self.lock:
+            if self.auth_healthy_since is not None and started >= self.auth_healthy_since:
+                self.auth_healthy_since = None
+
+    def restore_auth_backoff(self):
+        """Resume an existing wait, including refusals recorded before this upgrade."""
+        with closing(search_settings.connection()) as conn:
+            deadline = conn.execute(
+                """SELECT MAX(deadline) FROM (
+                    SELECT MAX(last_attempt + MAX(0,COALESCE(duration,0))) + 60 AS deadline
+                    FROM search_health WHERE error IN ('HTTP 401','HTTP 403')
+                    UNION ALL SELECT MAX(last_attempt) + 60 FROM vinted_keyword_variants
+                    WHERE error IN ('HTTP 401','HTTP 403')
+                    UNION ALL SELECT CAST(value AS REAL) FROM parameters WHERE key=?
+                )""", (AUTH_DEADLINE_KEY,),
+            ).fetchone()[0]
+        now = time.time()
+        if deadline is not None and math.isfinite(deadline) and deadline >= now - AUTH_RESTART_WINDOW:
+            self.pause_auth_refusal(max(0.0, deadline - now))
+            logger.info("Resuming gradual catalogue recovery: cooldown %.1fs", self.remaining())
 
 
 budget = RequestBudget()
@@ -152,6 +206,16 @@ def _write_health(health_updates):
             with conn:
                 _health_purchase_priority()
                 conn.execute("BEGIN IMMEDIATE")
+                # Persist the real Retry-After alongside health, without
+                # opening another writer or touching storage from HTTP threads.
+                deadline = budget.auth_deadline
+                if deadline and any(update[-1] for update in health_updates):
+                    conn.execute(
+                        "INSERT INTO parameters(key,value) VALUES (?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+                        "WHERE CAST(parameters.value AS REAL) < CAST(excluded.value AS REAL)",
+                        (AUTH_DEADLINE_KEY, str(deadline)),
+                    )
                 for (
                     scheduler_id,
                     parent_id,
@@ -267,6 +331,7 @@ class Poller:
         self.successes = 0
         self.errors = 0
         self.config_checked = 0
+        self.restored_backoff = False
         self.search_alerts_paused = False
         self.queries = {}
         self.target = 15
@@ -310,6 +375,9 @@ class Poller:
                 for future, *_ in self.pending.values():
                     future.cancel()
             else:
+                if not self.restored_backoff:
+                    budget.restore_auth_backoff()
+                    self.restored_backoff = True
                 self.queries = vinted_keywords.expand(search_settings.active_queries())
                 self.processing_states = search_settings.processing_states()
             self.processed_pages = {
@@ -326,6 +394,10 @@ class Poller:
                 )
             self.config_checked = now + 1
         queries, target, count = self.queries, self.target, self.count
+        if self.shadow and budget.auth_rate:
+            # Optional comparisons must not consume extra recovery slots.
+            self.shadow.close()
+            self.shadow = None
         if self.shadow:
             try:
                 self.shadow.tick(queries)
@@ -434,6 +506,7 @@ class Poller:
                     or status == 429
                     or (isinstance(status, int) and status >= 500)
                 ) and (budget.remaining() > 0 or budget.last_server_error >= started)
+                budget.failed_fetch(started)
                 error = f"HTTP {status}" if status else type(exc).__name__
                 self.failures[query_id] = self.failures.get(query_id, 0) + 1
                 self.errors += 1
@@ -534,6 +607,11 @@ class Poller:
                 query_id, now + index * target / max(1, len(queries))
             )
 
+        if budget.auth_rate:
+            # Queue or storage waits can outlast a dispatch slot. Pace from
+            # this actual start and recheck for refusals received mid-tick.
+            now = time.monotonic()
+            dispatch_rate = budget.dispatch_rate(self.request_rate, now)
         if not budget.remaining() and (
             not dispatch_rate or now >= self.next_dispatch
         ):

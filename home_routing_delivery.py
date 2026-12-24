@@ -69,13 +69,16 @@ def _destination(conn, job, now):
     if blocked:
         return None
     dests = store._destinations(conn, owner)
-    for source, dest, observed in conn.execute("""SELECT o.source,o.dest,e.observed FROM home_route_origins o
+    for source, dest, observed, role in conn.execute("""SELECT o.source,o.dest,e.observed,
+            json_extract(j.body,'$.source_role') FROM home_route_origins o
             JOIN home_route_events e ON (e.owner,e.source,e.item)=(o.owner,o.source,o.item)
+            JOIN home_route_jobs j ON (j.owner,j.chat,j.item)=(o.owner,o.chat,o.item)
             WHERE o.owner=? AND o.chat=? AND o.item=?""", (owner, chat, item)):
         if observed >= resumed and dest in dests and dests[dest][1] == chat and dest in store.selected(conn, owner, source, dests):
             if source == store.ORIGINAL:
                 from alert_controls import state
-                if not state("home", conn).allows(observed):
+                from vinted_home_controls import source_selected
+                if not source_selected(role, conn) or not state("home", conn).allows(observed):
                     continue
             return dest, dests[dest][2]
     return None

@@ -155,8 +155,8 @@ class Requester:
         """
         Make a GET request with retry logic.
 
-        If the API rejects the bearer token (401/403), the cookies are refreshed
-        and the request is retried up to MAX_RETRIES times.
+        An expired session (401) can be refreshed. A forbidden request (403)
+        stops catalogue work without replaying it.
 
         Args:
             url (str): The URL to request
@@ -218,20 +218,24 @@ class Requester:
                         seconds,
                     )
                     return response
-                elif response.status_code in (401, 403) and tried < self.MAX_RETRIES:
+                elif response.status_code == 403 or (
+                    response.status_code == 401 and (
+                        tried == self.MAX_RETRIES or "Retry-After" in response.headers
+                    )
+                ):
+                    seconds = retry_after_seconds(response.headers.get("Retry-After"))
+                    budget.pause_auth_refusal(seconds)
+                    logger.warning(
+                        "Vinted catalogue refused HTTP %s; all searches waiting %.1fs before gradual recovery",
+                        response.status_code, seconds,
+                    )
+                    return response
+                elif response.status_code == 401 and tried < self.MAX_RETRIES:
                     logger.warning(
                         f"Token rejected ({response.status_code}), refreshing {tried}/{self.MAX_RETRIES}"
                     )
                     self.set_cookies()
                 elif tried == self.MAX_RETRIES:
-                    # If we've reached max retries, return the last response
-                    # even if it's not a 200 status code
-
-                    if response.status_code in (401, 403):
-                        budget.pause(60)
-                        logger.warning(
-                            "Vinted authentication still rejected; backing off for 60s"
-                        )
                     return response
 
         # This should only happen if the loop exits without returning
@@ -309,6 +313,9 @@ class Requester:
         self.session.cookies.clear()
         try:
             response = self.session.head(self.VINTED_AUTH_URL, timeout=(5, 10))
+            if response.status_code in (401, 403):
+                budget.pause_auth_refusal(retry_after_seconds(response.headers.get("Retry-After")))
+                response.raise_for_status()
             if response.status_code == 429 or response.status_code >= 500:
                 budget.pause(
                     retry_after_seconds(response.headers.get("Retry-After")),
@@ -321,6 +328,9 @@ class Requester:
                 )
             elif self.debug:
                 logger.debug("Cookies set!")
+        except HTTPError:
+            # Preserve the refusal and its status for the scheduler.
+            raise
         except Exception:
             if self.debug:
                 logger.exception("There was an error fetching cookies for vinted")

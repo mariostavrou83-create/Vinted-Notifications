@@ -284,8 +284,13 @@ def _queue(conn, owner, source, item, expires, dests, now):
                 AND (message_id IS NOT NULL OR failed=0)""", (item["id"], dest.removeprefix("shared-"))).fetchone()
             if prior:
                 state = "native"
-        conn.execute("""INSERT OR IGNORE INTO home_route_jobs(owner,chat,item,body,expires,state)
-                       VALUES(?,?,?,?,?,?)""", (owner, chat, item["id"], json.dumps(item), expires, state))
+        # A browser source may already share this job. Preserve its receipt and
+        # delivery state while recording which native feed found the listing.
+        conn.execute("""INSERT INTO home_route_jobs(owner,chat,item,body,expires,state)
+                       VALUES(?,?,?,?,?,?) ON CONFLICT(owner,chat,item) DO UPDATE
+                       SET body=json_set(body,'$.source_role',?) WHERE ?""",
+                     (owner, chat, item["id"], json.dumps(item), expires, state,
+                      item.get("source_role"), source == ORIGINAL))
         # Upgrade an unsent browser observation to the full native controls when the original source also finds it.
         if native:
             conn.execute("UPDATE home_route_jobs SET state='native' WHERE owner=? AND chat=? AND item=? AND state IN ('ready','checking')",
@@ -339,6 +344,7 @@ def note_original(conn, ident, title, price, currency, photo, alert, now):
         except ValueError:
             pass
         else:
+            item["source_role"] = discovery.get("source_role")
             _prune(conn, now)
             recorded = _queue(conn, owner, ORIGINAL, item, expires, dests, discovery.get("observed_at") or now)
     return native_allowed(conn, ident, "owner"), recorded

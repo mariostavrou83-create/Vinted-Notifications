@@ -379,11 +379,13 @@ def check_health(now):
         signals, polled, processed = observe(conn, now, initial.get("started", now), initial.get("sampled_poll", 0))
         if "sampled_poll" not in initial or int(now // 300) != int(initial.get("checked", 0) // 300):
             from alert_controls import state as alert_state
+            import alert_delivery
 
             logger.info(
                 "Saved-search progress: last_poll=%s last_processed=%s paused_by_owner=%s home_paused_by_owner=%s",
                 int(polled), int(processed), alert_state("search", conn).paused, alert_state("home", conn).paused,
             )
+            alert_delivery.log_listing_health(conn, now)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             state = read(conn, STATE, {"started": now, "signals": {}})
@@ -398,14 +400,17 @@ def check_health(now):
                     f"Finder checks resumed at {uk(now)}. Its warning worker had recorded no heartbeat since {uk(last)} ({int((now - last) // 60)} minutes).",
                     now,
                 )
-            from finder_connections import gate
+            from finder_connections import gate, msj_only
             from vinted_accounts import separated
             if separated(conn):
                 blocked, _ = gate(conn)
                 other_role = "Separate Home account" if vinted_autobuy.selected() else "Autobuy"
                 roles = ", ".join("MSJ" if role == "seller" else other_role for role in blocked)
-                detail = (f"Listing alerts are paused in the bot and group. {roles} needs reconnecting."
-                          if blocked else "Both accounts verified. Listing alerts follow your saved pause settings.")
+                if blocked:
+                    detail = f"Listing alerts are paused in the bot and group. {roles} needs reconnecting."
+                else:
+                    verified = "MSJ verified." if msj_only(conn) else "Both accounts verified."
+                    detail = verified + " Listing alerts follow your saved pause settings."
                 target = ("seller_reconnect" if "seller" in blocked else
                           "home_reconnect" if vinted_autobuy.selected() else "reconnect")
                 signals["Listing alerts"] = (",".join(blocked), detail, target if blocked else "alerts")

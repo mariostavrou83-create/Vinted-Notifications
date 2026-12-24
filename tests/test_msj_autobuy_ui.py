@@ -16,6 +16,7 @@ import finder_incidents
 import search_settings
 import telegram_reconnect
 import vinted_accounts
+import vinted_home_controls
 from web_ui_plugin.web_ui import create_app
 
 FLAG = "MSJ_AUTOBUY_SELLER_USERNAME"
@@ -116,6 +117,15 @@ class AutobuyPageTests(AccountFixture, unittest.TestCase):
         self.assertFalse(page.xpath('//input[@name="buyer_enabled" and @checked]'))
         self.assertTrue(self.page("/connections?reconnect=autobuy").xpath('//button[@value="buyer_recheck"]'))
 
+    def test_home_hold_follows_selected_accounts(self):
+        with closing(search_settings.connection()) as conn, conn:
+            finder_connections.mark_disconnected(conn, "buyer", self.now)
+        for enabled in ("0", "1", "0"):
+            vinted_home_controls.configure_sources(enabled)
+            page = self.page()
+            self.assertEqual(bool(page.xpath('//div[@class="connection-hold"]')), enabled == "1")
+            self.assertEqual(bool(page.xpath('//a[contains(@href,"reconnect=alerts-buyer")]')), enabled == "1")
+
 
 class AutobuyIncidentTests(AccountFixture, unittest.IsolatedAsyncioTestCase):
     async def test_msj_health_is_independent_of_home_credentials(self):
@@ -131,6 +141,7 @@ class AutobuyIncidentTests(AccountFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(finder_incidents.target_url(target), "https://finder.example/connections?reconnect=autobuy")
 
     async def test_listing_disconnect_and_autobuy_reconnect_differ(self):
+        vinted_home_controls.configure_sources("1")
         with closing(search_settings.connection()) as conn, conn:
             finder_connections.mark_disconnected(conn, "buyer", self.now)
         finder_incidents.check_health(self.now)

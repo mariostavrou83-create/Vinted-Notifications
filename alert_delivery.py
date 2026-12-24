@@ -34,6 +34,42 @@ from search_settings import connection
 logger = get_logger(__name__)
 
 
+def log_listing_health(conn, now):
+    """Aggregate delivery evidence only. Never log chat details or listing text."""
+    try:
+        import home_routing_store as routes
+        from finder_connections import gate
+        from vinted_home_controls import source_roles
+
+        blocked, _ = gate(conn)
+        owner = routes.owner_id(conn)
+        destinations = routes.selected(conn, owner, routes.ORIGINAL, routes._destinations(conn, owner))
+        extra = conn.execute(
+            "SELECT blocked_at IS NOT NULL FROM finder_listing_accounts WHERE role='buyer'"
+        ).fetchone()
+        counts = conn.execute(
+            """SELECT count(*),
+               count(*) FILTER (WHERE status='sent' AND telegram_message_id IS NOT NULL),
+               count(*) FILTER (WHERE status='pending'),
+               count(*) FILTER (WHERE status='failed'),
+               count(*) FILTER (WHERE status='cancelled'),
+               count(*) FILTER (WHERE status='cancelled' AND error='Listing withheld while a Finder account needed reconnection'),
+               count(*) FILTER (WHERE status='cancelled' AND error LIKE 'Home discovery no longer%')
+               FROM alert_outbox WHERE platform='vinted' AND found_at>=?""",
+            (now - 1800,),
+        ).fetchone()
+        logger.info(
+            "Listing delivery health: allowed=%s second_home=%s second_hold=%s "
+            "home_owner=%s home_group=%s last_30m=%s accepted=%s pending=%s failed=%s "
+            "cancelled=%s account_hold=%s too_old=%s",
+            not blocked, "buyer" in source_roles(conn), bool(extra and extra[0]),
+            "owner" in destinations, any(d.startswith("shared-") for d in destinations), *counts,
+        )
+    except Exception as exc:
+        # Optional telemetry must never interrupt delivery or reconnection checks.
+        logger.warning("Listing delivery health unavailable: %s", type(exc).__name__)
+
+
 class ListingCancelled(Exception):
     """The current owner rules cancelled this exact unsent delivery lease."""
 
