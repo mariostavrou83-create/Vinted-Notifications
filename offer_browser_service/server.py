@@ -172,6 +172,11 @@ def inquiry(data):
             context.route("**/*", route)
             context.route_web_socket("**/*", lambda ws: ws.close())
             page = context.new_page()
+            def observe_response(response):
+                p = urlsplit(response.url)
+                if p.hostname == "api.vinted.co.uk" and p.path == "/messaging/main/inquiries":
+                    print("Native inquiry API response: http=" + str(response.status), flush=True)
+            page.on("response", observe_response)
             context.on("page", lambda opened: opened.close() if opened is not page else None)
             page.set_default_timeout(5000)
             # Use the site's normal entry page before opening the conversation,
@@ -190,7 +195,15 @@ def inquiry(data):
             # are denied above. MSJ verifies the resulting conversation again.
             returned = [c for c in context.cookies() if c["name"] in COOKIE_NAMES]
             return {"conversation_id": match[1], "cookies": returned}
+        except Exception as exc:
+            print("Native inquiry interrupted before cleanup: error_type=" + type(exc).__name__, flush=True)
+            if 'page' in locals():
+                path = urlsplit(page.url).path
+                location = "conversation" if CHAT.fullmatch(path) else "new_conversation" if path == "/inbox/want_it" else "login" if "login" in path else "other"
+                print("Native inquiry final page: location=" + location + " inquiry_requests=" + str(writes), flush=True)
+            raise
         finally:
+            print("Native inquiry stage: browser_closing", flush=True)
             browser.close()
 
 

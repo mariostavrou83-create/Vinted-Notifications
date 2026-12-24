@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 def probe_once():
-    marker = "offer_inbox_read_probe_v4"
+    marker = "offer_inbox_read_probe_v5"
     with closing(connection()) as conn, conn:
         if conn.execute("SELECT 1 FROM parameters WHERE key=?", (marker,)).fetchone():
             return
@@ -36,11 +36,11 @@ def probe_once():
                     continue
                 info = row.get("data") or {}
                 users = row.get("opposite_users") or []
-                items = info.get("items") or [] if isinstance(info, dict) else []
+                items = info.get("inventory_items") or [] if isinstance(info, dict) else []
                 if len(users) == 1 and len(items) == 1:
                     user = users[0].get("data", {}) if isinstance(users[0], dict) else {}
                     item = items[0] if isinstance(items[0], dict) else {}
-                    matches += (str(item.get("inventory_item_id")), str(user.get("id"))) in pairs
+                    matches += (str(item.get("id")), str(user.get("id"))) in pairs
             first = rows[0] if rows and isinstance(rows[0], dict) else {}
             info = first.get("data") or {}
             inventory = info.get("inventory_items", []) if isinstance(info, dict) else []
