@@ -1779,13 +1779,21 @@ class Client:
                 and body["is_personal_data_sharing_check_skipped"] is False
                 and body["photo_temp_uuids"] is None
             )
-            if params is not None or allow_challenge or not (valid_read or valid_reply or valid_inquiry):
+            valid_inbox_cursor = (
+                path == "/messaging/main/inbox" and valid_read and isinstance(params, dict)
+                and set(params) == {"next_cursor"} and isinstance(params["next_cursor"], str)
+                and 0 < len(params["next_cursor"]) <= 4096
+                and all(ord(c) >= 32 and ord(c) != 127 for c in params["next_cursor"])
+            )
+            if (params is not None and not valid_inbox_cursor) or allow_challenge or not (valid_read or valid_reply or valid_inquiry):
                 raise BuyerError("Vinted conversation request could not be verified.")
             # The current marketplace-web API client uses this public, static
             # CSRF header for messaging (module 243219). It is not the older
             # www session's CSRF value; keep that value for /api/v2 requests.
             extra = {"headers": {"Platform": "web", "X-Next-App": "marketplace-web", "Sec-Fetch-Site": "same-site",
                                  "X-CSRF-Token": "75f6c9fa-dc8e-4e52-a000-e09dd4084b3e"}}
+            if valid_inbox_cursor:
+                extra["params"] = params
             pending = getattr(self, "_inquiry_read_token", None)
             if valid_read and pending and path == pending[0]:
                 extra["headers"]["Read-After-Write-Token"] = pending[1]

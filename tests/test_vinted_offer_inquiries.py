@@ -34,6 +34,22 @@ class InquiryTests(DatabaseFixture, unittest.TestCase):
                 with self.assertRaises(buyer.BuyerError):
                     client.request(method, "/messaging/main/inbox")
             self.assertEqual(request.call_count, 1)
+            client.request("GET", "/messaging/main/inbox", params={"next_cursor": "opaque-offline-cursor"})
+            self.assertEqual(request.call_args.kwargs["params"], {"next_cursor": "opaque-offline-cursor"})
+            for params in ({"next_cursor": "bad\nvalue"}, {"next_cursor": ""}, {"next_cursor": 123}, {"filter": "all"}):
+                with self.assertRaises(buyer.BuyerError):
+                    client.request("GET", "/messaging/main/inbox", params=params)
+            self.assertEqual(request.call_count, 2)
+
+    def test_inbox_pagination_is_bounded_and_repeated_cursor_stops(self):
+        from vinted_offer_inbox import read_inbox
+        client = Mock()
+        client.request.return_value = {"conversations": [{"id": "offline"}], "pagination": {"has_next": True, "next_cursor": "same"}}
+        with patch("vinted_offer_inbox.time.sleep"):
+            result = read_inbox(client)
+        self.assertEqual(len(result["conversations"]), 2)
+        self.assertEqual(client.request.call_count, 2)
+        self.assertTrue(all(call.args == ("GET", "/messaging/main/inbox") for call in client.request.call_args_list))
 
     def test_error_diagnostics_keep_only_protocol_words(self):
         self.assertEqual(failure_evidence({"code": "ReceiverBlocked", "message": "The receiver is blocked"}),

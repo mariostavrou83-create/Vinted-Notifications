@@ -10,6 +10,31 @@ import vinted_seller as buyer
 logger = logging.getLogger(__name__)
 
 
+def read_inbox(client, max_pages=25):
+    rows, cursors = [], set()
+    cursor = None
+    deadline = time.monotonic() + 60
+    for page in range(min(max_pages, 25)):
+        data = client.request("GET", "/messaging/main/inbox", **({"params": {"next_cursor": cursor}} if cursor else {}))
+        batch = data.get("conversations") if isinstance(data, dict) else None
+        if not isinstance(batch, list) or len(batch) > 100:
+            raise ValueError("Unexpected inbox page")
+        rows.extend(batch[:500-len(rows)])
+        pagination = data.get("pagination") or {}
+        if not isinstance(pagination, dict):
+            raise ValueError("Unexpected inbox pagination")
+        cursor = pagination.get("next_cursor")
+        if pagination.get("has_next") is not True or len(rows) >= 500 or time.monotonic() >= deadline:
+            break
+        if not isinstance(cursor, str) or not cursor or len(cursor) > 4096 or cursor in cursors:
+            break
+        cursors.add(cursor)
+        if page + 1 < min(max_pages, 25):
+            time.sleep(1)
+    logger.info("Vinted existing inbox scan: pages=%s rows=%s", page + 1, len(rows))
+    return {"conversations": rows, "pagination": pagination}
+
+
 def cache_existing(client, rows, jobs):
     from vinted_offer_inquiries import checked_inquiry, conversation_id
     from vinted_offers import OfferCheck, identifier
@@ -51,7 +76,7 @@ def cache_existing(client, rows, jobs):
 
 
 def probe_once():
-    marker = "offer_inbox_recovery_v1"
+    marker = "offer_inbox_recovery_v2"
     with closing(connection()) as conn, conn:
         if conn.execute("SELECT 1 FROM parameters WHERE key=?", (marker,)).fetchone():
             return
@@ -68,9 +93,9 @@ def probe_once():
             stage = "identity"
             client = buyer.connected_client(solve_challenges=False)
             stage = "inbox_read"
-            data = client.request("GET", "/messaging/main/inbox")
+            data = read_inbox(client)
             rows = data.get("conversations") if isinstance(data, dict) else None
-            if not isinstance(rows, list) or len(rows) > 100:
+            if not isinstance(rows, list) or len(rows) > 500:
                 logger.info("Vinted offer inbox probe: valid_rows=False")
                 return
             logger.info("Vinted existing inquiry recovery: outcomes=%s", cache_existing(client, rows, jobs))
