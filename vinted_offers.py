@@ -49,6 +49,7 @@ MESSAGES = {
     "unavailable": "The item is sold, reserved, hidden or unavailable.",
     "not_owned": "Vinted did not confirm that this item belongs to your connected account.",
     "price": "A valid GBP price could not be confirmed, or the discounted price is below £1.",
+    "inquiry_review": "Vinted did not confirm this chat. It is held for review so other offers can continue.",
     "incomplete_history": "Skipped because the full negotiation history was unavailable.",
     "existing_offer": "This conversation already contains an offer or negotiation.",
     "recipient": "The conversation did not confirm the expected item, seller and recipient.",
@@ -506,7 +507,7 @@ def recheck(job_id):
     with closing(connection()) as conn, conn:
         changed = conn.execute(
             """UPDATE vinted_offer_jobs SET status='queued',reason='',lease_until=0
-            WHERE id=? AND status='skipped' AND reason IN ('recipient','shape')
+            WHERE id=? AND status='skipped' AND reason IN ('recipient','shape','inquiry_review')
             AND offer_id IS NULL AND sent_at IS NULL
             AND account_id=(SELECT account_id FROM vinted_offer_settings WHERE id=1)
             AND liked_at>=?
@@ -844,8 +845,10 @@ def snapshot():
         jobs = [
             dict(row)
             for row in conn.execute(
-                "SELECT * FROM vinted_offer_jobs WHERE account_id=? ORDER BY created DESC,id DESC LIMIT 150",
-                (config["account_id"],),
+                """SELECT * FROM vinted_offer_jobs WHERE account_id=?
+                ORDER BY CASE WHEN status='skipped' AND reason='inquiry_review' AND liked_at>=?
+                    THEN 0 ELSE 1 END,created DESC,id DESC LIMIT 150""",
+                (config["account_id"], history_cutoff(config, time.time())),
             )
         ]
         counts = dict(
@@ -1317,6 +1320,34 @@ class OfferWorker:
                 ),
             )
 
+    @staticmethod
+    def _hold_failed_chat(conn, failed, account, now):
+        # A new send to another buyer for a different item confirms that the
+        # account works again. Do not automatically open the failed chat again.
+        if not failed or failed["reason"] == "inquiry_review":
+            return
+        last_pause = conn.execute(
+            """SELECT happened FROM vinted_offer_events WHERE action='paused'
+            AND reason IN ('restricted','shape') ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        if not last_pause or not conn.execute(
+            """SELECT 1 FROM vinted_offer_jobs WHERE account_id=? AND status='sent'
+            AND offer_id IS NOT NULL AND sent_at>? AND item_id<>? AND recipient_id<>? LIMIT 1""",
+            (account, last_pause[0], failed["item_id"], failed["recipient_id"]),
+        ).fetchone():
+            return
+        changed = conn.execute(
+            """UPDATE vinted_offer_jobs SET status='skipped', reason='inquiry_review',lease_until=0
+            WHERE id=? AND account_id=? AND status IN ('queued','ready') AND conversation_id IS NULL
+            AND transaction_id IS NULL AND offer_id IS NULL AND sent_at IS NULL
+            AND NOT EXISTS(SELECT 1 FROM vinted_offer_events WHERE job_id=vinted_offer_jobs.id
+            AND action IN ('sending','sent','uncertain','opened_on_vinted'))""",
+            (failed["id"], account),
+        )
+        if changed.rowcount:
+            event(conn, "skipped", "inquiry_review", failed["id"], now)
+            logger.info("Vinted offers held unconfirmed chat for review: queue_id=%s", failed["id"])
+
     def claim(self, config):
         now = self.clock()
         with closing(connection()) as conn, conn:
@@ -1342,11 +1373,14 @@ class OfferWorker:
             failed = None
             if fresh["mode"] == "live":
                 failed = conn.execute(
-                    """SELECT item_id,recipient_id FROM vinted_offer_jobs WHERE account_id=?
-                    AND status IN ('queued','ready') AND conversation_id IS NULL
-                    AND reason IN ('restricted','shape') ORDER BY id DESC LIMIT 1""",
-                    (fresh["account_id"],),
+                    """SELECT id,item_id,recipient_id,reason FROM vinted_offer_jobs WHERE account_id=?
+                    AND liked_at>=? AND conversation_id IS NULL AND (
+                        (status IN ('queued','ready') AND reason IN ('restricted','shape'))
+                        OR (status='skipped' AND reason='inquiry_review'))
+                    ORDER BY (status='skipped'),id DESC LIMIT 1""",
+                    (fresh["account_id"], cutoff),
                 ).fetchone()
+                self._hold_failed_chat(conn, failed, fresh["account_id"], now)
             row = conn.execute(
                 "SELECT *,EXISTS(SELECT 1 FROM vinted_offer_events e "
                 "WHERE e.job_id=vinted_offer_jobs.id AND e.action IN ('availability_recheck','inquiry_recheck')) "
@@ -1367,7 +1401,8 @@ class OfferWorker:
                     now - LIKE_DELAY if fresh["mode"] in SEND_MODES else now + 60,
                     now,
                     fresh["mode"],
-                    *(failed or (None, None)),
+                    failed["item_id"] if failed else None,
+                    failed["recipient_id"] if failed else None,
                     (
                         fresh["priority_since"]
                         if fresh["priority_since"] is not None

@@ -155,3 +155,38 @@ class CloudOfferTests(unittest.TestCase):
         offers.pause("shape")
         self.f.enable("live")
         self.assertEqual(self.f.worker.claim(offers.state())["id"], independent)
+
+    def test_old_chat_held_only_after_independent_receipt_then_visible_for_review(self):
+        self.f.enable("live", history="all")
+        failed = self.f.add(at=self.f.now - 450)
+        offers._finish(failed, "queued", "shape")
+        with patch.object(offers.time, "time", return_value=self.f.now):
+            offers.pause("shape")
+        self.f.enable("live", history="all")
+        receipt = self.f.add(item=1002, recipient=333)
+        offers._finish(receipt, "sent", offer_id="9001", sent_at=self.f.now + 1)
+        next_id = self.f.add(item=1003, recipient=444)
+        self.f.now += 181
+        self.assertEqual(self.f.worker.claim(offers.state())["id"], next_id)
+        job = self.f.jobs()[0]
+        self.assertEqual((job["status"], job["reason"]), ("skipped", "inquiry_review"))
+        self.assertIsNone(self.f.worker.claim(offers.state()))
+        self.assertEqual(offers.snapshot()["jobs"][0]["id"], failed)
+        self.assertTrue(offers.recheck(failed))
+        self.assertEqual(self.f.worker.claim(offers.state())["id"], failed)
+
+    def test_old_receipt_or_same_member_does_not_resolve_refusal(self):
+        self.f.enable("live")
+        failed = self.f.add(at=self.f.now - 450)
+        offers._finish(failed, "queued", "restricted")
+        with patch.object(offers.time, "time", return_value=self.f.now):
+            offers.pause("restricted")
+        self.f.enable("live")
+        old = self.f.add(item=1002, recipient=333)
+        offers._finish(old, "sent", offer_id="9001", sent_at=self.f.now - 30)
+        other = self.f.add(item=1003, recipient=222)
+        offers._finish(other, "sent", offer_id="9002", sent_at=self.f.now + 1)
+        next_id = self.f.add(item=1004, recipient=444)
+        self.f.now += 181
+        self.assertEqual(self.f.worker.claim(offers.state())["id"], next_id)
+        self.assertEqual(self.f.jobs()[0]["status"], "queued")
