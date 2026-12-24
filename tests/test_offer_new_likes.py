@@ -115,6 +115,56 @@ class NewLikeSchedulingTests(unittest.TestCase):
         self.tick(1020)
         self.assertEqual(self.sent()[-1], (1020, "1000"))
 
+    def test_just_due_like_overtakes_old_burst_then_burst_beats_history(self):
+        self.f.client.notifications[:0] = [
+            fixture.notification(recipient=444, at=NOW + 2),
+            fixture.notification(recipient=333, at=NOW + 1),
+        ]
+        self.tick(300)
+        self.assertEqual(self.sent(), [(300, "222")])
+        self.f.client.notifications.insert(0, fixture.notification(recipient=555, at=NOW + 200))
+        # At the next scan the fresh favourite is 15 seconds overdue. The
+        # two unsent burst favourites are now more than eight minutes old.
+        self.tick(515, restart=True)
+        self.assertEqual(self.sent(), [(300, "222"), (515, "555")])
+        self.tick(694)
+        self.assertEqual(len(self.f.client.writes()), 2)
+        self.tick(695)
+        self.tick(875, restart=True)
+        self.assertEqual(self.sent()[2:], [(695, "333"), (875, "444")])
+        self.assertEqual(sum(j["status"] == "queued" for j in self.f.jobs()), 370)
+        self.tick(1055)
+        self.assertEqual(self.sent()[-1], (1055, "1000"))
+
+    def test_old_burst_waits_when_new_like_is_due_in_two_minutes(self):
+        self.f.client.notifications.insert(0, fixture.notification(recipient=333, at=NOW + 1))
+        self.tick(300)
+        self.f.client.notifications.insert(0, fixture.notification(recipient=444, at=NOW + 320))
+        self.tick(500, restart=True)
+        self.tick(619)
+        self.assertEqual(self.sent(), [(300, "222")])
+        self.tick(620)
+        self.tick(799)
+        self.assertEqual(self.sent(), [(300, "222"), (620, "444")])
+        self.tick(800)
+        self.assertEqual(self.sent()[-1], (800, "333"))
+
+    def test_old_burst_fills_four_minute_gap_without_delaying_next_favourite(self):
+        self.f.client.notifications[:0] = [
+            fixture.notification(recipient=444, at=NOW + 2),
+            fixture.notification(recipient=333, at=NOW + 1),
+        ]
+        self.tick(300)
+        self.f.client.notifications.insert(0, fixture.notification(recipient=555, at=NOW + 540))
+        self.tick(600, restart=True)
+        self.assertEqual(self.sent(), [(300, "222"), (600, "333")])
+        self.tick(780)
+        self.assertEqual(len(self.f.client.writes()), 2)
+        self.tick(840)
+        self.tick(1020)
+        self.tick(1200)
+        self.assertEqual(self.sent()[2:], [(840, "555"), (1020, "444"), (1200, "1000")])
+
     def test_recovered_listing_does_not_reserve_a_new_like_slot(self):
         self.f.client.notifications = []
         recovered = self.f.add(item=1002, recipient=444, at=NOW)

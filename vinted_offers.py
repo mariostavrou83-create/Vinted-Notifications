@@ -1264,8 +1264,14 @@ def _initialise_live_priority(config, now):
         return current
 
 
+def _fresh_cutoff(config, now):
+    # A new like gets its first available send slot. Once a whole slot has
+    # passed, keep it ahead of history without delaying the next five-minute offer.
+    return max(config["priority_since"] or now, now - LIKE_DELAY - SEND_GAP)
+
+
 def _reserved_slot(conn, config, now, margin):
-    """Return the earliest new-like deadline that a backlog send would block."""
+    """Return the earliest five-minute deadline an older send would block."""
     latest_send = now + SEND_GAP + margin
     return conn.execute(
         """SELECT MIN(MAX(liked_at+?,lease_until)) FROM vinted_offer_jobs j WHERE account_id=?
@@ -1275,7 +1281,7 @@ def _reserved_slot(conn, config, now, margin):
         AND NOT EXISTS (SELECT 1 FROM vinted_offer_events e WHERE e.job_id=j.id
             AND e.action IN ('availability_recheck','inquiry_recheck','sending',
                              'uncertain','sent','opened_on_vinted'))""",
-        (LIKE_DELAY, config["account_id"], max(config["priority_since"] or now, history_cutoff(config, now)),
+        (LIKE_DELAY, config["account_id"], max(_fresh_cutoff(config, now), history_cutoff(config, now)),
          latest_send - LIKE_DELAY, latest_send, config["mode"]),
     ).fetchone()[0]
 
@@ -1486,7 +1492,8 @@ class OfferWorker:
                 "AND offer_id IS NULL AND sent_at IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM vinted_offer_events e WHERE e.job_id=vinted_offer_jobs.id "
                 "AND e.action IN ('sending','uncertain','sent','opened_on_vinted')) "
-                "ORDER BY CASE WHEN liked_at>=? AND NOT availability_recovered THEN 0 ELSE 1 END, "
+                "ORDER BY CASE WHEN liked_at>=? AND NOT availability_recovered THEN 0 "
+                "WHEN liked_at>=? AND NOT availability_recovered THEN 1 ELSE 2 END, "
                 "CASE WHEN conversation_id IS NULL AND (item_id=? OR recipient_id=?) THEN 1 ELSE 0 END, "
                 "CASE WHEN reason='browser_retry' THEN 0 ELSE 1 END,liked_at,id LIMIT 1",
                 (
@@ -1496,6 +1503,7 @@ class OfferWorker:
                     now - LIKE_DELAY if fresh["mode"] in SEND_MODES else now + 60,
                     now,
                     fresh["mode"],
+                    _fresh_cutoff(fresh, now) if fresh["mode"] in SEND_MODES else fresh["priority_since"],
                     fresh["priority_since"] if fresh["priority_since"] is not None else now,
                     failed["item_id"] if failed else None,
                     failed["recipient_id"] if failed else None,
@@ -1506,14 +1514,15 @@ class OfferWorker:
             backlog = bool(row["availability_recovered"] or row["liked_at"] < (
                 fresh["priority_since"] or now
             ))
-            if (fresh["mode"] in SEND_MODES and backlog
+            use_gap = backlog or row["liked_at"] < _fresh_cutoff(fresh, now)
+            if (fresh["mode"] in SEND_MODES and use_gap
                     and _reserved_slot(conn, fresh, now, CHAT_SETUP_MARGIN) is not None):
                 return None
             conn.execute(
                 "UPDATE vinted_offer_jobs SET status='checking',lease_until=? WHERE id=?",
                 (now + LEASE_SECONDS, row["id"]),
             )
-            return dict(row, backlog=backlog)
+            return dict(row, backlog=backlog, use_gap=use_gap)
 
     def process(self, client, config, job):
         sending = False
@@ -1598,7 +1607,7 @@ class OfferWorker:
                 # A slow chat lookup may have used up the available gap.
                 # Keep the validated conversation for a later recheck.
                 if (current["next_send"] > now or
-                        (job.get("backlog") and _reserved_slot(conn, current, now, 5) is not None)):
+                        (job.get("use_gap", job.get("backlog")) and _reserved_slot(conn, current, now, 5) is not None)):
                     conn.execute(
                         "UPDATE vinted_offer_jobs SET status='queued',lease_until=0 WHERE id=?",
                         (job["id"],),
