@@ -11,4 +11,4 @@ RUN pip install --no-cache-dir playwright==1.63.0 \
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browser-runtime PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY offer_browser_service/server.py ./server.py
 USER browser
-CMD ["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp", "python", "server.py"]
+CMD ["xvfb-run", "-a", "-e", "/dev/stderr", "-s", "-screen 0 1280x900x24 -nolisten tcp", "python", "server.py"]

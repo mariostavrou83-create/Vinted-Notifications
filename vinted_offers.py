@@ -1655,8 +1655,10 @@ def run():
     from vinted_offer_listing_recovery import recheck_price_reads_once, run_once
     from vinted_offer_inquiries import recover_obsolete_inquiries_once
     from vinted_offer_browser import preflight
+    from vinted_offer_inbox import probe_once
 
     preflight()
+    probe_once()
 
     try:
         recovery = run_once()
