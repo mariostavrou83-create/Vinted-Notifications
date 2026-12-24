@@ -52,6 +52,10 @@ def call(path, payload=None):
             logger.info("Private inquiry worker response: http=%s", response.status_code)
             if response.status_code == 403 and len(response.content) < 1024 and response.json().get("error") == "vinted_refused":
                 raise VintedRefused()
+            if (path == "/inquiry" and response.status_code == 503 and len(response.content) < 1024
+                    and response.json() == {"error": "browser_not_started"}):
+                # Only the private worker can establish that no inquiry began.
+                raise WorkerUnavailable()
             raise ValueError("Private browser did not confirm the action")
         return response.json()
 
@@ -107,7 +111,7 @@ def create(client, job):
         if not cid:
             raise ValueError("Conversation not confirmed")
     except WorkerUnavailable:
-        raise BuyerError("The private browser is waking up", 503, reason="network") from None
+        raise BuyerError("The private browser is waking up", 503, reason="network", stage="browser_start") from None
     except VintedRefused:
         raise BuyerError("Vinted refused the cloud browser", 403, reason="forbidden") from None
     except Exception as exc:

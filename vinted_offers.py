@@ -49,6 +49,7 @@ MESSAGES = {
     "unavailable": "The item is sold, reserved, hidden or unavailable.",
     "not_owned": "Vinted did not confirm that this item belongs to your connected account.",
     "price": "A valid GBP price could not be confirmed, or the discounted price is below £1.",
+    "browser_retry": "The cloud browser timed out before opening this chat. MSJ will check it again automatically.",
     "inquiry_review": "Vinted did not confirm this chat. It is held for review so other offers can continue.",
     "incomplete_history": "Skipped because the full negotiation history was unavailable.",
     "existing_offer": "This conversation already contains an offer or negotiation.",
@@ -1153,6 +1154,39 @@ def defer_listing(job, now):
                     job["id"], job["item_id"], retry_at)
 
 
+def defer_browser_start(job, now):
+    """Only for a health/startup timeout known to precede any inquiry."""
+    with closing(connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        recent = conn.execute(
+            """SELECT COUNT(*) FROM vinted_offer_events e JOIN vinted_offer_jobs j ON e.job_id=j.id
+            WHERE j.account_id=? AND e.action='browser_retry' AND e.happened>?
+            AND e.happened>COALESCE((SELECT last_sent FROM vinted_offer_settings WHERE id=1),0)""",
+            (job["account_id"], now - 3600),
+        ).fetchone()[0]
+        delay = min(900, SCAN_GAP * 2 ** min(recent, 4))
+        changed = conn.execute(
+            """UPDATE vinted_offer_jobs SET status='queued',reason='browser_retry',lease_until=?
+            WHERE id=? AND account_id=? AND status='checking' AND conversation_id IS NULL
+            AND transaction_id IS NULL AND offer_id IS NULL AND sent_at IS NULL
+            AND NOT EXISTS(SELECT 1 FROM vinted_offer_events WHERE job_id=vinted_offer_jobs.id
+                AND action IN ('sending','uncertain','sent','opened_on_vinted'))""",
+            (now + delay, job["id"], job["account_id"]),
+        )
+        if not changed.rowcount:
+            return
+        event(conn, "browser_retry", "startup", job["id"], now)
+        # Keep discovering likes while the private browser recovers. Never
+        # shorten an existing cooldown or change an owner's selected mode.
+        conn.execute(
+            """UPDATE vinted_offer_settings SET next_send=MAX(next_send,?)
+            WHERE id=1 AND account_id=? AND mode='live'""",
+            (now + delay, job["account_id"]),
+        )
+    logger.warning("Vinted offers browser unavailable before inquiry: queue_id=%s retry_in=%ss",
+                   job["id"], delay)
+
+
 def _wait_after_failure(exc, now):
     delay = getattr(exc, "retry_after", 0)
     if type(delay) not in (int, float) or not math.isfinite(delay) or delay < 0:
@@ -1217,6 +1251,7 @@ class OfferWorker:
         self.coverage = WardrobeCoverage()
         self.item_reader = item_reader or self.inventory.read
         self.storage_notice_after = 0
+        self.queue_log_after = 0
         self.recent_key = None
         self.recent_scan = {"page": 1, "latest": 0, "watermark": 0, "next_scan": 0}
 
@@ -1235,17 +1270,15 @@ class OfferWorker:
         watermark = (
             self.recent_scan["watermark"] if recent else config["scan_watermark"]
         )
+        if watermark > now + 60:
+            watermark = 0
         cutoff = max(history_cutoff(config, now), watermark - LIKE_DELAY)
         if recent:
             cutoff = max(cutoff, config["priority_since"] or 0)
         times = [notification_time(n) for n in rows if isinstance(n, dict)]
         valid_times = [t for t in times if t is not None]
-        latest = max(
-            [
-                self.recent_scan["latest"] if recent else config["scan_latest"],
-                *valid_times,
-            ]
-        )
+        previous = self.recent_scan["latest"] if recent else config["scan_latest"]
+        latest = max((stamp for stamp in [previous, *valid_times] if stamp <= now + 60), default=0)
         pagination = data.get("pagination") or {}
         total_pages = (
             pagination.get("total_pages") if isinstance(pagination, dict) else None
@@ -1254,7 +1287,7 @@ class OfferWorker:
         finished = (len(rows) < PAGE_SIZE and not more) or bool(
             rows and len(valid_times) == len(rows) and max(valid_times) < cutoff
         )
-        unknown = 0
+        unknown = added = 0
         with closing(connection()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             fresh = conn.execute(
@@ -1269,7 +1302,7 @@ class OfferWorker:
                     and cutoff <= match["liked_at"] <= now + 60
                     and match["recipient_id"] != config["account_id"]
                 ):
-                    conn.execute(
+                    inserted = conn.execute(
                         """INSERT OR IGNORE INTO vinted_offer_jobs
                         (account_id,item_id,recipient_id,notification_id,liked_at,created)
                         VALUES (?,?,?,?,?,?)""",
@@ -1282,6 +1315,7 @@ class OfferWorker:
                             now,
                         ),
                     )
+                    added += inserted.rowcount
                 elif (
                     not match
                     and isinstance(notification, dict)
@@ -1291,6 +1325,9 @@ class OfferWorker:
                     )
                 ):
                     unknown += 1
+            if added or unknown or (not recent and finished and page > 2):
+                logger.info("Vinted favourites page: page=%s recent=%s added=%s unsupported=%s complete=%s",
+                            page, recent, added, unknown, finished)
             if recent:
                 self.recent_scan = {
                     "page": 1 if finished else page + 1,
@@ -1304,14 +1341,16 @@ class OfferWorker:
                 return
             conn.execute(
                 """UPDATE vinted_offer_settings SET scan_page=?,scan_latest=?,
-                scan_watermark=CASE WHEN ? THEN MAX(scan_watermark,?) ELSE scan_watermark END,
+                scan_watermark=CASE WHEN ? THEN MAX(?,?) ELSE ? END,
                 next_scan=?,last_scan=?,unknown_notifications=
                 CASE WHEN ? THEN ? ELSE unknown_notifications+? END WHERE id=1""",
                 (
                     1 if finished else page + 1,
                     0 if finished else latest,
                     finished,
+                    watermark,
                     latest,
+                    watermark,
                     now + (SCAN_GAP if finished else PAGE_GAP),
                     now,
                     page == 1,
@@ -1324,7 +1363,7 @@ class OfferWorker:
     def _hold_failed_chat(conn, failed, account, now):
         # A new send to another buyer for a different item confirms that the
         # account works again. Do not automatically open the failed chat again.
-        if not failed or failed["reason"] == "inquiry_review":
+        if not failed:
             return
         last_pause = conn.execute(
             """SELECT happened FROM vinted_offer_events WHERE action='paused'
@@ -1347,6 +1386,7 @@ class OfferWorker:
         if changed.rowcount:
             event(conn, "skipped", "inquiry_review", failed["id"], now)
             logger.info("Vinted offers held unconfirmed chat for review: queue_id=%s", failed["id"])
+            return True
 
     def claim(self, config):
         now = self.clock()
@@ -1374,13 +1414,13 @@ class OfferWorker:
             if fresh["mode"] == "live":
                 failed = conn.execute(
                     """SELECT id,item_id,recipient_id,reason FROM vinted_offer_jobs WHERE account_id=?
-                    AND liked_at>=? AND conversation_id IS NULL AND (
-                        (status IN ('queued','ready') AND reason IN ('restricted','shape'))
-                        OR (status='skipped' AND reason='inquiry_review'))
-                    ORDER BY (status='skipped'),id DESC LIMIT 1""",
+                    AND liked_at>=? AND conversation_id IS NULL
+                    AND status IN ('queued','ready') AND reason IN ('restricted','shape')
+                    ORDER BY id DESC LIMIT 1""",
                     (fresh["account_id"], cutoff),
                 ).fetchone()
-                self._hold_failed_chat(conn, failed, fresh["account_id"], now)
+                if self._hold_failed_chat(conn, failed, fresh["account_id"], now):
+                    failed = None
             row = conn.execute(
                 "SELECT *,EXISTS(SELECT 1 FROM vinted_offer_events e "
                 "WHERE e.job_id=vinted_offer_jobs.id AND e.action IN ('availability_recheck','inquiry_recheck')) "
@@ -1393,7 +1433,7 @@ class OfferWorker:
                 "AND e.action IN ('sending','uncertain','sent','opened_on_vinted')) "
                 "ORDER BY CASE WHEN conversation_id IS NULL AND (item_id=? OR recipient_id=?) THEN 1 ELSE 0 END, "
                 "CASE WHEN liked_at>=? AND NOT availability_recovered "
-                "THEN 0 ELSE 1 END,CASE WHEN ? THEN -liked_at ELSE liked_at END,id LIMIT 1",
+                "THEN 0 ELSE 1 END,CASE WHEN reason='browser_retry' THEN 0 ELSE 1 END,liked_at,id LIMIT 1",
                 (
                     fresh["account_id"],
                     *statuses,
@@ -1408,7 +1448,6 @@ class OfferWorker:
                         if fresh["priority_since"] is not None
                         else now
                     ),
-                    failed is not None,
                 ),
             ).fetchone()
             if not row:
@@ -1583,6 +1622,10 @@ class OfferWorker:
             if exc.pause or sending:
                 pause("uncertain" if sending else exc.reason)
         except buyer.BuyerError as exc:
+            if (not sending and stage == "conversation" and exc.stage == "browser_start"
+                    and exc.reason == "network" and exc.status == 503):
+                defer_browser_start(job, self.clock())
+                return
             _wait_after_failure(exc, self.clock())
             reason = _error_reason(exc)
             if sending:
@@ -1635,6 +1678,17 @@ class OfferWorker:
         now = self.clock()
         _recover(now)
         config = state()
+        if now >= self.queue_log_after:
+            with closing(connection()) as conn:
+                counts = dict(conn.execute(
+                    "SELECT status,COUNT(*) FROM vinted_offer_jobs WHERE account_id=? GROUP BY status",
+                    (config["account_id"],),
+                ))
+            logger.info("Vinted offers queue: mode=%s history=%s waiting=%s sent=%s uncertain=%s page=%s",
+                        config["mode"], config["history"],
+                        sum(counts.get(s, 0) for s in ("queued", "ready", "checking")),
+                        counts.get("sent", 0), counts.get("uncertain", 0), config["scan_page"])
+            self.queue_log_after = now + 180
         if config["mode"] == "paused" or retry_deadline(config) > now:
             return
         recent_key = (config["account_id"], config["revision"])
@@ -1744,6 +1798,7 @@ def run():
     from vinted_offer_audit import log_on_start
     from vinted_offer_listing_recovery import recheck_price_reads_once, run_once
     from vinted_offer_inquiries import recover_obsolete_inquiries_once
+    from vinted_offer_timeout_recovery import run_once as recover_startup_timeouts
 
     try:
         recovery = run_once()
@@ -1757,6 +1812,12 @@ def run():
             logger.info("Vinted offers repaired conversation reads: requeued=%s", inquiry_rechecks)
     except Exception as exc:
         logger.warning("Vinted offers listing recovery unavailable: %s", type(exc).__name__)
+    try:
+        result = recover_startup_timeouts()
+        if result != "not_requested":
+            logger.info("Vinted offers startup recovery: result=%s", result)
+    except Exception as exc:
+        logger.warning("Vinted offers startup recovery unavailable: %s", type(exc).__name__)
     log_on_start()
     worker = OfferWorker()
     logger.info("Vinted offers worker ready: minimum send spacing=%ss", SEND_GAP)

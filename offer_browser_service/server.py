@@ -140,6 +140,7 @@ class NativeInquiry:
         self.started = False
         self.sent = False
         self.stopped = False
+        self.refresh_started = False
 
     def route(self, route):
         request = route.request
@@ -149,6 +150,10 @@ class NativeInquiry:
             if not self.started or self.sent:
                 return route.abort()
             self.sent = True
+        elif request.method == "POST":
+            # The only other permitted write is a session refresh. A timeout
+            # after starting that write cannot be declared safe to repeat.
+            self.refresh_started = True
         return route.continue_()
 
     def terminal_response(self, response):
@@ -189,6 +194,7 @@ class NativeInquiry:
 
 
 def inquiry(data, report):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import sync_playwright
     try:
         cookies, proxy = validate(data)
@@ -202,10 +208,16 @@ def inquiry(data, report):
     print("Native inquiry stage: validated", flush=True)
     print("Native inquiry existing security cookie: present=" + str(any(c["name"] == "datadome" for c in cookies)), flush=True)
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=True, channel="chromium", chromium_sandbox=False, proxy=proxy, timeout=30000,
-            env=browser_environment(),
-        )
+        # Keep 30s launch + 20s homepage + 25s inquiry under the child deadline.
+        try:
+            browser = pw.chromium.launch(
+                headless=True, channel="chromium", chromium_sandbox=False, proxy=proxy, timeout=30000,
+                env=browser_environment(),
+            )
+        except PlaywrightTimeout:
+            print("Native inquiry startup timeout: stage=launch", flush=True)
+            report(503, {"error": "browser_not_started"})
+            return
         try:
             print("Native inquiry stage: browser_started", flush=True)
             context = browser.new_context(locale="en-GB", accept_downloads=False, service_workers="block")
@@ -218,7 +230,33 @@ def inquiry(data, report):
             page.set_default_timeout(5000)
             # Use the site's normal entry page before opening the conversation,
             # allowing its ordinary first-party session initialization to run.
-            open_page(page, "https://www.vinted.co.uk/", "homepage")
+            # A refusal can arrive before DOMContentLoaded. Never turn such a
+            # response or an unconfirmed refresh into a transient startup error.
+            startup_errors = set()
+
+            def observe_startup(response):
+                if not action.started and response.status >= 400 and (
+                    response.status == 403 or response.request.is_navigation_request()
+                    or response.request.method == "POST"
+                ):
+                    startup_errors.add(response.status)
+
+            page.on("response", observe_startup)
+            try:
+                open_page(page, "https://www.vinted.co.uk/", "homepage")
+            except PlaywrightTimeout:
+                if 403 in startup_errors:
+                    raise VintedRefused() from None
+                if startup_errors or action.refresh_started or action.started or action.sent:
+                    raise
+                print("Native inquiry startup timeout: stage=homepage", flush=True)
+                report(503, {"error": "browser_not_started"})
+                return
+            if 403 in startup_errors:
+                raise VintedRefused()
+            if startup_errors:
+                raise ValueError("startup_response")
+            # From here on even a navigation timeout may follow an actual POST.
             cid = action.open(page)
             returned = [c for c in context.cookies() if c["name"] in COOKIE_NAMES]
             report(200, {"conversation_id": cid, "cookies": returned})
