@@ -130,6 +130,40 @@ class SavedSearchResumeTests(DatabaseFixture, unittest.TestCase):
             poller.tick()
             self.assertEqual(list(poller.pending), [3])
 
+    def test_faster_recovery_keeps_one_session_even_when_a_page_runs_late(self):
+        resource_controls.save_rate("0")
+        searches = [(i, "offline", None, None) for i in range(1, 532)]
+        with patch.object(polling, "ThreadPoolExecutor") as pool, patch.object(
+            search_settings, "active_queries", return_value=searches
+        ):
+            submit = pool.return_value.submit
+            submit.side_effect = lambda *_: Future()
+            poller = polling.Poller(Queue())
+            poller.tick()
+            # Earn two starts per second using only completed reads.
+            for _ in range(11):
+                self.budget.server_success(self.now)
+                next(iter(poller.pending.values()))[0].set_result([])
+                self.now += 30
+                poller.tick()
+            self.assertEqual(self.budget.auth_rate, 2)
+            starts = submit.call_count
+            # A slow page must not trigger a second login or queue extra work.
+            self.now += 1
+            poller.tick()
+            self.assertEqual(submit.call_count, starts)
+            next(iter(poller.pending.values()))[0].set_result([])
+            poller.tick()
+            self.assertEqual(submit.call_count, starts + 1)
+            next(iter(poller.pending.values()))[0].set_result([])
+            self.now += 0.25
+            poller.tick()
+            self.assertEqual(submit.call_count, starts + 1)
+            self.now += 0.25
+            poller.tick()
+            self.assertEqual(submit.call_count, starts + 2)
+            pool.assert_called_once_with(max_workers=1)
+
     def test_keyword_positions_are_independent_on_restart(self):
         search_settings.record_health(1, 110, 1, None)
         search_settings.record_health(2, 90, 1, None)

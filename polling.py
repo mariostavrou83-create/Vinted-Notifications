@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from email.utils import parsedate_to_datetime
-from functools import partial
+from functools import cached_property, partial
 from queue import Full
 
 from requests.exceptions import ConnectionError, Timeout
@@ -374,7 +374,6 @@ class Poller:
         self.workers = workers
         self.fetch = fetch
         self.base_fetch = fetch
-        self.executor = ThreadPoolExecutor(max_workers=workers)
         self.pending = {}
         self.next_due = {}
         self.previous_start = {}
@@ -418,6 +417,12 @@ class Poller:
             logger.info(
                 "Starting bounded discovery comparison for up to 30 minutes; alerts unchanged"
             )
+
+    @cached_property
+    def executor(self):
+        # The first active configuration determines the pool size before
+        # any worker can acquire a thread-local catalogue session.
+        return ThreadPoolExecutor(max_workers=self.workers)
 
     def _select_recheck(self, eligible, now):
         """Spend at most one in three existing slots on a second read.
@@ -474,6 +479,13 @@ class Poller:
                     budget.start_gradually()
                 if budget.auth_rate:
                     self.queries = _resume_order(self.queries)
+                    if self.base_fetch is fetch_query:
+                        # A slow read at a higher dispatch rate must not open
+                        # a second guest session and stall the entire queue.
+                        # Bound both the pool and pending work, so checks can
+                        # start sooner without ever queuing behind a slow one.
+                        self.workers = 1
+                        logger.info("Paced saved searches using one worker with a session per market")
                 self.restored_backoff = True
             if self.base_fetch is fetch_query:
                 self.fetch = partial(
