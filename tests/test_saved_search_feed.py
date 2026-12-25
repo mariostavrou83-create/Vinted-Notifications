@@ -65,7 +65,7 @@ class FeedTests(unittest.TestCase):
         self.screen(4, 105)
         self.assertIn(-3, self.feed.hints)
         key, hints = self.dispatch(5)
-        self.assertEqual(key, -2)
+        self.assertEqual(key, -3)
         self.feed.observe(key, self.queries[key][1], [card(105)], hints, 5.4)
         self.assertEqual(self.feed.stats["within5"], 1)
         self.assertEqual(self.feed.stats["confirmed"], 1)
@@ -90,12 +90,50 @@ class FeedTests(unittest.TestCase):
         self.assertFalse(self.feed.due(14))  # Must still let an exact read run.
         self.feed.dispatched([1], 9)
         self.assertTrue(self.feed.due(10))
-        for t in range(12, 129, 4):
+        for t in range(12, 161, 4):
             self.screen(t, 103)
-        self.assertFalse(self.feed.due(135))
-        self.assertTrue(self.feed.due(249))
-        self.screen(249, 104)
+        self.assertFalse(self.feed.due(170))
+        self.assertTrue(self.feed.due(281))
+        self.screen(281, 104)
         self.assertFalse(self.feed.hints)
+
+    def test_exact_page_can_advance_other_searches_without_changing_feed_clock(self):
+        def observed(*ids):
+            self.feed.peers(1, self.queries[1][1], [card(i, "tie shirt") for i in ids],
+                            self.queries, self.states, 4)
+
+        observed(99, 101, 102)
+        self.assertEqual(self.feed.stats["peer_new"], 1)
+        self.assertEqual(set(self.feed.hints), {-2})
+        self.assertEqual(self.feed.last_page, 0)
+        self.assertEqual(self.dispatch(5)[0], -2)
+        observed(102)
+        self.assertFalse(self.feed.hints)
+        self.states[1]["primed"] = False
+        observed(103)
+        self.assertFalse(self.feed.hints)
+
+    def test_coarse_page_never_tightens_a_shared_filter(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        self.feed.configure({
+            1: (1, BASE + "catalog[]=121&size_ids[]=3&price_to=18&search_text=fur"),
+            2: (2, BASE + "catalog[]=12&price_to=12&search_text=trim"),
+        })
+        self.assertEqual(self.feed.scope, 2)
+        self.assertEqual(parse_qs(urlsplit(self.feed.url).query), {
+            "attribute_ids[catalog]": ["12,121"], "order": ["newest_first"],
+            "price_to": ["18.00"], "currency": ["GBP"],
+        })
+
+    def test_partial_scope_is_measured_separately_from_rules(self):
+        self.feed.configure({
+            1: (1, BASE + "catalog[]=121&search_text=fur"),
+            2: (2, BASE + "catalog[]=12&search_text=trim"),
+            3: (3, BASE + "search_text=lace"),
+        })
+        self.assertEqual(self.feed.scope, 2)
+        self.assertEqual(len(self.feed.rules), 3)
 
     def test_hard_error_does_not_loop(self):
         self.feed.failed(1, 400)

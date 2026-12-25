@@ -649,9 +649,13 @@ class Poller:
                 prior = self.recent_reads.get(query_id)
                 needs_second = not prior or prior[1] != search_url or now - prior[0] > 1200
                 self.recent_reads[query_id] = (now, search_url, needs_second)
-                if self.feed and self.feed.url:
+                if self.feed and self.feed.url and not getattr(future, "feed_observed", False):
+                    future.feed_observed = True
                     try:
                         self.feed.observe(query_id, search_url, items, future.feed_hints, now)
+                        self.feed.peers(
+                            query_id, search_url, items, queries, self.processing_states, now
+                        )
                     except Exception as exc:  # noqa: BLE001
                         self.feed.failed(now, None)
                         logger.warning("Fast saved-search learning paused (%s)", type(exc).__name__)
@@ -846,7 +850,7 @@ class Poller:
                     break
         if now - self.last_report >= 30:
             if self.feed and self.feed.url:
-                self.feed.report(len(queries))
+                self.feed.report(len(queries), now)
             if budget.auth_rate:
                 logger.info(
                     "Saved-search coverage since worker start: %s/%s successful within 20m, "

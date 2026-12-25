@@ -20,6 +20,9 @@ _FIELDS = {
     "country_ids": ("country_id",),
     "city_ids": ("city_id",),
 }
+# Keep brand and multiword evidence ahead of a single word even when the
+# latter happens to have every optional structural field on its card.
+_STRONG_HINT = 16
 
 
 def _id(value):
@@ -58,12 +61,15 @@ class Card:
                 "currency_code": getattr(item, "currency", raw.get("currency")),
             }
         self.price = money(price)
+        self.leaf_only = raw.get("catalog_id") is not None and raw.get("category_ids") is None
         self.fields = {}
         for key, names in _FIELDS.items():
             ids = set()
             for name in names:
                 if raw.get(name) is not None:
                     ids.update(_ids(raw[name]))
+                    if name == "category_ids" and ids:
+                        break  # The explicit taxonomy takes precedence over a leaf.
             if ids:
                 self.fields[key] = ids
 
@@ -89,19 +95,25 @@ class _Rule:
                 score = 5
             else:
                 return 0
+            if len(self.words) > 1:
+                score += _STRONG_HINT
         if self.brands:
             if card.brand_id:
                 if card.brand_id not in self.brands:
                     return 0
-                score += 6
+                score += _STRONG_HINT + 6
             elif card.label and any(labels.get(b) == card.label for b in self.brands):
-                score += 4
+                score += _STRONG_HINT + 4
             elif not score or (card.label and all(labels.get(b) for b in self.brands)):
                 return 0
         for key, allowed in self.filters:
             observed = card.fields.get(key)
             if observed:
                 if allowed.isdisjoint(observed):
+                    # A lone leaf cannot rule out an ancestor selected in the
+                    # search. Only strong independent evidence merits a fetch.
+                    if key == "attribute_ids[catalog]" and card.leaf_only and score >= _STRONG_HINT:
+                        continue
                     return 0
                 if key == "attribute_ids[catalog]" or score:
                     score += 1
