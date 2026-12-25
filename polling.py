@@ -241,7 +241,7 @@ def _write_health(health_updates):
                 # Persist the real Retry-After alongside health, without
                 # opening another writer or touching storage from HTTP threads.
                 deadline = budget.auth_deadline
-                if deadline and any(update[-1] for update in health_updates):
+                if deadline > time.time():
                     _save_deadline(conn, deadline)
                 for (
                     scheduler_id,
@@ -398,6 +398,13 @@ class Poller:
         self.was_restricted = False
         self.recover_at = 0.0
         self.shadow = None
+        self.feed = None
+        self.feed_pending = None
+        self.deadline_pending = False
+        if os.environ.get("MSJ_SAVED_SEARCH_FEED") == "1":
+            from saved_search_feed import SavedSearchFeed
+
+            self.feed = SavedSearchFeed()
         self.request_rate = resource_controls.DEFAULT_REQUESTS_PER_SECOND
         self.next_dispatch = 0.0
         self.recent_reads = {}
@@ -455,6 +462,31 @@ class Poller:
                 self.rotation_slots = 0
                 return
 
+    def _collect_feed(self, now):
+        if not self.feed_pending:
+            return
+        future, started, url = self.feed_pending
+        if not future.done():
+            return
+        self.feed_pending = None
+        if future.cancelled():
+            return
+        try:
+            page = future.result()
+        except Exception as exc:  # noqa: BLE001
+            budget.failed_fetch(started)
+            self.deadline_pending = budget.auth_deadline > time.time()
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            self.feed.failed(now, status)
+            logger.warning("Fast saved-search page failed (%s)", status or type(exc).__name__)
+            return
+        if url and self.feed.url == url:
+            try:
+                self.feed.screen(page, self.queries, self.processing_states, now)
+            except Exception as exc:  # noqa: BLE001
+                self.feed.failed(now, None)
+                logger.warning("Fast saved-search screening paused (%s)", type(exc).__name__)
+
     def tick(self):
         now = time.monotonic()
         if now >= self.config_checked:
@@ -493,6 +525,16 @@ class Poller:
                 self.fetch = partial(
                     fetch_query, deadline=3.0 if not self.request_rate else None
                 )
+            if self.feed:
+                enabled = (
+                    self.workers == 1 and budget.auth_rate and not self.request_rate
+                    and len(self.queries) > DEFAULT_WORKERS and self.base_fetch is fetch_query
+                )
+                self.feed.configure(self.queries if enabled else {})
+                if self.feed_pending and self.feed_pending[2] != self.feed.url:
+                    future, started, _ = self.feed_pending
+                    future.cancel()
+                    self.feed_pending = (future, started, None)
             self.config_checked = now + 1
         queries, target, count = self.queries, self.target, self.count
         if self.shadow and budget.auth_rate:
@@ -537,7 +579,8 @@ class Poller:
         effective_target = max(target, target_at_rate)
         if not budget.auth_rate:
             target = effective_target
-        urgent_health = False
+        self._collect_feed(now)
+        urgent_health = self.deadline_pending
         for query_id, (future, started, wall_start, actual_interval) in list(
             self.pending.items()
         ):
@@ -606,6 +649,12 @@ class Poller:
                 prior = self.recent_reads.get(query_id)
                 needs_second = not prior or prior[1] != search_url or now - prior[0] > 1200
                 self.recent_reads[query_id] = (now, search_url, needs_second)
+                if self.feed and self.feed.url:
+                    try:
+                        self.feed.observe(query_id, search_url, items, future.feed_hints, now)
+                    except Exception as exc:  # noqa: BLE001
+                        self.feed.failed(now, None)
+                        logger.warning("Fast saved-search learning paused (%s)", type(exc).__name__)
             except Exception as exc:  # noqa: BLE001
                 # Do not include response bodies, headers or credentials in logs.
                 status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -667,7 +716,7 @@ class Poller:
         # Routine writes share one short transaction per second. Errors, first
         # results and recovery bypass that wait. No connection or write lock is
         # held during network requests or listing processing.
-        if self.pending_health and now >= self.health_retry_at and (
+        if (self.pending_health or self.deadline_pending) and now >= self.health_retry_at and (
             urgent_health or now - self.last_health_write >= HEALTH_FLUSH_SECONDS
         ):
             # Retain only each current query's latest observation while storage
@@ -677,7 +726,7 @@ class Poller:
                     self.pending_health.pop(scheduler_id, None)
             health_updates = [update for _, update in self.pending_health.values()]
             try:
-                if health_updates:
+                if health_updates or self.deadline_pending:
                     # A competing writer cannot stall the fast scheduler for
                     # the normal 15-second critical-transaction timeout.
                     _write_health(health_updates)
@@ -704,6 +753,7 @@ class Poller:
                 for scheduler_id, *_ in health_updates:
                     self.health_written[scheduler_id] = now
                 self.pending_health.clear()
+                self.deadline_pending = False
                 self.last_health_write = now
                 self.health_retry_at = 0.0
 
@@ -745,7 +795,24 @@ class Poller:
                 worker_limit = min(self.workers, RECOVERY_WORKERS)
             else:
                 worker_limit = self.workers
-            slots = max(0, worker_limit - len(self.pending))
+            slots = max(0, worker_limit - len(self.pending) - int(self.feed_pending is not None))
+            if (
+                slots and self.feed and self.feed.url and dispatch_rate >= 1
+                and budget.rate_percent == 100 and budget.last_valid_start >= budget.until
+                and not self.backoff_target
+            ):
+                if self.feed.due(now):
+                    # Share the same worker, authenticated session and dispatch
+                    # clock. Never send this page to the ordinary item queue.
+                    query, size = self.feed.start(now, dispatch_rate)
+                    future = self.executor.submit(self.fetch, query, size)
+                    self.feed_pending = (future, now, query[1])
+                    self.next_dispatch = now + 1 / dispatch_rate
+                    slots = 0
+                elif eligible:
+                    self.feed.prioritise(
+                        eligible, queries, self.processing_states, self.failures, now
+                    )
             if slots and eligible and budget.auth_rate:
                 self._select_recheck(eligible, now)
             for _, _, query_id in eligible[:slots]:
@@ -764,6 +831,8 @@ class Poller:
                 wall_start = time.time()
                 future = self.executor.submit(fetch, queries[query_id], count)
                 future.search_url = url
+                if self.feed:
+                    future.feed_hints = self.feed.dispatched(group, now)
                 self.coalesced += len(group) - 1
                 for q in group:
                     previous = self.previous_start.get(q)
@@ -776,6 +845,8 @@ class Poller:
                     self.next_dispatch = now + 1 / dispatch_rate
                     break
         if now - self.last_report >= 30:
+            if self.feed and self.feed.url:
+                self.feed.report(len(queries))
             if budget.auth_rate:
                 logger.info(
                     "Saved-search coverage since worker start: %s/%s successful within 20m, "
