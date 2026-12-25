@@ -31,6 +31,7 @@ HEALTH_BUSY_TIMEOUT_MS = 50
 SERVER_RECOVERY_SUCCESSES = 20
 RATE_RECOVERY_SECONDS = 600
 AUTH_RECOVERY_SECONDS = 300
+PACED_LARGE_QUEUE_LIMIT = 2
 AUTH_RESTART_WINDOW = 1800
 AUTH_DEADLINE_KEY = "vinted_catalogue_auth_cooldown_until"
 RECOVERY_SAMPLE_SECONDS = 300
@@ -404,6 +405,7 @@ class Poller:
         self.processing_states = {}
         self.processed_pages = {}
         self.reused_pages = 0
+        self.coalesced = 0
         self.health_written = {}
         self.pending_health = {}
         self.last_health_write = time.monotonic()
@@ -506,7 +508,12 @@ class Poller:
                 )
                 self.shadow.close()
                 self.shadow = None
-        dispatch_rate = budget.dispatch_rate(self.request_rate, now)
+        # Keep the large fast-mode rotation below the observed burst of 429s.
+        # Apply the ceiling before calculating any provider-imposed reductions.
+        ceiling = self.request_rate
+        if budget.auth_rate and not ceiling and len(queries) > DEFAULT_WORKERS:
+            ceiling = PACED_LARGE_QUEUE_LIMIT
+        dispatch_rate = budget.dispatch_rate(ceiling, now)
         target_at_rate = len(queries) / dispatch_rate if dispatch_rate else 0
         restricted = budget.recovery_remaining() > 0
         if restricted and not self.was_restricted:
@@ -716,7 +723,7 @@ class Poller:
             # Queue or storage waits can outlast a dispatch slot. Pace from
             # this actual start and recheck for refusals received mid-tick.
             now = time.monotonic()
-            dispatch_rate = budget.dispatch_rate(self.request_rate, now)
+            dispatch_rate = budget.dispatch_rate(ceiling, now)
         if not budget.remaining() and (
             not dispatch_rate or now >= self.next_dispatch
         ):
@@ -742,20 +749,27 @@ class Poller:
             if slots and eligible and budget.auth_rate:
                 self._select_recheck(eligible, now)
             for _, _, query_id in eligible[:slots]:
-                previous = self.previous_start.get(query_id)
-                actual_interval = None if previous is None else now - previous
-                self.previous_start[query_id] = now
                 fetch = self.fetch
+                url = queries[query_id][1]
+                group = [query_id]
                 if self.base_fetch is fetch_query and not self.shadow:
-                    state = self.processing_states.get(query_id)
+                    # Only simultaneous, already-due checks for the exact same
+                    # market and URL may share a single outbound catalogue page.
+                    if self.workers == 1 and budget.auth_rate and url.startswith("https://"):
+                        group.extend(q for _, _, q in eligible[1:] if queries[q][1] == url)
+                    # Each recipient has an independent committed frontier, so
+                    # the worker cannot omit items using just the first one.
+                    state = self.processing_states.get(query_id) if len(group) == 1 else None
                     fetch = partial(fetch, frontier=dict(state) if state else None)
-                self.pending[query_id] = (
-                    self.executor.submit(fetch, queries[query_id], count),
-                    now,
-                    time.time(),
-                    actual_interval,
-                )
-                self.pending[query_id][0].search_url = queries[query_id][1]
+                wall_start = time.time()
+                future = self.executor.submit(fetch, queries[query_id], count)
+                future.search_url = url
+                self.coalesced += len(group) - 1
+                for q in group:
+                    previous = self.previous_start.get(q)
+                    actual_interval = None if previous is None else now - previous
+                    self.previous_start[q] = now
+                    self.pending[q] = (future, now, wall_start, actual_interval)
                 self.rotation_slots = min(3, self.rotation_slots + 1)
                 # One global slot, with no burst credits after idle time or errors.
                 if dispatch_rate:
@@ -765,10 +779,11 @@ class Poller:
             if budget.auth_rate:
                 logger.info(
                     "Saved-search coverage since worker start: %s/%s successful within 20m, "
-                    "%s checked again inside the freshness window",
+                    "%s checked again inside the freshness window, %s identical requests saved",
                     sum(now - row[0] < 1200 for row in self.recent_reads.values()),
                     len(queries),
                     sum(now - row[0] < 1200 and not row[2] for row in self.recent_reads.values()),
+                    self.coalesced,
                 )
             intervals = sorted(self.intervals)
             durations = sorted(self.durations)

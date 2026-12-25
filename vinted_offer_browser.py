@@ -19,6 +19,10 @@ class VintedRefused(Exception):
     pass
 
 
+class InquiryPostRefused(VintedRefused):
+    pass
+
+
 def await_worker(session):
     # Railway may need to wake this private service. Only the read-only health
     # request is retried; the conversation POST is submitted at most once.
@@ -50,7 +54,10 @@ def call(path, payload=None):
                                 timeout=(5, 100), allow_redirects=False)
         if response.status_code != 200 or len(response.content) > 65536:
             logger.info("Private inquiry worker response: http=%s", response.status_code)
-            if response.status_code == 403 and len(response.content) < 1024 and response.json().get("error") == "vinted_refused":
+            if response.status_code == 403 and len(response.content) < 1024:
+                if (path == "/inquiry" and response.json() ==
+                        {"error": "vinted_refused", "stage": "inquiry_post"}):
+                    raise InquiryPostRefused()
                 raise VintedRefused()
             if (path == "/inquiry" and response.status_code == 503 and len(response.content) < 1024
                     and response.json() == {"error": "browser_not_started"}):
@@ -112,6 +119,8 @@ def create(client, job):
             raise ValueError("Conversation not confirmed")
     except WorkerUnavailable:
         raise BuyerError("The private browser is waking up", 503, reason="network", stage="browser_start") from None
+    except InquiryPostRefused:
+        raise BuyerError("Vinted declined this inquiry", 403, reason="forbidden", stage="inquiry_post") from None
     except VintedRefused:
         raise BuyerError("Vinted refused the cloud browser", 403, reason="forbidden") from None
     except Exception as exc:

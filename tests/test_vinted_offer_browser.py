@@ -85,6 +85,26 @@ class InquiryResponseTests(unittest.TestCase):
         page.get_by_role.assert_not_called()
         page.goto.assert_called_once()
 
+    def test_report_only_a_bound_json_post_denial_as_declined_inquiry(self):
+        from offer_browser_service.server import InquiryPostRefused
+
+        for method, headers, classified in (
+            ("POST", {}, True),
+            ("POST", {"content-type": "text/html"}, False),
+            ("POST", {"retry-after": "3600"}, False),
+            ("POST", {"cf-mitigated": "challenge"}, False),
+            ("OPTIONS", {}, False),
+        ):
+            with self.subTest(method=method, headers=headers):
+                action = NativeInquiry(JOB)
+                response = self.response(method, 403)
+                response.headers.update(headers)
+                with self.assertRaises(VintedRefused) as caught:
+                    action.open(self.page(action, [response]))
+                self.assertEqual(isinstance(caught.exception, InquiryPostRefused), classified)
+                response.json.assert_not_called()
+                response.text.assert_not_called()
+
     def test_preflight_alone_errors_and_unknown_results_do_not_confirm(self):
         for response, send in [
             (self.response("OPTIONS", 204), True),
@@ -129,6 +149,21 @@ class InquiryResponseTests(unittest.TestCase):
             session.post.return_value = Mock(status_code=403, content=b'{"error":"vinted_refused"}')
             session.post.return_value.json.return_value = {"error": "vinted_refused"}
             with self.assertRaises(CloudRefused):
+                call("/inquiry", JOB)
+            session.post.assert_called_once()
+
+    @patch.dict("os.environ", {"MSJ_BROWSER_TOKEN": "x" * 40})
+    def test_inquiry_denial_stage_survives_private_response_without_retry(self):
+        from vinted_offer_browser import InquiryPostRefused
+        with patch("vinted_offer_browser.requests.Session") as factory:
+            session = factory.return_value.__enter__.return_value
+            session.get.return_value = Mock(status_code=200)
+            session.get.return_value.json.return_value = {"ready": True}
+            session.post.return_value = Mock(status_code=403, content=b"offline")
+            session.post.return_value.json.return_value = {
+                "error": "vinted_refused", "stage": "inquiry_post"
+            }
+            with self.assertRaises(InquiryPostRefused):
                 call("/inquiry", JOB)
             session.post.assert_called_once()
 

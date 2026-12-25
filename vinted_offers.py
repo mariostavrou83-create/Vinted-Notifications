@@ -9,6 +9,7 @@ transaction. The existing account lock protects encrypted session rotations.
 import calendar
 import logging
 import math
+import os
 import re
 import sqlite3
 import time
@@ -902,12 +903,85 @@ def snapshot():
     }
 
 
+def _hold_declined_inquiry(job, config, now):
+    """Quarantine the exact denied chat, even across process restarts."""
+    with closing(connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        held = conn.execute(
+            """UPDATE vinted_offer_jobs SET status='skipped',reason='inquiry_review',
+            lease_until=0,checked_at=? WHERE id=? AND account_id=? AND status='checking'
+            AND conversation_id IS NULL AND transaction_id IS NULL AND offer_id IS NULL
+            AND sent_at IS NULL AND NOT EXISTS (SELECT 1 FROM vinted_offer_events
+            WHERE job_id=? AND action IN ('sending','sent','uncertain','opened_on_vinted'))""",
+            (now, job["id"], config["account_id"], job["id"]),
+        ).rowcount
+        if held:
+            event(conn, "skipped", "inquiry_review", job["id"], now)
+        # Do not replace a concurrent owner pause or an account switch.
+        if conn.execute(
+            """UPDATE vinted_offer_settings SET mode='paused',pause_reason='restricted',
+            revision=revision+1 WHERE id=1 AND mode='live' AND account_id=? AND revision=?""",
+            (config["account_id"], config["revision"]),
+        ).rowcount:
+            event(conn, "paused", "restricted", job["id"] if held else None, now)
+            logger.warning("Vinted offers paused after a declined inquiry; held=%s", bool(held))
+
+
+def _unrelated_after_renewal(conn, config, control, now):
+    """An isolated rejected inquiry can never be replayed automatically.
+
+    Wait for an independent successful seller renewal and subsequent identity
+    verification. A heartbeat, service restart or elapsed time is insufficient.
+    Other refusals still require the existing explicit reconnect.
+    """
+    at = control["happened"]
+    if now < at + 900 or retry_deadline(config) > now:
+        return None
+    job_id = control["job_id"]
+    if job_id is None:
+        # Legacy events omitted the failure stage. Accept only a privately
+        # reviewed job/time pair, never a general request to clear restrictions.
+        reviewed = os.getenv("MSJ_OFFERS_REVIEWED_INQUIRY", "")
+        if not re.fullmatch(r"[1-9][0-9]{0,17}:[0-9]{10}", reviewed):
+            return None
+        job_id, timestamp = map(int, reviewed.split(":"))
+        if abs(timestamp - at) > 3 or now - at > 86400:
+            return None
+    renewal = buyer._stored_auth_event(conn, "buyer_auth_result_renewal")
+    if not (renewal and renewal["kind"] == "renewal" and renewal["reason"] == "renewed"
+            and renewal["http_status"] == 200 and at < renewal["checked"] <= now
+            and seller_verified_after(conn, config["account_id"], renewal["checked"], now)):
+        return None
+    # Two refusals without a confirmed intervening send are not isolated.
+    # Do not treat routine connection maintenance as permission to retry.
+    previous = conn.execute(
+        """SELECT MAX(happened) FROM vinted_offer_events
+        WHERE id<? AND action='paused' AND reason='restricted'""", (control["id"],)
+    ).fetchone()[0]
+    if not conn.execute(
+        """SELECT 1 FROM vinted_offer_jobs WHERE account_id=? AND status='sent'
+        AND offer_id IS NOT NULL AND sent_at>? AND sent_at<=? LIMIT 1""",
+        (config["account_id"], max(previous or 0, at - 3600), at),
+    ).fetchone():
+        return None
+    status, reason = ("skipped", "inquiry_review") if control["job_id"] else ("queued", "restricted")
+    if not conn.execute(
+        """SELECT 1 FROM vinted_offer_jobs WHERE id=? AND account_id=? AND status=? AND reason=?
+        AND created<=? AND lease_until<=? AND recipient_id<>account_id AND conversation_id IS NULL
+        AND transaction_id IS NULL AND offer_id IS NULL AND sent_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM vinted_offer_events WHERE job_id=?
+            AND action IN ('sending','sent','uncertain','opened_on_vinted','recheck'))""",
+        (job_id, config["account_id"], status, reason, at, now, job_id),
+    ).fetchone():
+        return None
+    return job_id
+
+
 def _recover_auth(conn, now):
     """Restore a read pause using evidence newer than that exact pause.
 
-    Authentication expiry can recover after a verified account check. A
-    refusal requires an explicit, verified owner reconnect; routine identity
-    checks must never keep reopening a refused offers endpoint.
+    Authentication expiry can recover after a verified account check.
+    General refusals require an explicit, verified owner reconnect.
     """
     config = conn.execute(
         "SELECT * FROM vinted_offer_settings WHERE id=1"
@@ -916,7 +990,7 @@ def _recover_auth(conn, now):
     if config["mode"] != "paused" or reason not in ("auth", "restricted", "cookie_scope"):
         return
     control = conn.execute(
-        "SELECT id,action,reason,happened FROM vinted_offer_events WHERE action IN ('live','inbox','preview','paused') ORDER BY id DESC LIMIT 1"
+        "SELECT id,action,reason,happened,job_id FROM vinted_offer_events WHERE action IN ('live','inbox','preview','paused') ORDER BY id DESC LIMIT 1"
     ).fetchone()
     active = conn.execute(
         "SELECT id,action FROM vinted_offer_events WHERE action IN ('live','inbox','preview') ORDER BY id DESC LIMIT 1"
@@ -936,6 +1010,7 @@ def _recover_auth(conn, now):
         and control["happened"] < account["verified_at"] <= now
     ):
         return
+    held = None
     if reason in ("restricted", "cookie_scope"):
         reconnect = conn.execute(
             f"SELECT buyer_id,checked FROM {account_table('vinted_buyer_event')} "
@@ -946,7 +1021,11 @@ def _recover_auth(conn, now):
             and reconnect["buyer_id"] == config["account_id"]
             and control["happened"] < reconnect["checked"] <= now
         ):
-            return
+            if reason != "restricted" or active["action"] != "live":
+                return
+            held = _unrelated_after_renewal(conn, config, control, now)
+            if not held:
+                return
     # Older uncertain jobs remain quarantined after an explicit owner resume.
     # A current/unrecorded uncertain write or any in-flight write blocks recovery.
     uncertain = conn.execute(
@@ -970,6 +1049,22 @@ def _recover_auth(conn, now):
         ),
     ).rowcount
     if updated:
+        if held:
+            if not control["job_id"]:
+                changed = conn.execute(
+                    """UPDATE vinted_offer_jobs SET status='skipped',reason='inquiry_review',
+                    lease_until=0 WHERE id=? AND status='queued' AND reason='restricted'""",
+                    (held,),
+                ).rowcount
+                if not changed:
+                    raise sqlite3.OperationalError("Reviewed inquiry changed during recovery")
+                event(conn, "skipped", "inquiry_review", held, now)
+            conn.execute(
+                "UPDATE vinted_offer_settings SET next_scan=0,scan_page=1,scan_latest=0 WHERE id=1"
+            )
+            event(conn, "resumed", "other_favourites", held, now)
+            logger.info("Vinted offers resumed for other favourites after verified seller renewal")
+            return
         event(conn, "resumed", reason, now=now)
         logger.info(
             "Vinted offers resumed after verified same-account session recovery: mode=%s reason=%s",
@@ -1674,6 +1769,11 @@ class OfferWorker:
             if exc.pause or sending:
                 pause("uncertain" if sending else exc.reason)
         except buyer.BuyerError as exc:
+            if (not sending and stage == "conversation" and config["mode"] == "live"
+                    and exc.stage == "inquiry_post" and exc.status == 403
+                    and exc.reason == "forbidden" and not exc.retry_after):
+                _hold_declined_inquiry(job, config, self.clock())
+                return
             if (not sending and stage == "conversation" and exc.stage == "browser_start"
                     and exc.reason == "network" and exc.status == 503):
                 defer_browser_start(job, self.clock())

@@ -987,6 +987,124 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
                 self.assertEqual(offers.state()["mode"], "paused")
         self.factory.assert_not_called()
 
+    def declined_chat(self, *, legacy=False):
+        self.enable(history="three_months")
+        previous = self.add(item=1010, recipient=230, at=NOW - 1800)
+        offers._finish(previous, "sent", offer_id="800", sent_at=NOW - 360)
+        failed = self.add(at=NOW - 1200)
+        other = self.add(item=1002, recipient=223, at=NOW - 900)
+        if legacy:
+            offers._finish(failed, "queued", "restricted")
+            with patch.object(offers.time, "time", return_value=NOW):
+                offers.pause("restricted")
+        else:
+            def refuse(method, path, body):
+                if path == "/messaging/main/inquiries":
+                    raise buyer.BuyerError("declined", 403, reason="forbidden", stage="inquiry_post")
+            self.client.fail = refuse
+            self.worker.tick()
+            self.client.fail = None
+            self.assertEqual(self.jobs()[1]["reason"], "inquiry_review")
+            self.assertEqual(self.jobs()[1]["status"], "skipped")
+        self.assertEqual(offers.state()["mode"], "paused")
+        self.assertFalse(self.client.writes())
+        return failed, other
+
+    def renew_seller(self, when):
+        with patch.object(buyer.time, "time", return_value=when):
+            buyer.record_auth("renewed", "renewal", 200)
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET verified_at=? WHERE id=1", (when + 1,))
+
+    def test_isolated_refusal_holds_chat_and_requires_later_renewal_and_identity(self):
+        failed, other = self.declined_chat()
+        self.now = NOW + 901
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET verified_at=?", (NOW + 200,))
+        self.worker.tick()
+        self.assertEqual(offers.state()["mode"], "paused")
+        self.renew_seller(NOW + 300)
+        offers._recover(NOW + 899)
+        self.assertEqual(offers.state()["mode"], "paused")
+        self.worker.tick()
+        self.assertEqual(offers.state()["mode"], "live")
+        self.assertEqual([j["id"] for j in self.jobs() if j["reason"] == "inquiry_review"], [failed])
+        self.assertEqual(self.jobs()[-1]["id"], other)
+        self.assertEqual(self.jobs()[-1]["status"], "sent")
+        self.assertEqual(self.client.recipient_id, "223")
+        self.assertEqual(len(self.client.writes()), 1)
+        self.now += 3600
+        self.worker.tick()
+        self.assertEqual(len(self.client.writes()), 1)
+
+    def test_reviewed_legacy_pause_is_scoped_to_exact_job_and_time(self):
+        failed, other = self.declined_chat(legacy=True)
+        self.renew_seller(NOW + 100)
+        self.now += 3600
+        for value in ("", "1", f"{other}:{int(NOW)}", f"{failed}:{int(NOW) - 100}"):
+            with patch.dict("os.environ", MSJ_OFFERS_REVIEWED_INQUIRY=value):
+                self.worker.tick()
+                self.assertEqual(offers.state()["mode"], "paused")
+        with patch.dict("os.environ", MSJ_OFFERS_REVIEWED_INQUIRY=f"{failed}:{int(NOW)}"):
+            self.worker.tick()
+            self.assertEqual(offers.state()["mode"], "live")
+            self.assertEqual(self.jobs()[1]["reason"], "inquiry_review")
+            self.assertEqual(self.client.recipient_id, "223")
+            self.assertEqual(len(self.client.writes()), 1)
+            offers.pause("")
+            self.worker.tick()
+            self.assertEqual(offers.state()["mode"], "paused")
+
+    def test_second_decline_without_intervening_success_stays_paused(self):
+        self.declined_chat()
+        self.renew_seller(NOW + 100)
+        self.now += 1800
+        offers._recover(self.now)
+        config = offers.state()
+        self.assertEqual(config["mode"], "live")
+        job = self.worker.claim(config)
+        offers._hold_declined_inquiry(job, config, self.now)
+        self.renew_seller(self.now + 100)
+        self.now += 1800
+        self.worker.tick()
+        self.assertEqual(offers.state()["mode"], "paused")
+        self.assertFalse(self.client.writes())
+
+    def test_declined_inquiry_does_not_clear_account_or_send_holds(self):
+        self.declined_chat()
+        self.renew_seller(NOW + 100)
+        self.now += 2000
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET user_id='other'")
+        self.worker.tick()
+        self.assertEqual(offers.state()["mode"], "paused")
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_buyer SET user_id='111'")
+            conn.execute("UPDATE vinted_offer_jobs SET status='uncertain' WHERE item_id='1002'")
+        self.worker.tick()
+        self.assertEqual(offers.state()["mode"], "paused")
+        self.assertFalse(self.client.writes())
+
+    def test_buyer_renewal_cannot_release_separate_sellers_inquiry_hold(self):
+        import vinted_accounts
+        import vinted_seller
+
+        self.declined_chat()
+        with closing(search_settings.connection()) as conn, conn:
+            vinted_accounts.preserve_seller(conn)
+            conn.execute("UPDATE vinted_buyer SET user_id='222'")
+            conn.execute("UPDATE vinted_seller SET verified_at=?", (NOW + 500,))
+        self.renew_seller(NOW + 100)  # The original table now belongs to the buyer.
+        self.now += 1200
+        offers._recover(self.now)
+        self.assertEqual(offers.state()["mode"], "paused")
+        with patch.object(buyer.time, "time", return_value=NOW + 400):
+            vinted_seller.record_auth("renewed", "renewal", 200)
+        offers._recover(self.now)
+        self.assertEqual(offers.state()["mode"], "live")
+        self.assertEqual(self.jobs()[1]["reason"], "inquiry_review")
+        self.assertFalse(self.client.writes())
+
     def test_automatic_connection_confirmation_does_not_reopen_refused_offers(self):
         self.enable()
         with patch.object(offers.time, "time", return_value=NOW):

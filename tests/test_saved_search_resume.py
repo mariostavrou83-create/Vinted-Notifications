@@ -5,6 +5,7 @@ import unittest
 from concurrent.futures import Future
 from contextlib import closing
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
@@ -329,3 +330,70 @@ class SavedSearchResumeTests(DatabaseFixture, unittest.TestCase):
             self.assertEqual(self.budget.last_valid_start, float("-inf"))
             client.session.close.assert_called_once()
             client.session.get.assert_called_once()
+
+    def test_duplicate_due_pages_are_fetched_once_with_independent_frontiers(self):
+        url = "https://www.vinted.co.uk/catalog?search_text=fur&price_to=20"
+        queue = Queue()
+        worker = Mock()
+        worker.submit.side_effect = lambda *_: Future()
+        with patch.object(polling, "ThreadPoolExecutor", return_value=worker), patch.object(
+            polling, "_write_health"
+        ):
+            poller = polling.Poller(queue, workers=1)
+            self.budget.start_gradually()
+            poller.config_checked = float("inf")
+            poller.request_rate, poller.target = 0, 1
+            poller.queries = {
+                1: (1, url), -2: (2, url, None, None, 2),
+                3: (3, url + "&brand_ids[]=1"), 4: (4, url),
+            }
+            poller.next_due = {1: 1, -2: 2, 3: 3, 4: self.now + 10}
+            poller.processing_states = {
+                key: {"primed": 1, "url": url, "max_item_id": maximum, "revision": 1}
+                for key, maximum in [(1, 700), (-2, 500)]
+            }
+            poller.tick()
+            self.assertEqual(worker.submit.call_count, 1)
+            self.assertIsNone(worker.submit.call_args.args[0].keywords["frontier"])
+            self.assertEqual(set(poller.pending), {1, -2})
+            self.assertIs(poller.pending[1][0], poller.pending[-2][0])
+            items = [SimpleNamespace(id=i, is_new_item=lambda: True) for i in (800, 600)]
+            poller.pending[1][0].set_result(polling.FetchedPage(items, 100, 100))
+            poller.tick()
+            first, second = queue.get_nowait(), queue.get_nowait()
+            self.assertEqual([i.id for i in first[0]], [800])
+            self.assertEqual([i.id for i in second[0]], [800, 600])
+            self.assertEqual(first[1:4], (1, url, None))
+            self.assertEqual(second[1:4], (2, url, 2))
+            self.assertEqual(set(poller.recent_reads), {1, -2})
+            self.assertTrue(queue.empty())
+            self.now += 1
+            poller.tick()
+            self.assertEqual(list(poller.pending), [3])
+            self.assertEqual(worker.submit.call_count, 2)
+
+    def test_large_fast_rotation_has_a_sustainable_ceiling_and_honours_rate_limits(self):
+        self.budget.start_gradually()
+        with patch.object(polling, "ThreadPoolExecutor") as pool, patch.object(
+            polling, "_write_health"
+        ):
+            pool.return_value.submit.side_effect = lambda *_: Future()
+            poller = polling.Poller(Queue(), workers=1)
+            poller.config_checked = float("inf")
+            poller.request_rate, poller.target = 0, 1
+            poller.queries = {i: (i, "offline") for i in range(1, 532)}
+            poller.next_due = dict.fromkeys(poller.queries, 0)
+            for _ in range(31):
+                self.budget.server_success(self.now)
+                poller.tick()
+                next(iter(poller.pending.values()))[0].set_result([])
+                self.now += 30
+            self.assertEqual(self.budget.auth_rate, 2)
+            self.budget.pause(150, rate_limited=True)
+            self.now += 149
+            poller.tick()
+            self.assertFalse(poller.pending)
+            self.now += 1
+            poller.tick()
+            self.assertEqual(len(poller.pending), 1)
+            self.assertEqual(poller.next_dispatch, self.now + 1)

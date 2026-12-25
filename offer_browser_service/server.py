@@ -35,6 +35,10 @@ class VintedRefused(Exception):
     pass
 
 
+class InquiryPostRefused(VintedRefused):
+    """The selected chat POST was refused before any offer could be attempted."""
+
+
 def refusal_media(response):
     media = response.headers.get("content-type", "").split(";", 1)[0].lower()
     return media if media in {"text/html", "text/plain", "application/json"} else "other"
@@ -180,6 +184,15 @@ class NativeInquiry:
         response = result.value
         if response.status == 403:
             print("Native inquiry refusal media: " + refusal_media(response), flush=True)
+            # Preserve the failure stage only. Never inspect the refusal body
+            # or classify navigation, preflight or a challenge page as a POST.
+            if (self.sent and response.request.method == "POST"
+                    and request_allowed(response.request, self.job)
+                    and refusal_media(response) == "application/json"
+                    and not any(key in response.headers for key in (
+                        "retry-after", "www-authenticate", "cf-mitigated", "x-datadome"
+                    ))):
+                raise InquiryPostRefused()
             raise VintedRefused()
         if (not 200 <= response.status < 300 or response.request.method != "POST"
                 or not self.sent or not request_allowed(response.request, self.job)):
@@ -260,6 +273,8 @@ def inquiry(data, report):
             cid = action.open(page)
             returned = [c for c in context.cookies() if c["name"] in COOKIE_NAMES]
             report(200, {"conversation_id": cid, "cookies": returned})
+        except InquiryPostRefused:
+            report(403, {"error": "vinted_refused", "stage": "inquiry_post"})
         except VintedRefused:
             report(403, {"error": "vinted_refused"})
         finally:
