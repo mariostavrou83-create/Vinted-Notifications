@@ -5,6 +5,7 @@ evidence to move an eligible check earlier. The original query must still
 return the listing and pass the usual filtering and freshness checks.
 """
 
+import os
 from collections import Counter, deque
 from dataclasses import dataclass
 from urllib.parse import urlencode
@@ -19,7 +20,7 @@ SCREEN_SECONDS = 3.35  # Seven paced slots at two per second, four on warm-up.
 HINT_SECONDS = 12
 
 
-def common_page(host, rules):
+def common_page(host, rules, *, wide=False):
     """A superset of every rule. Union values within a filter, never across
     filters. An unconstrained rule means that filter must be left off.
     """
@@ -32,7 +33,7 @@ def common_page(host, rules):
         rows = [r.brands if field == "brand" else dict(r.filters).get(key) for r in rules]
         if all(rows):
             accepted = set().union(*rows)
-            if len(accepted) <= 60:
+            if wide or len(accepted) <= 60:
                 params[key] = ",".join(sorted(accepted))
     return f"https://{host}/catalog?" + urlencode(params)
 
@@ -65,6 +66,25 @@ def grouped_pages(host, rules):
     return pages
 
 
+def blended_pages(host, rules):
+    """Cover each query once. Keep all brand IDs even for large unions.
+
+    The second page is for searches unrestricted by brand. Including them
+    in the first would remove its most selective common field. Do not drop
+    filters to fit an oversized request. Fall back to smaller scopes instead.
+    """
+    pages = {}
+    for branded in (True, False):
+        keys = {q for q, r in rules.items() if bool(r.brands) == branded}
+        if not keys:
+            continue
+        url = common_page(host, [rules[q] for q in keys], wide=True)
+        if len(url) > 1800 or not compile_rule(url):
+            return {}
+        pages.setdefault(url, set()).update(keys)
+    return pages
+
+
 @dataclass(frozen=True)
 class Hint:
     at: float
@@ -73,6 +93,7 @@ class Hint:
     url: str
     revision: int
     peer: bool = False
+    home: bool = False
 
 
 class SavedSearchFeed:
@@ -99,6 +120,13 @@ class SavedSearchFeed:
         self.last_signal = None
         self.signal_intervals = []
         self.config = None
+        self.try_blends = os.environ.get("MSJ_SEARCH_BLENDS") == "1"
+        self.blended = False
+        self.exact_left = 0
+        self.cycles = []
+        self.home = None
+        self.home_retry_at = 0
+        self.unsupported = set()
 
     def configure(self, queries):
         config = {q: (row[0], row[1]) for q, row in queries.items()}
@@ -109,7 +137,10 @@ class SavedSearchFeed:
         hosts = Counter(rule.host for rule in rules.values() if rule)
         host = hosts.most_common(1)[0][0] if hosts else None
         self.rules = {q: r for q, r in rules.items() if r and r.host == host}
-        scopes = grouped_pages(host, self.rules) if host else {}
+        scopes = blended_pages(host, self.rules) if host and self.try_blends else {}
+        self.blended = bool(scopes)
+        if host and not scopes:
+            scopes = grouped_pages(host, self.rules)
         if scopes != self.scopes:
             self.reset()
             self.scopes = scopes
@@ -118,7 +149,8 @@ class SavedSearchFeed:
             self.labels.clear()
             self.peer_history.clear()
             self.last_signal = None
-            self.retry_at = 0
+            self.home = None
+            self.retry_at = float("inf") if self.unsupported.intersection(scopes) else 0
             if scopes:
                 logger.info(
                     "Saved-search scope: pages=%s grouped_rules=%s with_price=%s "
@@ -139,14 +171,26 @@ class SavedSearchFeed:
         self.previous.clear()
         self.last_page = self.last_change = None
         self.gaps = 0
+        self.exact_left = 0
 
     def due(self, now):
-        return bool(self.url) and not self.needs_exact and now >= max(self.next_page, self.retry_at)
+        return (bool(self.url) and not self.needs_exact and self.exact_left == 0
+                and now >= max(self.next_page, self.retry_at))
 
     def start(self, now, rate):
         # When consecutive pages repeatedly fail to overlap, sample more
         # frequently within the same budget. Leave at least three exact slots.
-        interval = 1.9 if self.gaps >= 2 and rate >= 2 else SCREEN_SECONDS
+        if self.blended:
+            # Five starts cover both pages and three ordinary searches. Use
+            # actual dispatched slots rather than timer credits after delays.
+            # A single page needs only one of those five slots.
+            if len(self.scopes) == 1:
+                self.exact_left = 4
+            else:
+                self.exact_left = 1 if self.url == next(iter(self.scopes)) else 2
+            interval = 0.0
+        else:
+            interval = 1.9 if self.gaps >= 2 and rate >= 2 else SCREEN_SECONDS
         self.next_page = now + interval
         self.needs_exact = True
         return (0, self.url), PAGE_SIZE
@@ -156,7 +200,16 @@ class SavedSearchFeed:
         # for a while. Requester also enforces the shared provider deadline.
         self.reset()
         self.stats["errors"] += 1
-        unsupported = status in (400, 404, 405, 410, 422)
+        unsupported = status in (400, 404, 405, 410, 414, 422)
+        if self.blended and status in (400, 414, 422):
+            # Revert the experiment for this worker, never replay the failed
+            # address or work around an access refusal or Retry-After.
+            self.unsupported.add(self.url)
+            self.try_blends = False
+            self.config = None
+            self.retry_at = float("inf")
+            logger.warning("Combined search unavailable, returning to smaller groups")
+            return
         self.retry_at = float("inf") if unsupported else now + 60
 
     def screen(self, page, queries, states, now):
@@ -185,8 +238,10 @@ class SavedSearchFeed:
         self.previous[source_url] = (now, ids)
         self.rotate.rotate(-1)
         self.url = self.rotate[0]
-        if prior is not None and ids and prior[1]:
-            self.stats["cycle_max"] = max(self.stats["cycle_max"], now - prior[0])
+        if prior is not None:
+            self.cycles.append(now - prior[0])
+            self.stats["cycle_max"] = max(self.stats["cycle_max"], self.cycles[-1])
+        if prior is not None and ids and prior[1] and ids != prior[1]:
             gap = ids.isdisjoint(prior[1])
             self.stats["gaps"] += int(gap)
             self.gaps = min(4, self.gaps + 1) if gap else max(0, self.gaps - 1)
@@ -199,6 +254,24 @@ class SavedSearchFeed:
         self.stats["changed"] += int(bool(fresh))
         self.stats["brand_ids"] += sum(bool(card.brand_id) for card in cards)
         self._match(cards, queries, states, now, group_url=source_url)
+
+    def screen_home(self, queries, states, now, wall):
+        if not self.url or now < self.home_retry_at:
+            return
+        try:
+            if self.home is None:
+                from saved_search_home import HomeHints
+                self.home = HomeHints()
+            page = self.home.last_page
+            cards = self.home.read(wall)
+            self.stats["home_pages"] += int(self.home.last_page != page)
+            if cards:
+                self.stats["home_new"] += len(cards)
+                self._match(cards, queries, states, now, home=True)
+        except Exception as exc:  # noqa: BLE001
+            self.home_retry_at = now + 60
+            self.home = None
+            logger.warning("Home search hints unavailable (%s)", type(exc).__name__)
 
     def peers(self, source, url, page, queries, states, now):
         """Share only genuinely new candidates from another exact fetch.
@@ -219,7 +292,7 @@ class SavedSearchFeed:
         self.stats["peer_new"] += len(fresh)
         self._match(cards, queries, states, now, source_url=url)
 
-    def _match(self, cards, queries, states, now, source_url=None, group_url=None):
+    def _match(self, cards, queries, states, now, source_url=None, group_url=None, home=False):
         origin = compile_rule(group_url or source_url)
         if cards:
             if self.last_signal is not None:
@@ -248,7 +321,8 @@ class SavedSearchFeed:
                 if score and group_url and q in self.scopes[group_url]:
                     score += 3
                 if score and (not best or (score, card.id) > (best.score, best.item_id)):
-                    best = Hint(now, score, card.id, state["url"], state["revision"], bool(source_url))
+                    best = Hint(now, score, card.id, state["url"], state["revision"],
+                                peer=bool(source_url), home=home)
                     self.hints[q] = best
                     self.stats["hints"] += 1
 
@@ -287,6 +361,7 @@ class SavedSearchFeed:
     def dispatched(self, group, now):
         hints = [self.hints.pop(q) for q in group if q in self.hints]
         self.needs_exact = False
+        self.exact_left = max(0, self.exact_left - 1)
         return [h for h in hints if now - h.at <= HINT_SECONDS]
 
     def observe(self, query_id, url, page, hints, now):
@@ -298,8 +373,10 @@ class SavedSearchFeed:
                 self.stats["verified"] += 1
                 if str(hint.item_id) in ids:
                     self.stats["confirmed"] += 1
+                    self.stats["within3"] += int(now - hint.at <= 3)
                     self.stats["within5"] += int(now - hint.at <= 5)
                     self.stats["peer_confirmed"] += int(hint.peer)
+                    self.stats["home_confirmed"] += int(hint.home)
         rule = compile_rule(url) if query_id in self.rules else None
         if not rule or len(rule.brands) != 1:
             return
@@ -324,7 +401,9 @@ class SavedSearchFeed:
             "pages=%s changed=%s cards=%s new=%s brand_ids=%s checks=%s "
             "intervals=%s mean=%.3fs max=%.3fs over_5s=%s gaps=%s stalls=%s "
             "hints=%s promoted=%s verified=%s confirmed=%s within_5s=%s errors=%s "
-            "peer_new=%s peer_confirmed=%s fresh_gap_max=%.2fs last_new=%.2fs groups=%s cycle_max=%.2fs",
+            "peer_new=%s peer_confirmed=%s fresh_gap_max=%.2fs last_new=%.2fs groups=%s "
+            "cycle_max=%.3fs cycles=%s cycle_mean=%.3fs over_3s=%s within_3s=%s "
+            "home_pages=%s home_new=%s home_confirmed=%s",
             len(self.rules), total, self.parents, sum(bool(r.words) for r in self.rules.values()),
             len(self.labels), s["pages"], s["changed"], s["cards"], s["new"],
             s["brand_ids"], s["checks"], len(self.intervals),
@@ -332,8 +411,12 @@ class SavedSearchFeed:
             sum(i > 5 for i in self.intervals), s["gaps"], s["stalls"],
             s["hints"], s["promoted"], s["verified"], s["confirmed"], s["within5"], s["errors"],
             s["peer_new"], s["peer_confirmed"], max(self.signal_intervals, default=0),
-            now - self.last_signal if self.last_signal is not None else -1, len(self.scopes), s["cycle_max"],
+            now - self.last_signal if self.last_signal is not None else -1, len(self.scopes),
+            s["cycle_max"], len(self.cycles), sum(self.cycles) / max(1, len(self.cycles)),
+            sum(c > 3 for c in self.cycles), s["within3"], s["home_pages"],
+            s["home_new"], s["home_confirmed"],
         )
+        self.cycles.clear()
         self.intervals.clear()
         self.signal_intervals.clear()
         self.stats.clear()

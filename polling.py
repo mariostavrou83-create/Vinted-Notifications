@@ -531,6 +531,8 @@ class Poller:
                     and len(self.queries) > DEFAULT_WORKERS and self.base_fetch is fetch_query
                 )
                 self.feed.configure(self.queries if enabled else {})
+                if enabled and not budget.remaining():
+                    self.feed.screen_home(self.queries, self.processing_states, now, time.time())
                 if self.feed_pending and self.feed_pending[2] != self.feed.url:
                     future, started, _ = self.feed_pending
                     future.cancel()
@@ -801,11 +803,11 @@ class Poller:
                 worker_limit = self.workers
             slots = max(0, worker_limit - len(self.pending) - int(self.feed_pending is not None))
             if (
-                slots and self.feed and self.feed.url and dispatch_rate >= 1
-                and budget.rate_percent == 100 and budget.last_valid_start >= budget.until
-                and not self.backoff_target
+                slots and self.feed and self.feed.url and dispatch_rate
+                and budget.last_valid_start >= budget.until
             ):
-                if self.feed.due(now):
+                if (dispatch_rate >= 1 and budget.rate_percent == 100
+                        and not self.backoff_target and self.feed.due(now)):
                     # Share the same worker, authenticated session and dispatch
                     # clock. Never send this page to the ordinary item queue.
                     query, size = self.feed.start(now, dispatch_rate)

@@ -1,6 +1,8 @@
 """No live calls. Shared pages can change order only."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from pyVintedVN.items.item import Item
 from saved_search_feed import SavedSearchFeed, common_page
@@ -159,3 +161,32 @@ class FeedTests(unittest.TestCase):
         self.feed.failed(1, 400)
         self.feed.dispatched([1], 2)
         self.assertFalse(self.feed.due(6000))
+
+    def test_one_rejected_brand_union_keeps_the_small_groups(self):
+        feed = SavedSearchFeed()
+        feed.try_blends = True
+        queries = {i: (i, BASE + f"brand_ids[]={i}&search_text=shirt") for i in range(1, 78)}
+        feed.configure(queries)
+        rejected = feed.url
+        self.assertEqual(len(feed.scopes), 1)
+        feed.failed(1, 414)
+        feed.configure(queries)
+        self.assertNotIn(rejected, feed.scopes)
+        self.assertEqual(len(feed.scopes), 8)
+        self.assertFalse(feed.blended)
+
+    def test_local_home_hints_do_not_touch_group_clock_or_exact_history(self):
+        from saved_search_rules import Card
+        self.feed.home = SimpleNamespace(last_page=1, read=Mock(return_value=[Card(card(106))]))
+        self.feed.screen_home(self.queries, self.states, 4, 100)
+        self.assertEqual(self.feed.last_page, 0)
+        self.assertFalse(self.feed.peer_history)
+        key, hints = self.dispatch(5)
+        self.assertEqual(key, -2)
+        self.assertTrue(hints[0].home)
+        self.assertEqual(self.feed.stats["confirmed"], 0)
+        self.feed.observe(key, self.queries[key][1], [card(106)], hints, 5.1)
+        self.assertEqual(self.feed.stats["home_confirmed"], 1)
+        self.assertEqual(self.feed.stats["within3"], 1)
+        self.feed.configure({})
+        self.assertIsNone(self.feed.home)
