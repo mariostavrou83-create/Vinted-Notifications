@@ -13,6 +13,7 @@ import secrets
 import time
 from contextlib import closing
 
+import httpx
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -391,15 +392,23 @@ class DeliveryWorker:
                 )
         except (NetworkError, TelegramError) as exc:
             attempts = row["photo_attempts" if photo else "attempts"] + 1
+            # A failed connect or pool acquisition could not have sent the
+            # payload. Give that first failure the next paced slot. Read/write
+            # failures can be ambiguous and retain the normal retry schedule.
+            reconnect = (not photo and attempts == 1 and row.get("fast_saved_alert")
+                         and isinstance(exc.__cause__, (httpx.ConnectTimeout,
+                                                      httpx.ConnectError, httpx.PoolTimeout)))
             finish(
                 row,
                 failure=type(exc).__name__,
-                delay=min(60, 2 ** min(attempts, 6)),
+                delay=0 if reconnect else min(60, 2 ** min(attempts, 6)),
                 permanent=photo and attempts >= 6,
                 now=now,
             )
             logger.warning(
-                "Telegram %s retry scheduled for item %s", row["kind"], row["item_id"]
+                "Telegram %s retry scheduled for item %s error=%s cause=%s reconnect=%s",
+                row["kind"], row["item_id"], type(exc).__name__, type(exc.__cause__).__name__,
+                bool(reconnect),
             )
         return True
 
@@ -579,6 +588,7 @@ class VintedDeliveryWorker(EbayDeliveryWorker):
                     and row.get("photo_status") == "pending" and row.get("query_id")
                     and row.get("platform") == "vinted" and "home_discovery" not in details
                     and not (row.get("content") or "").startswith("🏠")):
+                row["fast_saved_alert"] = True
                 details = dict(details, fast_saved_alert=True)
 
             async def reserve_photo_slot():

@@ -8,6 +8,7 @@ from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 from telegram.error import BadRequest, NetworkError
 from test_dashboard import photo_bytes
 from test_ebay_monitor import EbayFixture, item
@@ -128,6 +129,43 @@ class PhotoCardTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         saved = photo_cards.load("vinted", 42)
         self.assertEqual(saved[2]["listing_file_id"], "example-photo")
         self.assertTrue(saved[1]["fast_saved_alert"])
+
+    @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
+    async def test_connect_failure_uses_next_paced_slot_then_restores_full_timeout(self):
+        first = NetworkError("timed out")
+        first.__cause__ = httpx.ConnectTimeout("connect")
+        self.bot.send_message.side_effect = [first, SimpleNamespace(message_id=42, photo=[])]
+        await self.worker.tick(now=1000)
+        self.assertEqual(outbox(110)["status"], "pending")
+        self.assertEqual(outbox(110)["next_attempt"], 1000)
+        self.assertEqual(self.bot.send_message.await_args.kwargs["connect_timeout"], 1.25)
+        self.assertEqual(self.bot.send_message.await_args.kwargs["read_timeout"], 8)
+        self.assertIsNotNone(self.worker.last_send_started)
+        await self.worker.tick(now=1000.1)
+        self.assertEqual(self.bot.send_message.await_args.kwargs["connect_timeout"], 3)
+        self.assertEqual(outbox(110)["status"], "sent")
+        self.assertEqual(outbox(110)["attempts"], 2)
+        self.download.assert_not_awaited()
+
+    @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
+    async def test_repeated_setup_failure_keeps_backoff(self):
+        failure = NetworkError("pool timeout")
+        failure.__cause__ = httpx.PoolTimeout("pool")
+        self.bot.send_message.side_effect = failure
+        await self.worker.tick(now=1000)
+        await self.worker.tick(now=1001)
+        self.assertEqual(outbox(110)["next_attempt"], 1005)
+        self.assertFalse(await self.worker.tick(now=1002))
+
+    @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
+    async def test_ambiguous_read_timeout_keeps_backoff(self):
+        failure = NetworkError("timeout")
+        failure.__cause__ = httpx.ReadTimeout("unknown receipt")
+        self.bot.send_message.side_effect = failure
+        await self.worker.tick(now=1000)
+        self.assertEqual(outbox(110)["next_attempt"], 1002)
+        self.assertFalse(await self.worker.tick(now=1001))
+        self.bot.send_message.assert_awaited_once()
 
     @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
     async def test_deferred_guide_does_not_cache_comparison_as_listing(self):

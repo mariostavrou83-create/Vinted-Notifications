@@ -623,6 +623,10 @@ async def send_initial(bot, chat_id, row, details, before_send, *, require_photo
     else:
         from telegram import LinkPreviewOptions
 
+        if details.get("fast_saved_alert") and not row.get("attempts"):
+            # Bound only connection setup. Keep the full read/write timeouts
+            # and restore the usual connection budget on the next attempt.
+            common.update(connect_timeout=1.25, pool_timeout=1.25)
         result = await bot.send_message(
             **common,
             text=caption,
