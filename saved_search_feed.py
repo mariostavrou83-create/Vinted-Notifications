@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 
 from logger import get_logger
-from saved_search_rules import Card, compile_rule
+from saved_search_rules import STRONG_HINT, Card, compile_rule
 
 logger = get_logger(__name__)
 
@@ -112,6 +112,8 @@ class SavedSearchFeed:
         self.retry_at = 0.0
         self.last_change = None
         self.fifo_left = 0
+        self.fast_confirm = os.environ.get("MSJ_FAST_SAVED_ALERTS") == "1"
+        self.batch_ids = set()
         self.needs_exact = True
         self.stats = Counter()
         self.intervals = []
@@ -335,8 +337,15 @@ class SavedSearchFeed:
         )
 
     def prioritise(self, eligible, queries, states, failures, now):
-        # At least two ordinary reads per priority read, even during a flood.
-        if self.fifo_left:
+        # A provider update often contains multiple new listings at once.
+        # Up to three different strong candidates may take consecutive *existing*
+        # slots, then repay two ordinary reads per promotion before starting
+        # another batch. Never change the network clock or retry a failed query.
+        if not self.fifo_left:
+            self.batch_ids.clear()
+        if self.fifo_left and (
+            not self.fast_confirm or len(self.batch_ids) >= 3 or not self.hints
+        ):
             self.fifo_left -= 1
             return
         if not self.hints:
@@ -350,13 +359,19 @@ class SavedSearchFeed:
                     or not self.current(hint, states.get(q), now)):
                 del self.hints[q]
                 continue
+            if self.fifo_left and (hint.score < STRONG_HINT or hint.item_id in self.batch_ids
+                                   or now - hint.at > 2.5):
+                continue
             candidates.append((-hint.score, hint.at, index))
         if candidates:
             index = min(candidates)[2]
             if index:
                 eligible.insert(0, eligible.pop(index))
-                self.fifo_left = 2
+                self.batch_ids.add(self.hints[eligible[0][2]].item_id)
+                self.fifo_left += 2
                 self.stats["promoted"] += 1
+                return
+        self.fifo_left = max(0, self.fifo_left - 1)
 
     def dispatched(self, group, now):
         hints = [self.hints.pop(q) for q in group if q in self.hints]
@@ -372,6 +387,11 @@ class SavedSearchFeed:
             for hint in hints:
                 self.stats["verified"] += 1
                 if str(hint.item_id) in ids:
+                    logger.info(
+                        "Saved search verification timing: item=%s source=%s seen_to_verified=%.3f",
+                        hint.item_id, "home" if hint.home else "peer" if hint.peer else "shared",
+                        max(0.0, now - hint.at),
+                    )
                     self.stats["confirmed"] += 1
                     self.stats["within3"] += int(now - hint.at <= 3)
                     self.stats["within5"] += int(now - hint.at <= 5)

@@ -22,7 +22,7 @@ _FIELDS = {
 }
 # Keep brand and multiword evidence ahead of a single word even when the
 # latter happens to have every optional structural field on its card.
-_STRONG_HINT = 16
+STRONG_HINT = 16
 
 
 def _id(value):
@@ -96,14 +96,14 @@ class _Rule:
             else:
                 return 0
             if len(self.words) > 1:
-                score += _STRONG_HINT
+                score += STRONG_HINT
         if self.brands:
             if card.brand_id:
                 if card.brand_id not in self.brands:
                     return 0
-                score += _STRONG_HINT + 6
+                score += STRONG_HINT + 6
             elif card.label and any(labels.get(b) == card.label for b in self.brands):
-                score += _STRONG_HINT + 4
+                score += STRONG_HINT + 4
             elif not score or (card.label and all(labels.get(b) for b in self.brands)):
                 return 0
         for key, allowed in self.filters:
@@ -112,7 +112,7 @@ class _Rule:
                 if allowed.isdisjoint(observed):
                     # A lone leaf cannot rule out an ancestor selected in the
                     # search. Only strong independent evidence merits a fetch.
-                    if key == "attribute_ids[catalog]" and card.leaf_only and score >= _STRONG_HINT:
+                    if key == "attribute_ids[catalog]" and card.leaf_only and score >= STRONG_HINT:
                         continue
                     return 0
                 if key == "attribute_ids[catalog]" or score:

@@ -498,7 +498,7 @@ def after_edit(
             "UPDATE telegram_photo_cards SET view=? WHERE platform=? AND message_id=?",
             (view, platform, message_id),
         )
-        if file_id:
+        if file_id and view != "comparison":
             column = (
                 "example_file_id"
                 if view in ("examples", "examples:1")
@@ -514,6 +514,11 @@ def after_edit(
                 (platform, message_id),
             ).fetchone()
             details = json.loads(saved[0])
+            if view == "comparison" and listing_photos is not None:
+                details["reference_photo_present"] = True
+                details["initial_comparison"] = True
+                if file_id:
+                    details["comparison_file_id"] = file_id
             if listing_photos is not None:
                 details["rendered_listing_photos"] = listing_photos[:4]
                 if view == "listing":
@@ -543,16 +548,8 @@ async def listing_photo(details):
         return None
 
 
-async def send_initial(bot, chat_id, row, details, before_send, *, require_photo=False):
-    details = snapshot_references(row, dict(details))
-    if details.get("platform") == "ebay":
-        from ebay_images import resolve
-
-        await resolve(row, details)
-    elif not details.get("photos") and alert_images.safe_listing_photo(
-        row.get("photo_url")
-    ):
-        details["photos"] = [row["photo_url"]]
+async def initial_image(row, details, *, require_photo=False):
+    """Prepare the original listing or comparison, recording the chosen view."""
     reference = (
         dashboard_store.get_media(row["reference_id"])
         if row.get("reference_id") and details.get("buying_advice") else None
@@ -573,6 +570,23 @@ async def send_initial(bot, chat_id, row, details, before_send, *, require_photo
         )
         details["initial_comparison"] = True
         details["reference_photo_present"] = True
+    return raw
+
+
+async def send_initial(bot, chat_id, row, details, before_send, *, require_photo=False):
+    details = snapshot_references(row, dict(details))
+    if details.get("platform") == "ebay":
+        from ebay_images import resolve
+
+        await resolve(row, details)
+    elif not details.get("photos") and alert_images.safe_listing_photo(
+        row.get("photo_url")
+    ):
+        details["photos"] = [row["photo_url"]]
+    if details.get("fast_saved_alert") and not require_photo:
+        raw = None  # The durable photo worker adds media to the accepted text.
+    else:
+        raw = await initial_image(row, details, require_photo=require_photo)
     if raw is None and require_photo:
         raise ValueError("The listing photo is unavailable. Try a newer find.")
     await before_send()
@@ -626,7 +640,7 @@ async def send_initial(bot, chat_id, row, details, before_send, *, require_photo
 
 
 async def enrich(bot, chat_id, row, details, before_edit):
-    """Fetch description after the native-photo notification, then edit in place."""
+    """Add description and any deferred media to the original notification."""
     platform = details.get("platform", "vinted")
     message_id = row["telegram_message_id"]
     saved = load(platform, message_id)
@@ -643,6 +657,19 @@ async def enrich(bot, chat_id, row, details, before_edit):
         else:
             from vinted_gallery import resolve
         await resolve(row, details, include_description=True)
+    # Keep the card lock free for immediate Autobuy and view controls during
+    # a slow download. Recheck the live card before applying this first image.
+    prepared = None
+    if (platform == "vinted" and details.get("fast_saved_alert")
+            and saved[2]["view"] == "listing" and not has_photo(saved[2], details)
+            and (details.get("listing_image_failures", 0) < 3
+                 or details.get("listing_image_failure_photos") != details.get("photos", [])[:4])):
+        snapshot = dict(details)
+        raw = await initial_image(saved[0], snapshot, require_photo=True)
+        prepared = (raw, bool(snapshot.get("initial_comparison")))
+        # New notifications have priority. Do not lock out controls while
+        # waiting behind them. Reload the latest view once the slot is ours.
+        await before_edit()
     async with lock(platform, message_id):
         saved = load(platform, message_id)
         if not saved:
@@ -681,7 +708,11 @@ async def enrich(bot, chat_id, row, details, before_edit):
             and card["view"] == "listing"
             and (platform != "vinted" or image_failures < 3)
         )
-        raw = await listing_photo(details) if try_image else None
+        comparison = False
+        if try_image and prepared is not None and not has_photo(card, details):
+            raw, comparison = prepared
+        else:
+            raw = await listing_photo(details) if try_image else None
         if platform == "vinted" and try_image:
             details["listing_image_failures"] = image_failures + 1 if raw is None else 0
             details["listing_image_failure_photos"] = photos
@@ -700,7 +731,8 @@ async def enrich(bot, chat_id, row, details, before_edit):
                 caption = notes_caption(details, note_page, note_pages)
             elif note_page is not None:
                 note_page, view = None, "listing"
-            await before_edit()
+            if prepared is None:
+                await before_edit()
             if load(platform, message_id) is None:
                 return True
             kwargs = dict(
@@ -734,9 +766,12 @@ async def enrich(bot, chat_id, row, details, before_edit):
             return (not needs_photo or card["view"] != "listing") and not (
                 platform == "vinted" and retry_pending(details)
             )
-        await before_edit()
+        if prepared is None:
+            await before_edit()
         if load(platform, message_id) is None:
             return True
+        view = "comparison" if comparison else "listing"
+        rendered = photos[:1] if comparison else photos
         try:
             result = await bot.edit_message_media(
                 chat_id=chat_id,
@@ -754,14 +789,14 @@ async def enrich(bot, chat_id, row, details, before_edit):
         except BadRequest as exc:
             if "message is not modified" not in str(exc).lower():
                 raise
-            after_edit(platform, message_id, view="listing", listing_photos=photos)
+            after_edit(platform, message_id, view=view, listing_photos=rendered)
         else:
             after_edit(
                 platform,
                 message_id,
-                view="listing",
+                view=view,
                 file_id=result.photo[-1].file_id,
-                listing_photos=photos,
+                listing_photos=rendered,
             )
         finally:
             if platform == "ebay" and load(platform, message_id) is None:

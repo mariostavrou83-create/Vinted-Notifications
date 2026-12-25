@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import unittest
 from contextlib import closing
 from types import SimpleNamespace
@@ -102,6 +103,81 @@ class PhotoCardTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         await self.worker.tick(now=1002)
         if self.worker.photo_task:
             await self.worker.photo_task
+
+    @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
+    async def test_fast_search_delivers_link_and_buy_before_downloading_any_image(self):
+        await self.worker.tick(now=1000)
+        self.download.assert_not_awaited()
+        self.bot.send_photo.assert_not_awaited()
+        self.bot.send_message.assert_awaited_once()
+        sent = self.bot.send_message.await_args.kwargs
+        buttons = sent["reply_markup"].inline_keyboard
+        self.assertEqual(buttons[0][0].url, self.row["url"])
+        self.assertEqual(buttons[1][0].text, "Autobuy")
+        self.assertIn(self.row["title"], sent["text"])
+        self.assertTrue(sent["link_preview_options"].is_disabled)
+        self.assertEqual(outbox(110)["status"], "sent")
+        self.assertEqual(outbox(110)["photo_status"], "pending")
+        await self.worker.tick(now=1002)
+        await self.worker.photo_task
+        self.bot.edit_message_media.assert_awaited_once()
+        self.assertEqual(self.bot.edit_message_media.await_args.kwargs["message_id"], 42)
+        self.bot.send_message.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
+        self.assertEqual(outbox(110)["photo_status"], "sent")
+        saved = photo_cards.load("vinted", 42)
+        self.assertEqual(saved[2]["listing_file_id"], "example-photo")
+        self.assertTrue(saved[1]["fast_saved_alert"])
+
+    @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
+    async def test_deferred_guide_does_not_cache_comparison_as_listing(self):
+        self.details["buying_advice"] = "Max £10 delivered"
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_alert_details SET payload=? WHERE item_id='110'",
+                         (json.dumps(self.details),))
+        with patch("vinted_native.comparison_image", return_value=b"comparison") as compare:
+            await self.worker.tick(now=1000)
+            compare.assert_not_called()
+            self.download.assert_not_awaited()
+            await self.worker.tick(now=1002)
+            await self.worker.photo_task
+            compare.assert_called_once()
+        self.download.assert_awaited_once_with(self.details["photos"][:1])
+        _, details, card = photo_cards.load("vinted", 42)
+        self.assertEqual(card["view"], "comparison")
+        self.assertIsNone(card["listing_file_id"])
+        self.assertEqual(details["comparison_file_id"], "example-photo")
+        self.assertTrue(details["reference_photo_present"])
+        self.assertEqual(details["rendered_listing_photos"], self.details["photos"][:1])
+        self.bot.send_message.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
+
+    @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
+    async def test_fast_download_cannot_overwrite_live_example_view(self):
+        await self.worker.tick(now=1000)
+        async def change_view(photos):
+            self.assertFalse(photo_cards.lock("vinted", 42).locked())
+            photo_cards.after_edit("vinted", 42, view="examples", file_id="my-example")
+            return photo_bytes()
+        self.download.side_effect = change_view
+        await self.worker.tick(now=1002)
+        await self.worker.photo_task
+        self.download.assert_awaited_once()
+        self.bot.edit_message_media.assert_not_awaited()
+        self.bot.edit_message_caption.assert_awaited_once()
+        self.assertEqual(photo_cards.load("vinted", 42)[2]["view"], "examples")
+
+    @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
+    async def test_fast_alert_does_not_defer_home_preview_or_existing_receipt(self):
+        row = dict(self.row, kind="listing")
+        with patch.object(photo_cards, "send_initial", new_callable=AsyncMock) as send:
+            for changed in (dict(content="🏠 Home"), dict(query_id=None),
+                            dict(kind="preview"), dict(photo_status="none")):
+                await self.worker.send_listing(dict(row, **changed))
+                self.assertNotIn("fast_saved_alert", send.await_args.args[3])
+            with patch("home_routing_delivery.native_transport", return_value=bot()):
+                await self.worker.send_listing(row)
+                self.assertNotIn("fast_saved_alert", send.await_args.args[3])
 
     async def test_guide_shows_reference_and_one_listing_photo_immediately(self):
         details = dict(self.details, buying_advice="Max £10 delivered")

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from pyVintedVN.items.item import Item
-from saved_search_feed import SavedSearchFeed, common_page
+from saved_search_feed import Hint, SavedSearchFeed, common_page
 from saved_search_rules import compile_rule
 
 
@@ -63,6 +63,35 @@ class FeedTests(unittest.TestCase):
             self.screen(4 * (i + 1), 102 + i)
             reads.append(self.dispatch(4 * (i + 1) + 0.5)[0])
         self.assertEqual(reads, [-2, 1, 1] * 3 + [-2])
+
+    def test_three_strong_hits_can_use_existing_slots_then_repay_ordinary_reads(self):
+        self.feed.fast_confirm = True
+        # Refill with new strong matches even during repayment, as on a busy feed.
+        reads = []
+        for i in range(18):
+            now = 3 + i * 0.5
+            self.feed.hints[-2] = Hint(now, 24, 1000+i, self.queries[-2][1], 1)
+            reads.append(self.dispatch(now)[0])
+        self.assertEqual(reads, ([-2] * 3 + [1] * 6) * 2)
+
+    def test_second_early_slot_needs_a_distinct_fresh_strong_match(self):
+        self.feed.fast_confirm = True
+        for item, score, age in ((401, 28, 0), (402, 10, 0), (403, 30, 3)):
+            self.feed.fifo_left = 0
+            self.feed.hints.clear()
+            self.feed.hints[-2] = Hint(5, 28, 401, self.queries[-2][1], 1)
+            self.assertEqual(self.dispatch(5)[0], -2)
+            self.feed.hints[-3] = Hint(5, score, item, self.queries[-3][1], 1)
+            self.assertEqual(self.dispatch(5 + age)[0], 1)
+            self.assertEqual(self.feed.fifo_left, 1)
+            self.assertIn(-3, self.feed.hints)
+
+    def test_verification_clock_records_only_an_actual_returned_item(self):
+        hints = [Hint(4, 25, n, self.queries[-2][1], 1) for n in (230, 231)]
+        with self.assertLogs("saved_search_feed", level="INFO") as lines:
+            self.feed.observe(-2, self.queries[-2][1], [card(230)], hints, 5.25)
+        self.assertEqual(len(lines.output), 1)
+        self.assertIn("item=230 source=shared seen_to_verified=1.250", lines.output[0])
 
     def test_learn_label_and_measure_confirmations_only_on_original_query(self):
         self.feed.observe(-3, self.queries[-3][1], [card(96), card(95)], [], 1)

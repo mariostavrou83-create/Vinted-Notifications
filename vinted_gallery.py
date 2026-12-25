@@ -16,6 +16,7 @@ import requests
 from alert_images import safe_listing_photo
 from listing_text import clean_description
 from logger import get_logger
+from saved_search_timing import PublicationTiming
 from search_settings import connection
 from vinted_http import NAVIGATION_HEADERS
 from vinted_page_data import parse_page_data
@@ -343,7 +344,7 @@ def bounded_body(response, started):
     return b"".join(chunks), "ready"
 
 
-def fetch_listing(url, *, client=None, parser=parse_listing):
+def fetch_listing(url, *, client=None, parser=parse_listing, timing=None):
     """Fetch bounded same-item HTML, optionally through a caller-owned client.
 
     The parser runs only after a successful, fully bounded HTML response. Extra
@@ -370,10 +371,12 @@ def fetch_listing(url, *, client=None, parser=parse_listing):
                 # A solver wait does not consume the next listing's six-second
                 # download budget. Both downloads still have independent caps.
                 started = time.monotonic()
+                wall_start = time.time() if timing is not None else None
                 with listing_response(current_url, reader) as response:
                     # Retain only fixed diagnostics, never cookies or bodies.
                     logger.info("Vinted listing detail: http=%s", response.status_code)
                     body, state = bounded_body(response, started)
+                    received = time.time() if timing is not None else None
                     snapshot = response_snapshot(response, body, current_url)
                 if snapshot.status_code in (301, 302, 303, 307, 308):
                     canonical = canonical_redirect(
@@ -418,6 +421,8 @@ def fetch_listing(url, *, client=None, parser=parse_listing):
                 data = parser(html, url)
                 if not isinstance(data, dict):
                     return dict(empty, state="gallery_unavailable")
+                if timing is not None:
+                    timing.observe(html, snapshot.headers, wall_start, received)
                 data = dict(empty, **data)
                 return dict(
                     data,
@@ -434,8 +439,8 @@ def fetch_listing(url, *, client=None, parser=parse_listing):
         return dict(empty, state="configuration_error")
 
 
-def fetch_gallery(url):
-    data = fetch_listing(url)
+def fetch_gallery(url, *, timing=None):
+    data = fetch_listing(url, timing=timing)
     return data["photos"], data["state"]
 
 
@@ -464,8 +469,11 @@ def fetch_candidate_details(row):
             "description_complete": bool(matching_text) and complete,
         }
 
-    data = fetch_listing(url, parser=parse_candidate)
+    timing = PublicationTiming(identity)
+    data = fetch_listing(url, parser=parse_candidate, timing=timing)
     ready = data.get("state") == "ready"
+    if ready and timing.interval is not None:
+        timing.log_candidate(logger, time.time())
     return dict(data, available=ready, description_checked=ready, gallery_checked=ready)
 
 
@@ -488,11 +496,12 @@ async def resolve(row, details, *, persist=True, include_description=False):
     ):
         return details.get("photos", [])
     existing = distinct_photos(details.get("photos", []))
+    timing = PublicationTiming.for_alert(row, details) if persist else None
     if include_description and (
         not details.get("description")
         or (len(existing) < 4 and not details.get("gallery_checked"))
     ):
-        data = await asyncio.to_thread(fetch_listing, row["url"])
+        data = await asyncio.to_thread(fetch_listing, row["url"], timing=timing)
         photos, state = distinct_photos(data["photos"] + existing), data["state"]
         now = time.time()
         details.setdefault("listing_retry_until", now + 900)
@@ -516,8 +525,10 @@ async def resolve(row, details, *, persist=True, include_description=False):
         if include_description:
             details["description_checked"] = True
     else:
-        gallery, state = await asyncio.to_thread(fetch_gallery, row["url"])
+        gallery, state = await asyncio.to_thread(fetch_gallery, row["url"], timing=timing)
         photos = distinct_photos(gallery + existing)
+    if timing is not None and state != "catalogue":
+        timing.log(logger)
     details.update(photos=photos, gallery_checked=True, gallery_state=state)
     if persist:
         with closing(connection()) as conn, conn:

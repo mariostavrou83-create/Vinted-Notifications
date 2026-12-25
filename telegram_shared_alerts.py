@@ -9,7 +9,7 @@ from contextlib import closing
 from typing import NamedTuple
 from uuid import uuid4
 
-from telegram import BotCommandScopeChatMember, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from telegram import BotCommandScopeChatMember, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions
 from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter, TelegramError
 
 import alert_controls
@@ -559,6 +559,32 @@ def markup(row, state=None, stop=None, *, progress=None):
     return InlineKeyboardMarkup(rows)
 
 
+async def _saved_photo(row, details):
+    """Mirror a text-first saved alert without waiting for the owner's Telegram edit."""
+    if (not details.get("photo_card") or "home_discovery" in details
+            or alert_controls.row_source(row) != "search"):
+        return None
+    saved = photo_cards.load("vinted", row["owner_message_id"])
+    if not saved:
+        return None
+    owner, snapshot, card = saved
+    if (owner["item_id"] != row["item_id"] or snapshot.get("fast_saved_alert") is not True
+            or "home_discovery" in snapshot or alert_controls.row_source(owner) != "search"):
+        return None
+
+    # Never mirror the owner's current view, which may show a private reference page.
+    cached = (snapshot.get("comparison_file_id") if snapshot.get("initial_comparison")
+              else card.get("listing_file_id"))
+    if cached:
+        return cached
+    try:
+        raw = await photo_cards.initial_image(owner, dict(snapshot))
+    except (OSError, ValueError) as exc:
+        logger.warning("Shared listing image unavailable for item %s: %s", row["item_id"], type(exc).__name__)
+        return None
+    return InputFile(raw, filename="listing.jpg") if raw else None
+
+
 async def send(bot, group, row, *, reserve_slot=None):
     import vinted_alerts
     import vinted_buying
@@ -567,7 +593,7 @@ async def send(bot, group, row, *, reserve_slot=None):
     from finder_connections import allows_listing
     def eligible():
         with closing(connection()) as conn:
-            return (current(conn) == group and allows_listing(row["found_at"], conn)
+            return (row["version"] == group.version and current(conn) == group and allows_listing(row["found_at"], conn)
                     and native_row_allowed(row, "shared-"+group.version, conn)
                     and alert_controls.state(alert_controls.row_source(row), conn).allows(row["found_at"]))
     if not eligible():
@@ -577,30 +603,35 @@ async def send(bot, group, row, *, reserve_slot=None):
     if not vinted_alerts.home_discovery_fresh(details):
         finish(row, failed=True)
         return
-    state = (vinted_buying.result(row["item_id"]) or {}).get("state")
     body = vinted_alerts.without_legacy_valuation(row["body"])
-    common = dict(chat_id=group.chat, parse_mode="HTML", reply_markup=markup(row, state), **photo_cards.TIMEOUTS)
+
+    def options():
+        # A private purchase may start while the group photo or send slot is pending.
+        state = (vinted_buying.result(row["item_id"]) or {}).get("state")
+        return dict(chat_id=group.chat, parse_mode="HTML", reply_markup=markup(row, state), **photo_cards.TIMEOUTS)
+
     try:
         from home_routing_delivery import native_transport
         bot = await native_transport(bot, group.chat, row["item_id"])
+        photo = row["photo_id"] or await _saved_photo(row, details)
         response = None
         async def can_send():
             if reserve_slot is not None:
                 await reserve_slot()
             return eligible() and vinted_alerts.home_discovery_fresh(details)
 
-        if row["photo_id"]:
+        if photo:
             if not await can_send():
                 finish(row, failed=True)
                 return
             try:
                 response = await bot.send_photo(
-                    **common, photo=row["photo_id"], caption=body, show_caption_above_media=True
+                    **options(), photo=photo, caption=body, show_caption_above_media=True
                 )
             except BadRequest:
                 pass  # The cached file or caption was rejected; preserve the deal link.
         if not response and await can_send():
-            response = await bot.send_message(**common, text=body, link_preview_options=LinkPreviewOptions(is_disabled=True))
+            response = await bot.send_message(**options(), text=body, link_preview_options=LinkPreviewOptions(is_disabled=True))
         if response:
             finish(row, message_id=response.message_id)
             logger.info("Telegram accepted shared Vinted alert item %s; message_id=%s; source=%s",

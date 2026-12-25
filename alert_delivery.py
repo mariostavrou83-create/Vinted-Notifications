@@ -8,6 +8,7 @@ reference-photo failure. A crashed worker's lease expires automatically.
 
 import asyncio
 import io
+import os
 import secrets
 import time
 from contextlib import closing
@@ -570,6 +571,15 @@ class VintedDeliveryWorker(EbayDeliveryWorker):
         details = self.alert_module.get_details(row)
         if details and details.get("photo_card"):
             import photo_cards
+
+            # A browser receipt must still be edited through its original transport.
+            # Only defer media when there is a durable job for the very same card.
+            if (os.environ.get("MSJ_FAST_SAVED_ALERTS") == "1"
+                    and bot is self.bot and row.get("kind") == "listing"
+                    and row.get("photo_status") == "pending" and row.get("query_id")
+                    and row.get("platform") == "vinted" and "home_discovery" not in details
+                    and not (row.get("content") or "").startswith("🏠")):
+                details = dict(details, fast_saved_alert=True)
 
             async def reserve_photo_slot():
                 while delay := self.send_slot_delay():

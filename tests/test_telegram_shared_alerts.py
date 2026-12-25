@@ -12,8 +12,10 @@ from telegram import BotCommandScopeChatMember
 
 import alert_controls
 import alert_delivery
+import photo_cards
 import telegram_shared_alerts as shared
 import telegram_shared_buy as shared_buy
+import vinted_alerts
 import vinted_buyer
 import vinted_buying
 from search_settings import connection
@@ -61,6 +63,16 @@ class SharedAlertTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         receipt = SimpleNamespace(message_id=99, photo=[SimpleNamespace(file_id="offline-file-id")],
                                   caption_html="<b>Vinted listing</b>", text_html="")
         alert_delivery.finish(row, message_id=receipt.message_id, listing_message=receipt)
+
+    def accepted_text(self, group, *, fast=True):
+        photo_cards.enable()
+        self.batch(1, [800])
+        row = alert_delivery.claim()
+        details = dict(vinted_alerts.get_details(row), fast_saved_alert=fast)
+        receipt = SimpleNamespace(message_id=99, photo=[], text_html="<b>Saved match</b>")
+        photo_cards.record(row, details, receipt)
+        alert_delivery.finish(row, message_id=receipt.message_id, listing_message=receipt)
+        return shared.claim(group, time.time())
 
     async def ready(self):
         group = await self.activate()
@@ -129,6 +141,106 @@ class SharedAlertTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(shared.claim(group, time.time()))
         with closing(connection()) as conn:
             self.assertEqual(conn.execute("SELECT status FROM alert_outbox WHERE item_id='800'").fetchone()[0], "sent")
+
+    async def test_fast_text_alert_mirrors_one_photo_with_group_controls(self):
+        group = await self.activate()
+        job = self.accepted_text(group)
+        saved = photo_cards.load("vinted", 99)
+
+        async def render(owner, snapshot):
+            self.assertEqual(owner["item_id"], job["item_id"])
+            snapshot["initial_comparison"] = True
+            return b"comparison"
+
+        slot = AsyncMock()
+        with patch.object(photo_cards, "load", return_value=saved), \
+             patch.object(photo_cards, "initial_image", side_effect=render) as image:
+            await shared.send(self.bot, group, job, reserve_slot=slot)
+        self.assertNotIn("initial_comparison", saved[1])
+        image.assert_awaited_once()
+        slot.assert_awaited_once()
+        self.bot.send_photo.assert_awaited_once()
+        sent = self.bot.send_photo.await_args.kwargs
+        self.assertEqual(sent["photo"].input_file_content, b"comparison")
+        self.assertEqual(sent["caption"], "<b>Saved match</b>")
+        self.assertEqual(sent["reply_markup"].inline_keyboard[1][0].callback_data, "shared:buy")
+        self.bot.send_message.assert_not_awaited()
+        self.assertEqual(shared.lookup(group, 101)["telegram_message_id"], 99)
+        self.assertIsNone(shared.claim(group, time.time()))
+
+    async def test_fast_alert_reuses_enriched_comparison_even_after_owner_switches_views(self):
+        group = await self.activate()
+        job = self.accepted_text(group)
+        photo_cards.after_edit("vinted", 99, view="comparison", file_id="guide", listing_photos=["one"])
+        photo_cards.after_edit("vinted", 99, view="listing", file_id="listing")
+        photo_cards.after_edit("vinted", 99, view="examples", file_id="private-page")
+        with patch.object(photo_cards, "initial_image") as image:
+            await shared.send(self.bot, group, job)
+        image.assert_not_awaited()
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["photo"], "guide")
+
+    async def test_fast_alert_reuses_listing_and_checks_purchase_after_slot(self):
+        group = await self.activate()
+        job = self.accepted_text(group)
+        photo_cards.after_edit("vinted", 99, view="listing", file_id="listing")
+        state = {}
+
+        async def reserve():
+            state["state"] = "paid"
+
+        with patch.object(photo_cards, "initial_image") as image, \
+             patch.object(vinted_buying, "result", return_value=state):
+            await shared.send(self.bot, group, job, reserve_slot=reserve)
+        image.assert_not_awaited()
+        sent = self.bot.send_photo.await_args.kwargs
+        self.assertEqual(sent["photo"], "listing")
+        self.assertEqual(sent["reply_markup"].inline_keyboard[1][0].callback_data, "shared:status")
+
+    async def test_fast_alert_does_not_send_if_paused_during_image_preparation(self):
+        group = await self.activate()
+        job = self.accepted_text(group)
+
+        async def render(*args):
+            alert_controls.set_paused("search", True)
+            return b"listing"
+
+        with patch.object(photo_cards, "initial_image", side_effect=render) as image:
+            await shared.send(self.bot, group, job)
+        image.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_ordinary_text_alert_never_fetches_or_mirrors_private_photos(self):
+        group = await self.activate()
+        job = self.accepted_text(group, fast=False)
+        photo_cards.after_edit("vinted", 99, view="listing", file_id="listing")
+        with patch.object(photo_cards, "initial_image") as image:
+            await shared.send(self.bot, group, job)
+        image.assert_not_awaited()
+        self.bot.send_photo.assert_not_awaited()
+        self.bot.send_message.assert_awaited_once()
+
+    async def test_fast_photo_requires_matching_saved_search_and_owner_card(self):
+        job = self.accepted_text(await self.activate())
+        details = vinted_alerts.get_details(job)
+        photo_cards.after_edit("vinted", 99, view="listing", file_id="other-item")
+        with patch.object(photo_cards, "initial_image") as image:
+            self.assertIsNone(await shared._saved_photo(dict(job, item_id="other"), details))
+            self.assertIsNone(await shared._saved_photo(dict(job, content="🏠 Home"), details))
+            self.assertIsNone(await shared._saved_photo(job, dict(details, home_discovery={})))
+            self.assertIsNone(await shared._saved_photo(job, dict(details, photo_card=False)))
+        image.assert_not_awaited()
+
+    async def test_missing_fast_photo_still_delivers_one_link(self):
+        group = await self.activate()
+        job = self.accepted_text(group)
+        with patch.object(photo_cards, "initial_image", return_value=None) as image:
+            await shared.send(self.bot, group, job)
+        image.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.kwargs["text"], "<b>Saved match</b>")
+        self.assertEqual(shared.lookup(group, 101)["item_id"], "800")
 
     async def test_legacy_resale_settings_and_stored_footer_do_not_change_a_shared_alert(self):
         group = await self.activate()
