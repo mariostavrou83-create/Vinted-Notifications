@@ -33,6 +33,8 @@ RATE_RECOVERY_SECONDS = 600
 AUTH_RECOVERY_SECONDS = 300
 AUTH_RESTART_WINDOW = 1800
 AUTH_DEADLINE_KEY = "vinted_catalogue_auth_cooldown_until"
+RECOVERY_SAMPLE_SECONDS = 300
+RECHECK_LIMIT_SECONDS = 1080  # Leave two minutes before the 20-minute quiet baseline.
 
 
 class CoolingDown(Exception):
@@ -56,6 +58,7 @@ class RequestBudget:
         self.auth_rate = 0
         self.auth_healthy_since = None
         self.auth_deadline = 0.0
+        self.refusal_delay = 0
 
     def remaining(self):
         with self.lock:
@@ -69,9 +72,22 @@ class RequestBudget:
         """Share a refusal across every session and restart without burst credits."""
         self.pause(seconds, auth_refused=True)
 
+    def start_gradually(self):
+        """Do not open a burst of guest sessions for a large, uncapped backlog."""
+        with self.lock:
+            if not self.auth_rate:
+                self.auth_rate = 1
+                self.auth_healthy_since = None
+
     def pause(self, seconds, *, rate_limited=False, auth_refused=False):
         with self.lock:
             now = time.monotonic()
+            if auth_refused:
+                # Count one refusal per window, not one per in-flight worker.
+                # A longer upstream Retry-After always wins.
+                if now >= self.until or not self.refusal_delay:
+                    self.refusal_delay = min(300, max(60, 2 * self.refusal_delay))
+                seconds = max(seconds, self.refusal_delay)
             deadline = now + seconds
             self.until = max(self.until, deadline)
             self.restricted_until = max(self.restricted_until, self.until)
@@ -143,6 +159,8 @@ class RequestBudget:
     def server_success(self, started):
         """Recover future 5xx delay without shortening any current deadline."""
         with self.lock:
+            if started >= self.until:
+                self.refusal_delay = 0
             if self.auth_rate and started >= self.until and (
                 self.auth_healthy_since is None or started > self.last_valid_start + 60
             ):
@@ -178,7 +196,11 @@ class RequestBudget:
             ).fetchone()[0]
         now = time.time()
         if deadline is not None and math.isfinite(deadline) and deadline >= now - AUTH_RESTART_WINDOW:
-            self.pause_auth_refusal(max(0.0, deadline - now))
+            # Restore the existing deadline exactly. A restart is not another
+            # refusal and must not restart the full waiting period.
+            self.start_gradually()
+            if deadline > now:
+                self.pause(deadline - now)
             logger.info("Resuming gradual catalogue recovery: cooldown %.1fs", self.remaining())
 
 
@@ -192,6 +214,15 @@ class HealthWriteDeferred(Exception):
 def _health_purchase_priority():
     if purchase_waiting():
         raise HealthWriteDeferred
+
+
+def _save_deadline(conn, deadline):
+    conn.execute(
+        "INSERT INTO parameters(key,value) VALUES (?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+        "WHERE CAST(parameters.value AS REAL) < CAST(excluded.value AS REAL)",
+        (AUTH_DEADLINE_KEY, str(deadline)),
+    )
 
 
 def _write_health(health_updates):
@@ -210,12 +241,7 @@ def _write_health(health_updates):
                 # opening another writer or touching storage from HTTP threads.
                 deadline = budget.auth_deadline
                 if deadline and any(update[-1] for update in health_updates):
-                    conn.execute(
-                        "INSERT INTO parameters(key,value) VALUES (?,?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
-                        "WHERE CAST(parameters.value AS REAL) < CAST(excluded.value AS REAL)",
-                        (AUTH_DEADLINE_KEY, str(deadline)),
-                    )
+                    _save_deadline(conn, deadline)
                 for (
                     scheduler_id,
                     parent_id,
@@ -316,6 +342,16 @@ def fetch_query(query, count, *, deadline=None, frontier=None):
     return FetchedPage(items, started, time.monotonic(), frontier=frontier, observed_at=observed)
 
 
+def _resume_order(queries):
+    """Continue the rotation across worker restarts, including keyword searches."""
+    with closing(search_settings.connection()) as conn:
+        attempts = dict(conn.execute(
+            """SELECT query_id, last_attempt FROM search_health
+               UNION ALL SELECT -id, last_attempt FROM vinted_keyword_variants"""
+        ))
+    return dict(sorted(queries.items(), key=lambda pair: attempts.get(pair[0]) or 0))
+
+
 class Poller:
     def __init__(self, queue, workers=DEFAULT_WORKERS, fetch=fetch_query):
         self.queue = queue
@@ -348,6 +384,8 @@ class Poller:
         self.shadow = None
         self.request_rate = resource_controls.DEFAULT_REQUESTS_PER_SECOND
         self.next_dispatch = 0.0
+        self.recent_reads = {}
+        self.rotation_slots = 0
         self.processing_states = {}
         self.processed_pages = {}
         self.reused_pages = 0
@@ -365,6 +403,35 @@ class Poller:
                 "Starting bounded discovery comparison for up to 30 minutes; alerts unchanged"
             )
 
+    def _select_recheck(self, eligible, now):
+        """Spend at most one in three existing slots on a second read.
+
+        If a full rotation takes over 20 minutes, each successful result can
+        become a quiet baseline forever. Revisit a successful baseline while
+        it is useful, without increasing the request budget, skipping cooldown,
+        or relaxing the extractor's freshness rules. Keep the other slots FIFO.
+        """
+        if self.rotation_slots < 3 or not self.backoff_target or not budget.auth_rate:
+            return
+        # A quarter of the active set in five minutes is enough to keep
+        # rotating normally. Count distinct checks, including keyword variants.
+        since = now - RECOVERY_SAMPLE_SECONDS
+        if 4 * sum(at > since for at, _, _ in self.recent_reads.values()) >= len(self.queries):
+            return
+        for index, (_, _, key) in enumerate(eligible):
+            read = self.recent_reads.get(key)
+            if read is None:
+                continue
+            at, url, needs_second = read
+            if (
+                needs_second and not self.failures.get(key)
+                and now - RECHECK_LIMIT_SECONDS <= at <= since
+                and self.queries[key][1] == url
+            ):
+                eligible.insert(0, eligible.pop(index))
+                self.rotation_slots = 0
+                return
+
     def tick(self):
         now = time.monotonic()
         if now >= self.config_checked:
@@ -375,9 +442,6 @@ class Poller:
                 for future, *_ in self.pending.values():
                     future.cancel()
             else:
-                if not self.restored_backoff:
-                    budget.restore_auth_backoff()
-                    self.restored_backoff = True
                 self.queries = vinted_keywords.expand(search_settings.active_queries())
                 self.processing_states = search_settings.processing_states()
             self.processed_pages = {
@@ -388,6 +452,13 @@ class Poller:
             self.target = max(1.0, float(db.get_parameter("query_refresh_delay") or 15))
             self.count = int(db.get_parameter("items_per_query") or 96)
             self.request_rate = resource_controls.request_rate()
+            if self.queries and not self.restored_backoff:
+                budget.restore_auth_backoff()
+                if not self.request_rate and len(self.queries) > DEFAULT_WORKERS:
+                    budget.start_gradually()
+                if budget.auth_rate:
+                    self.queries = _resume_order(self.queries)
+                self.restored_backoff = True
             if self.base_fetch is fetch_query:
                 self.fetch = partial(
                     fetch_query, deadline=3.0 if not self.request_rate else None
@@ -424,11 +495,13 @@ class Poller:
                 self.backoff_target = 0.0
             self.recover_at = now + 300
         self.was_restricted = restricted
-        target = max(
-            target,
-            self.backoff_target,
-            target_at_rate,
-        )
+        # During paced recovery, the shared dispatch clock already accounts
+        # for queue length. Freezing that estimate into each job's due date
+        # would keep searches idle even after a validated rate increase.
+        target = max(target, self.backoff_target)
+        effective_target = max(target, target_at_rate)
+        if not budget.auth_rate:
+            target = effective_target
         urgent_health = False
         for query_id, (future, started, wall_start, actual_interval) in list(
             self.pending.items()
@@ -495,6 +568,9 @@ class Poller:
                                 break
                 self.failures[query_id] = 0
                 self.successes += 1
+                prior = self.recent_reads.get(query_id)
+                needs_second = not prior or prior[1] != search_url or now - prior[0] > 1200
+                self.recent_reads[query_id] = (now, search_url, needs_second)
             except Exception as exc:  # noqa: BLE001
                 # Do not include response bodies, headers or credentials in logs.
                 status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -602,6 +678,7 @@ class Poller:
                 self.previous_start.pop(query_id, None)
                 self.failures.pop(query_id, None)
                 self.health_written.pop(query_id, None)
+                self.recent_reads.pop(query_id, None)
         for index, query_id in enumerate(queries):
             self.next_due.setdefault(
                 query_id, now + index * target / max(1, len(queries))
@@ -625,12 +702,17 @@ class Poller:
             # Fast mode can use the extra capacity only while healthy. Keep the
             # original concurrency throughout backoff recovery; the shared
             # request ceiling and Retry-After still apply to every worker.
-            worker_limit = (
-                min(self.workers, RECOVERY_WORKERS)
-                if dispatch_rate or self.backoff_target
-                else self.workers
-            )
+            if budget.auth_rate:
+                # Keep one guest session in flight at initial recovery speed,
+                # even when the first result takes more than one dispatch slot.
+                worker_limit = min(self.workers, RECOVERY_WORKERS, budget.auth_rate)
+            elif dispatch_rate or self.backoff_target:
+                worker_limit = min(self.workers, RECOVERY_WORKERS)
+            else:
+                worker_limit = self.workers
             slots = max(0, worker_limit - len(self.pending))
+            if slots and eligible and budget.auth_rate:
+                self._select_recheck(eligible, now)
             for _, _, query_id in eligible[:slots]:
                 previous = self.previous_start.get(query_id)
                 actual_interval = None if previous is None else now - previous
@@ -646,11 +728,20 @@ class Poller:
                     actual_interval,
                 )
                 self.pending[query_id][0].search_url = queries[query_id][1]
+                self.rotation_slots = min(3, self.rotation_slots + 1)
                 # One global slot, with no burst credits after idle time or errors.
                 if dispatch_rate:
                     self.next_dispatch = now + 1 / dispatch_rate
                     break
         if now - self.last_report >= 30:
+            if budget.auth_rate:
+                logger.info(
+                    "Saved-search coverage since worker start: %s/%s successful within 20m, "
+                    "%s checked again inside the freshness window",
+                    sum(now - row[0] < 1200 for row in self.recent_reads.values()),
+                    len(queries),
+                    sum(now - row[0] < 1200 and not row[2] for row in self.recent_reads.values()),
+                )
             intervals = sorted(self.intervals)
             durations = sorted(self.durations)
             worker_durations = sorted(self.worker_durations)
@@ -666,7 +757,7 @@ class Poller:
             logger.info(
                 "Poller: %s searches; target %.1fs; %s successes/%s errors in last %.1fs; cooldown %.1fs; interval median %.3fs p95 %.3fs; fetch p95 %.3fs; %s unchanged pages reused; workers %s; interval max %.3fs; over 5s %s/%s; worker p95 %.3fs; process lag p95 %.3fs; %s committed old items omitted from IPC; %s committed item objects not rebuilt; dispatch ceiling %s",
                 len(queries),
-                target,
+                effective_target,
                 self.successes,
                 self.errors,
                 now - self.last_report,
@@ -764,3 +855,8 @@ class Poller:
             if self.shadow:
                 self.shadow.close()
             self.executor.shutdown(wait=True, cancel_futures=True)
+            # An owner pause can discard every pending health row before a
+            # final in-flight request reports its wait. Keep the wait only.
+            if budget.auth_deadline > time.time():
+                with closing(search_settings.connection()) as conn, conn:
+                    _save_deadline(conn, budget.auth_deadline)

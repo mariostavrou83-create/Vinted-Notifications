@@ -26,6 +26,10 @@ class CatalogueRouteUnavailable(RuntimeError):
     """A bounded sample cannot use the configured dynamic transport."""
 
 
+class CatalogueSessionUnavailable(RuntimeError):
+    """The guest session could not be established. No catalogue GET was sent."""
+
+
 class Requester:
     """
     A class for handling HTTP requests to Vinted.
@@ -69,7 +73,7 @@ class Requester:
 
     def _refresh_headers(self):
         """
-        Rebuild the session headers, picking a fresh User-Agent from the database.
+        Keep the configured client identity stable throughout a worker session.
 
         No explicit Host header is set: requests derives it from the URL, which
         matters now that auth (www.vinted.<tld>) and data (api.vinted.<tld>) live
@@ -93,8 +97,19 @@ class Requester:
                 json.loads(default_headers_json) if default_headers_json else {}
             )
 
+        # Items.search sets the locale for every query. Do not draw a different
+        # header for each request using the same session. Still pick up explicit
+        # configuration changes from the normal transport snapshot.
+        if self.shared_config:
+            config = (self.locale, tuple(user_agents), default_header_items)
+            if getattr(self, "_session_config", None) == config:
+                return
+            if hasattr(self, "_session_config"):
+                self.session.cookies.clear()
+                for key in self.HEADER:
+                    self.session.headers.pop(key, None)
+            self._session_config = config
         self.HEADER = {
-            # Grabs a user agent from the database
             "User-Agent": random.choice(user_agents) if user_agents else "Mozilla/5.0",
             **(default_headers or {}),
         }
@@ -188,6 +203,8 @@ class Requester:
             logger.debug(f"Using proxy: {self.session.proxies}")
 
         # The API is token-gated, so make sure we hold one before the first call.
+        if self.shared_config:
+            self.session.cookies.clear_expired_cookies()
         if not self.session.cookies.get("access_token_web"):
             self.set_cookies()
 
@@ -223,11 +240,10 @@ class Requester:
                         tried == self.MAX_RETRIES or "Retry-After" in response.headers
                     )
                 ):
-                    seconds = retry_after_seconds(response.headers.get("Retry-After"))
-                    budget.pause_auth_refusal(seconds)
+                    budget.pause_auth_refusal(retry_after_seconds(response.headers.get("Retry-After")))
                     logger.warning(
                         "Vinted catalogue refused HTTP %s; all searches waiting %.1fs before gradual recovery",
-                        response.status_code, seconds,
+                        response.status_code, budget.remaining(),
                     )
                     return response
                 elif response.status_code == 401 and tried < self.MAX_RETRIES:
@@ -315,6 +331,8 @@ class Requester:
             response = self.session.head(self.VINTED_AUTH_URL, timeout=(5, 10))
             if response.status_code in (401, 403):
                 budget.pause_auth_refusal(retry_after_seconds(response.headers.get("Retry-After")))
+                logger.warning("Catalogue session refused HTTP %s, waiting %.1fs",
+                               response.status_code, budget.remaining())
                 response.raise_for_status()
             if response.status_code == 429 or response.status_code >= 500:
                 budget.pause(
@@ -322,6 +340,16 @@ class Requester:
                     rate_limited=response.status_code == 429,
                 )
                 response.raise_for_status()
+            if self.shared_config and (
+                not 200 <= response.status_code < 300
+                or not self.session.cookies.get("access_token_web")
+            ):
+                self.session.cookies.clear()
+                budget.pause_auth_refusal(retry_after_seconds(response.headers.get("Retry-After")))
+                logger.warning("Catalogue session unavailable (HTTP %s), waiting %.1fs",
+                               response.status_code, budget.remaining())
+                response.raise_for_status()
+                raise CatalogueSessionUnavailable("Missing guest session")
             if not self.session.cookies.get("access_token_web"):
                 logger.warning(
                     f"No access_token_web cookie returned by {self.VINTED_AUTH_URL}"
@@ -330,8 +358,15 @@ class Requester:
                 logger.debug("Cookies set!")
         except HTTPError:
             # Preserve the refusal and its status for the scheduler.
+            if self.shared_config:
+                # Requests may store Set-Cookie even on an unsuccessful HEAD.
+                self.session.cookies.clear()
             raise
         except Exception:
+            if self.shared_config:
+                # Never fall through to a request without a valid session.
+                self.session.cookies.clear()
+                raise
             if self.debug:
                 logger.exception("There was an error fetching cookies for vinted")
 
