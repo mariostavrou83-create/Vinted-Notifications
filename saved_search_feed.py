@@ -1,4 +1,4 @@
-"""Use a single newest-first page to prioritise real saved-search checks.
+"""Use shared newest-first pages to prioritise real saved-search checks.
 
 This module has no delivery, database or HTTP access. A card here is only
 evidence to move an eligible check earlier. The original query must still
@@ -37,32 +37,32 @@ def common_page(host, rules):
     return f"https://{host}/catalog?" + urlencode(params)
 
 
-def choose_page(host, rules, queries):
-    """Prefer a filtered superset. When there is no common filter the UK
-    homepage can be frozen for minutes. Try the widest filtered group, by
-    distinct parent, and report its scope separately from the rule count.
-    All rules still see every card and have their own independent checks.
+def grouped_pages(host, rules):
+    """Keep variants together and spread common brand/category sets over
+    at most ten stable, filtered pages. One page uses one existing slot.
+    Broad UK pages can turn over completely between provider updates.
     """
-    full = common_page(host, rules.values())
-    if "&" in full:
-        return full, len(rules)
-    groups = {}
+    by_brand, by_category = {}, {}
     for q, rule in rules.items():
-        if rule.maximum < 100000000:
-            groups.setdefault("price", set()).add(q)
         if rule.brands:
-            groups.setdefault("brand", set()).add(q)
-        for key, _ in rule.filters:
-            if key in ("attribute_ids[catalog]", "attribute_ids[size]"):
-                groups.setdefault(key, set()).add(q)
-    total = len({queries[q][0] for q in rules})
-    for group in sorted(groups.values(), key=lambda g: len({queries[q][0] for q in g}), reverse=True):
-        if 2 * len({queries[q][0] for q in group}) < total:
-            break
-        scoped = common_page(host, [rules[q] for q in group])
-        if scoped != full:
-            return scoped, len(group)
-    return full, len(rules)
+            by_brand.setdefault(tuple(sorted(rule.brands)), []).append(q)
+        else:
+            categories = dict(rule.filters).get("attribute_ids[catalog]", ())
+            by_category.setdefault(tuple(sorted(categories)), []).append(q)
+
+    pages = {}
+    for groups, limit in ((by_brand, 8), (by_category, 2)):
+        if not groups:
+            continue
+        # Split distinct filter sets evenly. Keyword counts do not give
+        # individual parents extra frequency or change the resulting URLs.
+        buckets = [[] for _ in range(min(limit, len(groups)))]
+        for index, key in enumerate(sorted(groups)):
+            buckets[index % len(buckets)].extend(groups[key])
+        for group in buckets:
+            page = common_page(host, [rules[q] for q in group])
+            pages.setdefault(page, set()).update(group)
+    return pages
 
 
 @dataclass(frozen=True)
@@ -78,12 +78,14 @@ class Hint:
 class SavedSearchFeed:
     def __init__(self):
         self.url = None
-        self.scope = 0
+        self.scopes = {}
+        self.rotate = deque()
+        self.previous = {}
         self.rules = {}
         self.parents = 0
         self.labels = {}
         self.hints = {}
-        self.history = deque(maxlen=32)
+        self.history = deque(maxlen=64)
         self.last_page = None
         self.next_page = 0.0
         self.retry_at = 0.0
@@ -107,19 +109,21 @@ class SavedSearchFeed:
         hosts = Counter(rule.host for rule in rules.values() if rule)
         host = hosts.most_common(1)[0][0] if hosts else None
         self.rules = {q: r for q, r in rules.items() if r and r.host == host}
-        url, self.scope = choose_page(host, self.rules, queries) if host else (None, 0)
-        if url != self.url:
+        scopes = grouped_pages(host, self.rules) if host else {}
+        if scopes != self.scopes:
             self.reset()
+            self.scopes = scopes
+            self.rotate = deque(scopes)
+            self.url = self.rotate[0] if scopes else None
             self.labels.clear()
             self.peer_history.clear()
             self.last_signal = None
             self.retry_at = 0
-            self.url = url
-            if url:
+            if scopes:
                 logger.info(
-                    "Saved-search scope: capped=%s categories=%s brands=%s sizes=%s "
-                    "with_price=%s with_category=%s with_brand=%s with_size=%s",
-                    "price_to" in url, "catalog%5D" in url, "brand%5D" in url, "size%5D" in url,
+                    "Saved-search scope: pages=%s grouped_rules=%s with_price=%s "
+                    "with_category=%s with_brand=%s with_size=%s",
+                    len(scopes), sum(map(len, scopes.values())),
                     sum(r.maximum < 100000000 for r in self.rules.values()),
                     sum("attribute_ids[catalog]" in dict(r.filters) for r in self.rules.values()),
                     sum(bool(r.brands) for r in self.rules.values()),
@@ -132,6 +136,7 @@ class SavedSearchFeed:
     def reset(self):
         self.hints.clear()
         self.history.clear()
+        self.previous.clear()
         self.last_page = self.last_change = None
         self.gaps = 0
 
@@ -175,20 +180,25 @@ class SavedSearchFeed:
             return
 
         # The initial page and the first after a pause establish a baseline.
-        baseline = not self.history
-        if not baseline and ids and self.history[-1]:
-            gap = ids.isdisjoint(self.history[-1])
+        source_url = self.url
+        prior = self.previous.get(source_url)
+        self.previous[source_url] = (now, ids)
+        self.rotate.rotate(-1)
+        self.url = self.rotate[0]
+        if prior is not None and ids and prior[1]:
+            self.stats["cycle_max"] = max(self.stats["cycle_max"], now - prior[0])
+            gap = ids.isdisjoint(prior[1])
             self.stats["gaps"] += int(gap)
             self.gaps = min(4, self.gaps + 1) if gap else max(0, self.gaps - 1)
         self.history.append(ids)
-        if baseline:
+        if prior is None:
             return
         unscreened = fresh.difference(*self.peer_history)
         cards = [Card(item) for item in page if int(item.id) in unscreened]
         self.stats["new"] += len(fresh)
         self.stats["changed"] += int(bool(fresh))
         self.stats["brand_ids"] += sum(bool(card.brand_id) for card in cards)
-        self._match(cards, queries, states, now)
+        self._match(cards, queries, states, now, group_url=source_url)
 
     def peers(self, source, url, page, queries, states, now):
         """Share only genuinely new candidates from another exact fetch.
@@ -209,7 +219,8 @@ class SavedSearchFeed:
         self.stats["peer_new"] += len(fresh)
         self._match(cards, queries, states, now, source_url=url)
 
-    def _match(self, cards, queries, states, now, source_url=None):
+    def _match(self, cards, queries, states, now, source_url=None, group_url=None):
+        origin = compile_rule(group_url or source_url)
         if cards:
             if self.last_signal is not None:
                 self.signal_intervals.append(now - self.last_signal)
@@ -222,6 +233,10 @@ class SavedSearchFeed:
                 continue
             if cards:
                 self.stats["checks"] += 1
+            # The grouped API response can prove a negative even when cards
+            # expose a human-readable brand but omit the numeric brand ID.
+            if origin and origin.brands and rule.brands and origin.brands.isdisjoint(rule.brands):
+                continue
             best = self.hints.get(q)
             if best and not self.current(best, state, now):
                 self.hints.pop(q)
@@ -230,6 +245,8 @@ class SavedSearchFeed:
                 if card.id <= state["max_item_id"]:
                     continue
                 score = rule.score(card, self.labels)
+                if score and group_url and q in self.scopes[group_url]:
+                    score += 3
                 if score and (not best or (score, card.id) > (best.score, best.item_id)):
                     best = Hint(now, score, card.id, state["url"], state["revision"], bool(source_url))
                     self.hints[q] = best
@@ -307,7 +324,7 @@ class SavedSearchFeed:
             "pages=%s changed=%s cards=%s new=%s brand_ids=%s checks=%s "
             "intervals=%s mean=%.3fs max=%.3fs over_5s=%s gaps=%s stalls=%s "
             "hints=%s promoted=%s verified=%s confirmed=%s within_5s=%s errors=%s "
-            "peer_new=%s peer_confirmed=%s fresh_gap_max=%.2fs last_new=%.2fs scope=%s",
+            "peer_new=%s peer_confirmed=%s fresh_gap_max=%.2fs last_new=%.2fs groups=%s cycle_max=%.2fs",
             len(self.rules), total, self.parents, sum(bool(r.words) for r in self.rules.values()),
             len(self.labels), s["pages"], s["changed"], s["cards"], s["new"],
             s["brand_ids"], s["checks"], len(self.intervals),
@@ -315,7 +332,7 @@ class SavedSearchFeed:
             sum(i > 5 for i in self.intervals), s["gaps"], s["stalls"],
             s["hints"], s["promoted"], s["verified"], s["confirmed"], s["within5"], s["errors"],
             s["peer_new"], s["peer_confirmed"], max(self.signal_intervals, default=0),
-            now - self.last_signal if self.last_signal is not None else -1, self.scope,
+            now - self.last_signal if self.last_signal is not None else -1, len(self.scopes), s["cycle_max"],
         )
         self.intervals.clear()
         self.signal_intervals.clear()

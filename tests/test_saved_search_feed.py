@@ -3,7 +3,8 @@
 import unittest
 
 from pyVintedVN.items.item import Item
-from saved_search_feed import SavedSearchFeed
+from saved_search_feed import SavedSearchFeed, common_page
+from saved_search_rules import compile_rule
 
 
 BASE = "https://www.vinted.co.uk/catalog?"
@@ -29,7 +30,8 @@ class FeedTests(unittest.TestCase):
                        for q, row in self.queries.items()}
         self.feed.configure(self.queries)
         self.assertEqual(self.feed.parents, 2)
-        self.screen(0, 101)
+        for _ in self.feed.scopes:
+            self.screen(0, 101)
 
     def screen(self, now, *numbers):
         self.feed.screen([card(i) for i in numbers], self.queries, self.states, now)
@@ -116,24 +118,42 @@ class FeedTests(unittest.TestCase):
     def test_coarse_page_never_tightens_a_shared_filter(self):
         from urllib.parse import parse_qs, urlsplit
 
-        self.feed.configure({
-            1: (1, BASE + "catalog[]=121&size_ids[]=3&price_to=18&search_text=fur"),
-            2: (2, BASE + "catalog[]=12&price_to=12&search_text=trim"),
-        })
-        self.assertEqual(self.feed.scope, 2)
-        self.assertEqual(parse_qs(urlsplit(self.feed.url).query), {
+        url = common_page("www.vinted.co.uk", [
+            compile_rule(BASE + "catalog[]=121&size_ids[]=3&price_to=18&search_text=fur"),
+            compile_rule(BASE + "catalog[]=12&price_to=12&search_text=trim"),
+        ])
+        self.assertEqual(parse_qs(urlsplit(url).query), {
             "attribute_ids[catalog]": ["12,121"], "order": ["newest_first"],
             "price_to": ["18.00"], "currency": ["GBP"],
         })
 
-    def test_partial_scope_is_measured_separately_from_rules(self):
-        self.feed.configure({
-            1: (1, BASE + "catalog[]=121&search_text=fur"),
-            2: (2, BASE + "catalog[]=12&search_text=trim"),
-            3: (3, BASE + "search_text=lace"),
-        })
-        self.assertEqual(self.feed.scope, 2)
-        self.assertEqual(len(self.feed.rules), 3)
+    def test_large_rotation_covers_each_keyword_and_compares_only_like_pages(self):
+        queries = {}
+        for i in range(531):
+            filters = f"brand_ids[]={i % 43 + 1}" if i < 497 else f"catalog[]={i % 3 + 1}"
+            queries[-i] = (i // 3, BASE + filters + f"&search_text=term{i}&price_to=15")
+        feed = SavedSearchFeed()
+        feed.configure(queries)
+        self.assertEqual(len(feed.scopes), 10)
+        self.assertEqual(set.union(*feed.scopes.values()), set(queries))
+        self.assertEqual(sum(map(len, feed.scopes.values())), len(queries))
+        for url, grouped in feed.scopes.items():
+            combined = compile_rule(url)
+            for key in grouped:
+                rule = feed.rules[key]
+                self.assertTrue(rule.brands <= combined.brands)
+                self.assertGreaterEqual(combined.maximum, rule.maximum)
+                for field, values in combined.filters:
+                    self.assertTrue(dict(rule.filters)[field] <= values)
+        visited = []
+        for i in range(20):
+            visited.append(feed.url)
+            feed.screen([card(200+i%10), card(800+i)], queries, {}, 4*i)
+        self.assertEqual(len(set(visited)), 10)
+        self.assertEqual(visited[:10], visited[10:])
+        self.assertEqual(feed.stats["gaps"], 0)
+        self.assertEqual(feed.stats["cycle_max"], 40)
+        self.assertEqual(feed.stats["new"], 10)
 
     def test_hard_error_does_not_loop(self):
         self.feed.failed(1, 400)
