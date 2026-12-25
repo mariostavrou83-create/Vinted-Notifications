@@ -321,18 +321,34 @@ def fetch_query(query, count, *, deadline=None, frontier=None):
     from pyVintedVN.requester import Requester
 
     started = time.monotonic()
+    budget.check()
     host = urlparse(query[1]).netloc
     if not hasattr(_local, "clients"):
         _local.clients = {}
-    if host not in _local.clients:
-        _local.clients[host] = Items(client=Requester(shared_config=True))
-    _local.clients[host].requester.request_deadline = deadline
+    # A new client is provisional until it has returned a readable page.
+    # Failed initialisation must not leave an unusable session in the cache.
+    client = _local.clients.get(host)
+    provisional = client is None
+    if provisional:
+        client = Items(client=Requester(shared_config=True))
+    client.requester.request_deadline = deadline
     after_id = (
         frontier["max_item_id"]
         if frontier and frontier["url"] == query[1] and frontier["primed"]
         else None
     )
-    items = _local.clients[host].search(query[1], nbr_items=count, after_id=after_id)
+    try:
+        items = client.search(query[1], nbr_items=count, after_id=after_id)
+    except Exception:
+        # No replay here. The shared budget and the scheduler are the only
+        # authority for commencing any subsequent query.
+        if provisional or "access_token_web" not in client.requester.session.cookies:
+            _local.clients.pop(host, None)
+            client.requester.session.close()
+        raise
+    if provisional:
+        _local.clients[host] = client
+        logger.info("Saved-search session ready: first catalogue page validated")
     # Count only catalogue responses that passed status, JSON and list-shape
     # validation, never a raw HTTP 200 or an expired in-flight success.
     budget.server_success(started)

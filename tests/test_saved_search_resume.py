@@ -233,3 +233,65 @@ class SavedSearchResumeTests(DatabaseFixture, unittest.TestCase):
             self.assertEqual(self.batch(1, [611, 610, 600]), [])
         with closing(search_settings.connection()) as conn:
             self.assertEqual([r[0] for r in conn.execute("SELECT item_id FROM alert_outbox")], ["611"])
+
+    def test_provisional_session_closed_and_next_permitted_page_cached(self):
+        first = self.client()
+        second = self.client()
+        refused = requests.Response()
+        refused.status_code = 403
+        refused.headers["Retry-After"] = "420"
+        first.session.head = Mock(return_value=refused)
+        first.session.close = Mock(wraps=first.session.close)
+
+        def start_session(*args, **kwargs):
+            second.session.cookies.set("access_token_web", "offline")
+            return Mock(status_code=200)
+
+        def page(*args, **kwargs):
+            result = requests.Response()
+            result.status_code = 200
+            result._content = b'{"items":[]}'
+            result._content_consumed = True
+            return result
+
+        second.session.head.side_effect = start_session
+        second.session.get.side_effect = page
+        query = (1, "https://www.vinted.co.uk/catalog?search_text=offline")
+        with patch.object(polling._local, "clients", {}, create=True) as clients, patch.object(
+            self.transport, "Requester", side_effect=[first, second]
+        ) as create:
+            with self.assertRaises(requests.HTTPError):
+                polling.fetch_query(query, 20)
+            self.assertEqual(clients, {})
+            first.session.close.assert_called_once()
+            first.session.get.assert_not_called()
+            self.now += 419
+            with self.assertRaises(polling.CoolingDown):
+                polling.fetch_query(query, 20)
+            self.assertEqual(create.call_count, 1)
+            self.now += 1
+            self.assertEqual(polling.fetch_query(query, 20), [])
+            self.assertIs(clients["www.vinted.co.uk"].requester, second)
+            self.assertEqual(polling.fetch_query(query, 20), [])
+            self.assertEqual(create.call_count, 2)
+            second.session.head.assert_called_once()
+            self.assertEqual(second.session.get.call_count, 2)
+
+    def test_invalid_page_never_seeds_the_cache_or_counts_as_recovery(self):
+        client = self.client()
+        client.session.cookies.set("access_token_web", "offline")
+        bad = requests.Response()
+        bad.status_code = 200
+        bad._content = b'{"items":null}'
+        bad._content_consumed = True
+        client.session.get = Mock(return_value=bad)
+        client.session.close = Mock(wraps=client.session.close)
+        with patch.object(polling._local, "clients", {}, create=True) as clients, patch.object(
+            self.transport, "Requester", return_value=client
+        ):
+            with self.assertRaises(TypeError):
+                polling.fetch_query((1, "https://www.vinted.co.uk/catalog"), 20)
+            self.assertEqual(clients, {})
+            self.assertEqual(self.budget.last_valid_start, float("-inf"))
+            client.session.close.assert_called_once()
+            client.session.get.assert_called_once()
