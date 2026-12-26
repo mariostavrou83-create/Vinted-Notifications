@@ -77,45 +77,55 @@ class HomeHandoff:
 
 
 class InquiryGrace:
-    """One fixed grace deadline per due send slot, including busy/skipped jobs."""
+    """One actual-wait budget per due send slot, including busy/skipped jobs."""
 
     def __init__(self, clock=time.monotonic, sleep=time.sleep):
         self.clock = clock
         self.sleep = sleep
         self.key = None
-        self.until = None
-        self.logged = False
+        self.waited_seconds = 0.0
+        self.wait_started = None
 
     def select(self, key):
         if key != self.key:
-            self.key, self.until = key, None
-            self.logged = False
+            self.key = key
+            self.waited_seconds = 0.0
+            self.wait_started = None
 
     def remaining(self, account_id):
         if self.key is None or self.key[0] != account_id:
             return 0
-        now = self.clock()
-        if self.until is not None and now >= self.until:
+        elapsed = max(0, self.clock() - self.wait_started) if self.wait_started is not None else 0
+        remaining = GRACE_SECONDS - self.waited_seconds - elapsed
+        if remaining <= 1e-6:
             return 0
         if not active(account_id):
             return 0
-        if self.until is None:
-            self.until = now + GRACE_SECONDS
-        return max(0, self.until - now)
+        return remaining
 
     def wait(self, account_id, checkpoint):
-        started, waited = self.clock(), False
+        waited = False
         try:
             checkpoint()  # Owner purchases always take precedence over this grace.
+            if not self.remaining(account_id):
+                return
+            # A scan-only turn may be minutes before the real inquiry. Charge
+            # only time yielded here, not unrelated work or idle/busy ticks.
+            self.wait_started = self.clock()
             while remaining := self.remaining(account_id):
                 waited = True
                 self.sleep(min(0.05, remaining))
                 checkpoint()
         finally:
-            if waited and not self.logged:
-                self.logged = True
+            if self.wait_started is not None:
+                elapsed = max(0, self.clock() - self.wait_started)
+                self.waited_seconds += elapsed
+                self.wait_started = None
+            else:
+                elapsed = 0
+            if waited:
                 try:
-                    logger.info("Vinted offer Home handoff: wait_seconds=%.3f maximum_seconds=3",
-                                self.clock() - started)
+                    logger.info("Vinted offer Home handoff: wait_seconds=%.3f total_wait_seconds=%.3f maximum_seconds=3",
+                                elapsed, self.waited_seconds)
                 except Exception:
                     pass

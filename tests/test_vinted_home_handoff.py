@@ -87,16 +87,66 @@ class HandoffTests(DatabaseFixture, unittest.TestCase):
             self.assertAlmostEqual(now[0], 6)
         self.assertGreater(checkpoint.call_count, 2)
 
-    def test_finished_home_releases_early_without_resetting_original_deadline(self):
+    def test_finished_home_releases_early_without_charging_idle_time(self):
         grace, now, sleeps = self.grace()
         with patch.object(handoff, "active", side_effect=lambda _: now[0] < 0.1):
             grace.wait("111", Mock())
         self.assertAlmostEqual(now[0], 0.1)
-        self.assertEqual(grace.until, 3)
+        self.assertAlmostEqual(grace.waited_seconds, 0.1)
         now[0] = 2.9
         with patch.object(handoff, "active", return_value=True):
             grace.wait("111", Mock())
-        self.assertAlmostEqual(now[0], 3)
+        self.assertAlmostEqual(now[0], 5.8)
+        self.assertAlmostEqual(grace.waited_seconds, 3)
+
+    def test_scan_only_turn_retains_unused_grace_for_later_due_slot_inquiry(self):
+        grace, now, sleeps = self.grace()
+        advance = grace.sleep
+        # Reproduce the observed 1.066s Home handoff on a turn that scanned
+        # notifications but did not open an inquiry. The marker then clears.
+        grace.sleep = lambda seconds: now.__setitem__(0, min(1.066, now[0] + seconds))
+        with patch.object(handoff, "active", side_effect=lambda _: now[0] < 1.066):
+            grace.wait("111", Mock())
+        self.assertAlmostEqual(grace.waited_seconds, 1.066)
+        grace.sleep = advance
+        now[0] = 100  # Scans/idle work must not consume the unused 1.934s.
+        grace.select(("111", 4, 17))
+        with patch.object(handoff, "active", return_value=True):
+            self.assertAlmostEqual(grace.remaining("111"), 1.934)
+            now[0] = 110  # Merely inspecting admission also consumes nothing.
+            self.assertAlmostEqual(grace.remaining("111"), 1.934)
+            grace.wait("111", Mock())
+            self.assertAlmostEqual(now[0], 111.934)
+            self.assertAlmostEqual(grace.waited_seconds, 3)
+            grace.select(("111", 4, 17))
+            now[0] = 1000
+            grace.wait("111", Mock())
+            self.assertEqual(now[0], 1000)  # Busy/skipped jobs cannot renew it.
+
+    def test_purchase_checkpoint_exception_charges_wait_before_unwinding(self):
+        grace, now, sleeps = self.grace()
+        busy = offers.buyer.BuyerError("Owner purchase", reason="busy")
+        checkpoint = Mock(side_effect=[None, busy])
+        with patch.object(handoff, "active", return_value=True):
+            with self.assertRaises(offers.buyer.BuyerError):
+                grace.wait("111", checkpoint)
+            self.assertAlmostEqual(grace.waited_seconds, 0.05)
+            self.assertIsNone(grace.wait_started)
+            now[0] = 100
+            self.assertAlmostEqual(grace.remaining("111"), 2.95)
+
+    def test_sleep_failure_and_elapsed_pause_charge_budget_in_finally(self):
+        grace, now, sleeps = self.grace()
+        def interrupted_sleep(seconds):
+            now[0] += 4  # Includes a scheduler pause; no later grace remains.
+            raise RuntimeError("interrupted")
+        grace.sleep = interrupted_sleep
+        with patch.object(handoff, "active", return_value=True):
+            with self.assertRaises(RuntimeError):
+                grace.wait("111", Mock())
+            self.assertEqual(grace.waited_seconds, 4)
+            self.assertIsNone(grace.wait_started)
+            self.assertEqual(grace.remaining("111"), 0)
 
     def test_purchase_preempts_grace_before_sleep_or_account_lock(self):
         grace, now, sleeps = self.grace()

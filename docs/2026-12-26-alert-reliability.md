@@ -91,8 +91,11 @@ does not remove the duration of the authenticated inquiry itself.
 A process-shared, account-scoped advisory handoff gives an active Home
 read/parse/detail sequence up to three seconds before a due new inquiry takes
 the account. Waiting occurs outside the account lock and checks purchase
-priority throughout. Its monotonic deadline cannot be extended by repeated
-Home polls or a busy account. Home releases its marker after the first eligible
+priority throughout. Each due send slot has at most three seconds of cumulative
+actual waiting: unused time survives scan-only turns, while repeated Home polls
+or a busy account cannot replenish it. The previous wall-clock deadline could
+expire between a scan-only turn and the later inquiry, incorrectly discarding
+the unused handoff allowance. Home releases its marker after the first eligible
 detail attempt, on expiry/error/pause/account change, and automatically on
 process exit. The marker stores no credentials and adds no database writes or
 marketplace requests. An inquiry already in flight still finishes under the
