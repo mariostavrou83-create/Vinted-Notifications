@@ -398,14 +398,17 @@ def fetch_query(query, count, *, deadline=None, frontier=None, catalogue=None):
     return FetchedPage(items, started, time.monotonic(), frontier=frontier, observed_at=observed)
 
 
-def _resume_order(queries):
+def _resume_order(queries, *, by_success=False):
     """Continue the rotation across worker restarts, including keyword searches."""
     with closing(search_settings.connection()) as conn:
-        attempts = dict(conn.execute(
-            """SELECT query_id, last_attempt FROM search_health
-               UNION ALL SELECT -id, last_attempt FROM vinted_keyword_variants"""
-        ))
-    return dict(sorted(queries.items(), key=lambda pair: attempts.get(pair[0]) or 0))
+        order = {
+            key: ((success if by_success else attempt) or 0, attempt or 0)
+            for key, attempt, success in conn.execute(
+                """SELECT query_id, last_attempt, last_success FROM search_health
+                   UNION ALL SELECT -id, last_attempt, last_success FROM vinted_keyword_variants"""
+            )
+        }
+    return dict(sorted(queries.items(), key=lambda pair: order.get(pair[0], (0, 0))))
 
 
 class Poller:
@@ -444,6 +447,7 @@ class Poller:
         self.direct = False
         self.catalogue = None
         self.individual_starts = 0
+        self.individual_turn = {}
         self.last_exact_report = self.last_report
         self.last_resume = None
         self.next_check = 0.0
@@ -563,7 +567,7 @@ class Poller:
                 if self.direct or (not self.request_rate and len(self.queries) > DEFAULT_WORKERS):
                     budget.start_gradually()
                 if budget.auth_rate:
-                    self.queries = _resume_order(self.queries)
+                    self.queries = _resume_order(self.queries, by_success=self.direct)
                     if self.direct:
                         logger.info("Individual saved searches: rules=%s target=%.1fs workers=%s",
                                     len(self.queries), self.target, self.workers)
@@ -745,6 +749,9 @@ class Poller:
                     or status == 429
                     or (isinstance(status, int) and status >= 500)
                 ) and (budget.remaining() > 0 or budget.last_server_error >= started)
+                if self.direct and (status in (401, 403, 429) or isinstance(exc, CoolingDown)
+                                    or budget.remaining() > 0):
+                    shared_backoff = True
                 budget.failed_fetch(started)
                 error = f"HTTP {status}" if status else type(exc).__name__
                 self.failures[query_id] = self.failures.get(query_id, 0) + 1
@@ -792,6 +799,11 @@ class Poller:
                 # Each timer belongs to one keyword, even for identical URLs.
                 # A slow response must complete before another can be sent.
                 self.next_due[query_id] = started + target
+                # A provider hold can reject the tail of each five-second
+                # rotation. Retain those keys' place ahead of successful
+                # repeats. Isolated local errors still take their normal turn.
+                if not shared_backoff:
+                    self.individual_turn[query_id] = started
             else:
                 self.next_due[query_id] = max(
                     started + delay, now + (delay if error else 0.1)
@@ -845,6 +857,7 @@ class Poller:
             if query_id not in queries:
                 self.next_due.pop(query_id, None)
                 self.previous_start.pop(query_id, None)
+                self.individual_turn.pop(query_id, None)
                 self.failures.pop(query_id, None)
                 self.health_written.pop(query_id, None)
                 self.recent_reads.pop(query_id, None)
@@ -877,8 +890,9 @@ class Poller:
         ):
             # Eligible retries retain their original deadline priority. An
             # isolated slow response must not go behind a whole extra cycle.
+            turns = self.individual_turn if self.direct else self.previous_start
             eligible = sorted(
-                (self.previous_start.get(q, float("-inf")), self.next_due[q], q)
+                (turns.get(q, float("-inf")), self.next_due[q], q)
                 for q in queries
                 if q not in self.pending and self.next_due[q] <= now
             )

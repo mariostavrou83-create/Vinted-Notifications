@@ -165,6 +165,41 @@ class IndividualPollingTests(DatabaseFixture, unittest.TestCase):
     def test_429_preserves_deadline_then_restarts_normal_rotation(self):
         self.check_hold(429)
 
+    def test_recurring_429s_cannot_starve_the_same_searches_each_rotation(self):
+        # Reproduce repeated windows of 121 good reads and 11 overlapping
+        # refusals. Counting starts alone misses keys that always hit a 429.
+        successes, refusals = 121, 11
+        for window in range(5):
+            first = len(self.starts)
+            self.tick(self.now)
+            self.assertEqual(len(self.starts), first + 1)
+            for _ in range(300):
+                self.now += SLOT
+                if len(self.starts) < first + successes:
+                    self.finish()
+                # Keep all eleven rejected requests pending until they can
+                # report the same 60-second hold in a single scheduler tick.
+                self.poller.tick()
+                if len(self.starts) == first + successes + refusals:
+                    break
+            batch = self.starts[first:]
+            self.assertEqual(len(batch), successes + refusals)
+            self.assertEqual(len({key for _, key in batch}), len(batch))
+            self.now += LATENCY
+            for _, variant in batch[-refusals:]:
+                _, future = self.inflight.pop(variant)
+                response = requests.Response()
+                response.status_code = 429
+                self.budget.pause(60, rate_limited=True)
+                future.set_exception(requests.HTTPError(response=response))
+            self.tick(self.now)
+            self.assertFalse(self.inflight)
+            deadline = self.now + 60
+            self.tick(deadline - 0.001)
+            self.assertEqual(len(self.starts), first + len(batch))
+            self.assertEqual(len(self.poller.recent_reads), min(COUNT, (window + 1) * successes))
+            self.now = deadline
+
     def test_403_preserves_deadline_then_restarts_normal_rotation(self):
         self.check_hold(403)
 
