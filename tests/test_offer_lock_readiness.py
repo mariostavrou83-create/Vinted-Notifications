@@ -122,6 +122,12 @@ class TickOrderingTests(unittest.TestCase):
         worker.inbox=SimpleNamespace(due=lambda c,n:False)
         worker.coverage=SimpleNamespace(next_scan=2000,account='111')
         worker.client_factory=connected
+        worker.test_config=config
+        worker.home_grace=Mock()
+        worker.home_grace.remaining.return_value=0
+        def grace_wait(account_id,checkpoint):
+            self.assertFalse(locked[0]);checkpoint()
+        worker.home_grace.wait.side_effect=grace_wait
         worker.claim=lambda c:{}
         worker.process=process
         def do_scan(*args,**kwargs):
@@ -135,6 +141,9 @@ class TickOrderingTests(unittest.TestCase):
         with patch.object(browser,'enabled',return_value=True),patch.object(browser,'prepare_worker',side_effect=health):
             worker._tick()
         self.assertEqual(events,['health','lock','identity','process','unlock'])
+        worker.home_grace.select.assert_called_once_with(('111',1,0))
+        worker.home_grace.wait.assert_called_once()
+        worker.home_grace.remaining.assert_called_once_with('111')
         client.session.close.assert_called_once()
 
     def test_failed_health_does_not_block_existing_conversation(self):
@@ -147,6 +156,7 @@ class TickOrderingTests(unittest.TestCase):
         worker,events,health,client=self.make_worker(pending=False,scan=True)
         with patch.object(browser,'enabled',return_value=True),patch.object(browser,'prepare_worker',side_effect=health):worker._tick()
         self.assertNotIn('health',events);self.assertIn('scan',events)
+        worker.home_grace.wait.assert_not_called()
         worker,events,health,client=self.make_worker(stale=True)
         with patch.object(browser,'enabled',return_value=True),patch.object(browser,'prepare_worker',side_effect=health):worker._tick()
         self.assertEqual(events,['health','lock','unlock'])
@@ -159,6 +169,8 @@ class TickOrderingTests(unittest.TestCase):
             worker._tick()
         prepare.assert_not_called()
         self.assertEqual(events,['lock','identity','process','unlock'])
+        worker.home_grace.select.assert_called_once_with(None)
+        worker.home_grace.wait.assert_not_called()
 
     def test_purchase_waiting_prevents_preparation_and_account_access(self):
         worker,events,health,client=self.make_worker(purchase_waiting=True)
@@ -167,6 +179,22 @@ class TickOrderingTests(unittest.TestCase):
         prepare.assert_not_called()
         self.assertEqual(events,[])
         client.session.close.assert_not_called()
+
+    def test_grace_is_one_deadline_per_send_slot_not_per_preflight_or_claimed_job(self):
+        import vinted_home_handoff as handoff
+        worker,events,health,client=self.make_worker()
+        now=[0.0]
+        worker.home_grace=handoff.InquiryGrace(clock=lambda:now[0],sleep=lambda seconds:now.__setitem__(0,now[0]+seconds))
+        worker.claim=lambda c:{'id':17}
+        with patch.object(browser,'enabled',return_value=True),patch.object(browser,'prepare_worker',side_effect=health),patch.object(handoff,'active',return_value=True):
+            worker._tick()
+            self.assertAlmostEqual(now[0],3)
+            worker.claim=lambda c:{'id':22}  # A skipped/backfill job must not restart grace.
+            worker._tick()
+            self.assertAlmostEqual(now[0],3)
+            worker.test_config['next_send']=500  # A later due send receives its own grace.
+            worker._tick()
+            self.assertAlmostEqual(now[0],6)
 
 
 if __name__=='__main__':unittest.main()

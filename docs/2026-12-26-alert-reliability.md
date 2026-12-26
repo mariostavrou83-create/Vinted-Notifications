@@ -51,6 +51,21 @@ Authenticated navigation and inquiry work remain serialized. Purchase priority,
 identity verification, cookie persistence and uncertain-result handling remain
 in force. New timing logs separate startup, navigation and lock holding.
 
+The private browser skips non-navigation image, media and font GETs after the
+existing host/method checks. Documents, scripts, CSS, API calls and account
+refresh retain their existing handling. This saves unused resource work; it
+does not remove the duration of the authenticated inquiry itself.
+
+A process-shared, account-scoped advisory handoff gives an active Home
+read/parse/detail sequence up to three seconds before a due new inquiry takes
+the account. Waiting occurs outside the account lock and checks purchase
+priority throughout. Its monotonic deadline cannot be extended by repeated
+Home polls or a busy account. Home releases its marker after the first eligible
+detail attempt, on expiry/error/pause/account change, and automatically on
+process exit. The marker stores no credentials and adds no database writes or
+marketplace requests. An inquiry already in flight still finishes under the
+exclusive account lock.
+
 ## Order discovery
 
 Invalid identifier/date rows are excluded individually and counted in scan

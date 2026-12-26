@@ -122,6 +122,58 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         with closing(search_settings.connection()) as conn:
             return [dict(r) for r in conn.execute("SELECT * FROM alert_outbox")]
 
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_home_handoff_covers_fetch_parse_and_next_detail_then_releases(self):
+        import vinted_home_handoff as handoff
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.home_handoff = handoff.HomeHandoff(clock=lambda: self.now)
+        self.addCleanup(self.worker.home_handoff.close)
+        self.worker.verified_ids["seller"] = "111"
+        def fetch(role, url):
+            self.assertTrue(handoff.active("111"))
+            return "page", self.now
+        def parse(_):
+            self.assertTrue(handoff.active("111"))
+            return {"reason": "ok", "authenticated": True, "items": [self.item]}
+        self.fetch.side_effect = fetch
+        home.parse_home.side_effect = parse
+        self.worker.tick()
+        self.assertTrue(handoff.active("111"))
+        self.assertEqual(self.worker.home_handoff.until, 1003)
+        original = dict(self.worker.pending["seller"][0])
+        self.now = 1001
+        self.worker.tick()
+        self.assertFalse(handoff.active("111"))
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(original["_home_first_seen_at"], 1000)
+        self.assertEqual(original["_home_verify_until"], 1180)
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_home_handoff_closes_on_error_pause_account_change_and_idle_expiry(self):
+        import vinted_home_handoff as handoff
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        marker = self.worker.home_handoff = handoff.HomeHandoff(clock=lambda: self.now)
+        self.addCleanup(marker.close)
+        self.worker.verified_ids["seller"] = "111"
+        self.fetch.side_effect = home.buyer.BuyerError("Busy", reason="busy")
+        self.worker.tick()
+        self.assertFalse(handoff.active("111"))
+        marker.begin("111")
+        with patch.object(home, "enabled", return_value=False):
+            self.worker.tick()
+        self.assertFalse(handoff.active("111"))
+        marker.begin("111")
+        self.worker.discard_account_cards("seller")
+        self.assertFalse(handoff.active("111"))
+        marker.begin("111")
+        self.worker.retry_at["seller"] = 2000
+        self.now = 1003
+        self.worker.tick()
+        self.assertFalse(handoff.active("111"))
+
     def status(self, role="seller"):
         return json.loads(db.get_parameter("home_monitor_status_" + role))
 

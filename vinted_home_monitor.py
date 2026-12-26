@@ -30,6 +30,7 @@ import vinted_home_comparison as comparison
 from vinted_home_matching import match_candidate, womens_clothing
 from vinted_home_sizes import over_limit
 from vinted_home_transport import HomeReader, read_html
+from vinted_home_handoff import HomeHandoff
 
 logger = get_logger(__name__)
 INTERVAL = 60
@@ -323,6 +324,7 @@ class Monitor:
         self.roles = (source_role,)
         self.clock = clock
         self.reader = HomeReader()
+        self.home_handoff = HomeHandoff()
         self.fetch = fetch if fetch is not None else self.read_page
         self.verified_ids = {}
         self.started = False
@@ -420,6 +422,7 @@ class Monitor:
         return result
 
     def discard_account_cards(self, role):
+        self.home_handoff.close()
         self.reader.close()
         self.pending[role].clear()
         self.pending_notifications[role].clear()
@@ -591,9 +594,11 @@ class Monitor:
 
     def tick(self):
         now = self.clock()
+        self.home_handoff.remaining()  # Expire a handoff even on an idle tick.
         for role in self.roles:
             self.write_status(role)
         if not enabled():
+            self.home_handoff.close()
             if self.started:
                 self.reader.close()
                 for role in self.roles:
@@ -611,6 +616,7 @@ class Monitor:
             target = controls.target_seconds()
             self.check_target_at = now + 5
             if target != self.target:
+                self.home_handoff.close()
                 self.target = target
                 self.reader.close()
                 self.local_warmup = not any(self.rate_limit_level.values())
@@ -648,6 +654,7 @@ class Monitor:
                 if len(reads) >= PAGE_BUDGET:
                     continue
             previous_stage, previous_home = self.last_stage[role], self.next_home[role]
+            keep_handoff = False
             try:
                 previous_id = self.verified_ids.get(role)
                 reason = _account_ready(role, verified_ids=self.verified_ids)
@@ -681,8 +688,13 @@ class Monitor:
                     return
                 self.last_stage[role] = stage
                 if stage == "home":
+                    if self.fast_home and self.target == 1:
+                        # Cover the gap after this GET releases the account:
+                        # parsing may discover a detail read for the next tick.
+                        self.home_handoff.begin(self.verified_ids.get(role))
                     reads.append(now)
                     self.home(role, now)
+                    keep_handoff = self.keep_home_handoff(role)
                 else:
                     self.listing(role, searches, now)
             except buyer.BuyerError as exc:
@@ -759,7 +771,31 @@ class Monitor:
                 logger.warning(
                     "Vinted Home monitor paused: error_type=%s", type(exc).__name__
                 )
+            finally:
+                if not keep_handoff:
+                    self.home_handoff.close()
             return  # At most one account page per tick; release before any wait.
+
+    def keep_home_handoff(self, role):
+        """Only an imminent, never-checked garment may retain the parse handoff."""
+        remaining = self.home_handoff.remaining()
+        now = self.clock()
+        pending = self.pending[role]
+        if (not remaining or not pending or not self.fast_home or self.target != 1
+                or self.retry_at[role] > now or self.detail_retry_at[role] > now
+                or self.rate_limit_level[role]):
+            return False
+        card = pending[0]
+        identifier = str(card["id"])
+        if (identifier in self.examined or identifier in self.recheck_until
+                or detail_priority(card) > 1):
+            return False
+        due = max(now, self.next_detail_at[role])
+        if len(self.detail_reads[role]) >= MAX_DETAILS:
+            if not self.can_share_home_slots(role):
+                return False
+            due = max(due, self.next_home[role])
+        return due < min(now + remaining, card["_home_verify_until"])
 
     def fast_stage(self, role, now):
         pending = self.pending[role]
@@ -1225,6 +1261,7 @@ def run(source_role="seller", stop_when_paused=False):
             time.sleep(monitor.wait_seconds())
     finally:
         if monitor is not None:
+            monitor.home_handoff.close()
             monitor.reader.close()
         if alarm is not None:
             alarm(0)

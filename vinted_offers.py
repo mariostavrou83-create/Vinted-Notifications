@@ -24,6 +24,7 @@ from search_settings import connection
 from vinted_accounts import seller_role, seller_table as account_table, seller_verified_after
 from vinted_buyer_priority import yield_to_purchase
 from vinted_offer_inquiries import checked_inquiry, conversation_id
+from vinted_home_handoff import InquiryGrace
 
 logger = logging.getLogger(__name__)
 SEND_GAP = 180
@@ -1459,19 +1460,28 @@ def _reserved_slot(conn, config, now, margin):
 
 
 @contextmanager
-def _offer_account_slot(wait_seconds):
+def _offer_account_slot(wait_seconds, *, home_grace=None, account_id=None):
     """Measure the unchanged exclusive account boundary; never weaken it."""
-    waiting = time.monotonic()
-    with buyer.exclusive(wait_seconds=wait_seconds):
-        acquired = time.monotonic()
-        try:
-            yield
-        finally:
+    while True:
+        if home_grace is not None:
+            home_grace.wait(account_id, yield_to_purchase)
+        waiting = time.monotonic()
+        with buyer.exclusive(wait_seconds=wait_seconds):
+            acquired = time.monotonic()
             try:
-                logger.info("Vinted offer account slot: wait_seconds=%.3f hold_seconds=%.3f",
-                            acquired-waiting, time.monotonic()-acquired)
-            except Exception:
-                pass
+                yield_to_purchase()
+                if home_grace is not None and home_grace.remaining(account_id):
+                    # Home may have started while we acquired the account.
+                    # Release it now; all grace waiting happens outside it.
+                    continue
+                yield
+                return
+            finally:
+                try:
+                    logger.info("Vinted offer account slot: wait_seconds=%.3f hold_seconds=%.3f",
+                                acquired-waiting, time.monotonic()-acquired)
+                except Exception:
+                    pass
 
 
 class OfferWorker:
@@ -1491,6 +1501,7 @@ class OfferWorker:
         self.front_due = 0
         self.browser_readiness = None
         self.browser_preparation_attempted = None
+        self.home_grace = InquiryGrace()
         self.recent_scan = {"page": 1, "latest": 0, "watermark": 0, "next_scan": 0}
 
     def scan(self, client, config, *, recent=False):
@@ -2005,8 +2016,13 @@ class OfferWorker:
         try:
             yield_to_purchase()
             import vinted_offer_browser
-            if (config["mode"] == "live" and config["next_send"] <= now
-                    and pending and pending[0] and vinted_offer_browser.enabled()):
+            new_inquiry = (config["mode"] == "live" and config["next_send"] <= now
+                           and pending and pending[0] and vinted_offer_browser.enabled())
+            # The preflight row need not be the job claim() prioritizes. Bound
+            # grace by the send slot so changing/skipping jobs cannot renew it.
+            self.home_grace.select((config["account_id"], config["revision"], config["next_send"])
+                                   if new_inquiry else None)
+            if new_inquiry:
                 # Launch a cookie-free disposable browser only when a due job
                 # needs one. Scans and existing conversations do not warm it.
                 self.browser_preparation_attempted = True
@@ -2022,7 +2038,8 @@ class OfferWorker:
             # must never register an offer as a waiting purchase.
             wait = 1.0 if (_continue_inquiries() and config["mode"] == "live"
                            and seller_role() == "seller") else 0
-            with _offer_account_slot(wait):
+            with _offer_account_slot(wait, home_grace=self.home_grace if new_inquiry else None,
+                                     account_id=config["account_id"]):
                 yield_to_purchase()
                 current = state()
                 if (current["revision"] != config["revision"]
