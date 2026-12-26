@@ -1,8 +1,11 @@
 import json
 import os
 import random
+import sqlite3
 import sys
 import threading
+from contextlib import closing
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from requests.exceptions import HTTPError
@@ -28,6 +31,32 @@ class CatalogueRouteUnavailable(RuntimeError):
 
 class CatalogueSessionUnavailable(RuntimeError):
     """The guest session could not be established. No catalogue GET was sent."""
+
+
+def _safe_guest_redirect(location, origin):
+    """Return only known host names and fixed path categories, never URL input."""
+    if not location:
+        return "none", "none"
+    try:
+        parsed = urlsplit(urljoin(origin, location))
+        if parsed.scheme != "https" or parsed.username or parsed.password:
+            return "redacted", "other"
+        host = parsed.hostname or ""
+        known_hosts = {
+            prefix + suffix for prefix in ("vinted.", "www.vinted.", "api.vinted.")
+            for suffix in ("co.uk", "fr", "de", "nl", "it", "es", "be", "pt", "pl",
+                           "lt", "com", "at", "lu", "cz", "sk", "ro", "hu", "se",
+                           "dk", "fi", "hr", "gr", "ie")
+        }
+        safe_host = host if host in known_hosts else "external"
+        category = {
+            "": "root", "/": "root", "/catalog": "catalogue", "/catalog/": "catalogue",
+            "/login": "login", "/member/general/login": "login",
+            "/signup": "signup", "/member/signup": "signup",
+        }.get(parsed.path, "other")
+        return safe_host, category
+    except (TypeError, ValueError):
+        return "redacted", "other"
 
 
 class Requester:
@@ -329,6 +358,8 @@ class Requester:
         self.session.cookies.clear()
         try:
             response = self.session.head(self.VINTED_AUTH_URL, timeout=(5, 10))
+            if self.shared_config:
+                self._log_guest_transport(response)
             if response.status_code in (401, 403):
                 budget.pause_auth_refusal(retry_after_seconds(response.headers.get("Retry-After")))
                 logger.warning("Catalogue session refused HTTP %s, waiting %.1fs",
@@ -369,6 +400,33 @@ class Requester:
                 raise
             if self.debug:
                 logger.exception("There was an error fetching cookies for vinted")
+
+    def _log_guest_transport(self, response):
+        """Observe an ordinary bootstrap; no probes, secrets or transport edits."""
+        configured_count, linked, checked = -1, "unknown", "unknown"
+        try:
+            # Advisory reads never wait for a writer or change connection
+            # settings used by the account or purchase workers.
+            with closing(sqlite3.connect(db.DB_PATH, timeout=0)) as conn:
+                settings = dict(conn.execute(
+                    "SELECT key,value FROM parameters "
+                    "WHERE key IN ('proxy_list','proxy_list_link','check_proxies')"
+                ))
+            configured_count = sum(bool(part.strip()) for part in (settings.get("proxy_list") or "").split(";"))
+            linked = bool(settings.get("proxy_list_link"))
+            checked = settings.get("check_proxies") == "True"
+        except (sqlite3.Error, TypeError, ValueError):
+            pass
+        host, path_category = _safe_guest_redirect(response.headers.get("Location"), self.VINTED_AUTH_URL)
+        logger.info(
+            "Catalogue guest transport: status=%s configured_proxy_count=%s "
+            "proxy_list_link_configured=%s check_proxies=%s selected_https_proxy=%s "
+            "trust_env=%s environment_proxy_present=%s redirect_host=%s redirect_path_category=%s",
+            response.status_code, configured_count, linked, checked,
+            bool(self.session.proxies.get("https")), bool(self.session.trust_env),
+            any(os.environ.get(key) for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")),
+            host, path_category,
+        )
 
     def update_cookies(self, cookies: dict):
         """

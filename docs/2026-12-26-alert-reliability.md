@@ -29,6 +29,14 @@ checks still apply at the final send. Shared copies retain their photo and group
 purchase controls. Telegram pacing and Retry-After are unchanged; ambiguous
 read/write failures still use the existing retry policy.
 
+Unchecked likely garments retain eligibility to use a due Home refresh slot
+after their first three seconds. Previously, local account contention or a
+short burst could strand them until the next ordinary detail allowance. New
+cards retain sorting priority, the original verification deadline is unchanged,
+and a substituted detail request replaces a Home request. Expired cards and
+rechecks cannot use this allowance; provider backoffs and purchase priority
+continue to apply.
+
 ## Offer browser
 
 Only a due offer that needs a new conversation prepares one blank disposable

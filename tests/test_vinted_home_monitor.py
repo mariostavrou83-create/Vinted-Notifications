@@ -337,7 +337,7 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
             self.assertEqual(self.worker.scheduled_seconds, 4)
 
     @patch.dict(os.environ, MSJ_HOME_FAST="1")
-    def test_repeat_backlog_keeps_home_due_and_new_garment_gets_exact_check(self):
+    def test_unchecked_backlog_shares_due_home_slots_and_new_garment_stays_first(self):
         home.controls.save_target("1")
         self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
         calls = []
@@ -363,8 +363,11 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
             home.parse_home.return_value["items"] = old + ([other, fresh] if self.now >= 1011 else [])
             self.worker.tick()
         refreshes = [t for t, url in calls if url == home.buyer.BASE + "/"]
-        self.assertEqual(refreshes, [t for t in range(1000, 1020) if t != 1012])
-        self.assertEqual([t for t, url in calls if url == fresh["url"]], [1012])
+        self.assertLessEqual(max(b - a for a, b in pairwise(refreshes)), 2)
+        first_new_home = next(t for t in refreshes if t >= 1011)
+        fresh_checks = [t for t, url in calls if url == fresh["url"]]
+        self.assertEqual(len(fresh_checks), 1)
+        self.assertLess(fresh_checks[0] - first_new_home, home.PRIORITY_SECONDS)
         self.assertEqual(len(calls), 20 + home.MAX_DETAILS)
         self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
         self.assertTrue(any(item["id"] == "999" for item in self.worker.pending["seller"]))
@@ -655,6 +658,67 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertAlmostEqual(self.worker.next_home["seller"], self.now + 1)
         self.assertEqual(len(self.worker.detail_reads["seller"]), home.MAX_DETAILS + 1)
         self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_long_purchase_wait_keeps_unchecked_detail_eligible_without_redating_it(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.tick()
+        candidate = dict(self.worker.pending["seller"][0])
+        self.worker.detail_reads["seller"].extend([999] * home.MAX_DETAILS)
+        self.now = 1001
+        self.fetch.side_effect = home.buyer.BuyerError("Purchase waiting", reason="busy")
+        self.worker.tick()
+        self.assertEqual(list(self.worker.page_reads["seller"]), [1000])
+        self.assertEqual(len(self.worker.detail_reads["seller"]), home.MAX_DETAILS)
+        self.assertFalse(self.rows())
+
+        # The priority window elapsed while an owner purchase held the account.
+        # Retain the original timestamp/deadline and borrow only the due Home GET.
+        self.now = 1013
+        self.age["checked_at"] = self.now
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_args.args, ("seller", self.item["url"]))
+        self.assertEqual(list(self.worker.page_reads["seller"]), [1000, 1013])
+        self.assertEqual(len(self.worker.detail_reads["seller"]), home.MAX_DETAILS + 1)
+        self.assertEqual(self.worker.next_home["seller"], 1014)
+        self.assertEqual(candidate["_home_first_seen_at"], 1000)
+        self.assertEqual(candidate["_home_verify_until"], 1180)
+        with closing(search_settings.connection()) as conn:
+            details = json.loads(conn.execute(
+                "SELECT payload FROM vinted_alert_details WHERE item_id='500'"
+            ).fetchone()[0])
+        self.assertEqual(details["home_discovery"]["first_seen_at"], 1000)
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+        calls = self.fetch.call_count
+        self.now = 1013.5
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, calls)
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_delayed_extra_detail_slot_does_not_admit_expired_cards_or_rechecks(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.tick()
+        self.worker.detail_reads["seller"].extend([999] * home.MAX_DETAILS)
+        card = self.worker.pending["seller"][0]
+        self.now = 1010
+        self.assertEqual(self.worker.fast_stage("seller", self.now), "listing")
+        self.worker.recheck_until[card["id"]] = 1180
+        self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
+        self.worker.recheck_until.clear()
+        self.worker.detail_retry_at["seller"] = 1020
+        self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
+        self.worker.detail_retry_at["seller"] = 0
+        self.worker.rate_limit_level["seller"] = 1
+        self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
+        self.worker.rate_limit_level["seller"] = 0
+        card["_home_verify_until"] = 1011
+        self.now = 1011
+        self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
+        self.assertFalse(self.worker.pending["seller"])
+        self.assertFalse(self.rows())
 
     @patch.dict(os.environ, MSJ_HOME_FAST="1")
     def test_busy_with_http_wait_uses_provider_deadline_not_local_retries(self):

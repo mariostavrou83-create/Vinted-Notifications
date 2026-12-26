@@ -771,11 +771,13 @@ class Monitor:
         share = home_due and self.can_share_home_slots(role)
         if share and self.fast_home and self.target == 1 and pending:
             # Keep the ordinary six detail reads per minute. Spend an extra
-            # Home slot only on a newly visible likely garment, never a retry
-            # or a backlog of old recommendations on a repeated page.
+            # due Home slot on a never-checked likely garment while its original
+            # freshness deadline remains valid. The three-second window ranks
+            # new cards first; it must not strand an unchecked card after local
+            # contention or a short burst. This replaces, rather than adds, a GET.
             card = pending[0]
             share = (str(card["id"]) not in self.recheck_until
-                     and 0 <= now - card["_home_first_seen_at"] < PRIORITY_SECONDS
+                     and 0 <= now - card["_home_first_seen_at"] < MAX_AGE
                      and detail_priority(card) <= 1)
         detail_slot = len(self.detail_reads[role]) < MAX_DETAILS or share
         listing_due = (
