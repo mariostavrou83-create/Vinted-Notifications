@@ -9,12 +9,28 @@ from pyVintedVN.requester import Requester
 
 
 class GuestCatalogue:
-    def __init__(self):
+    def __init__(self, *, fixed_proxy=None):
         self.lock = threading.Lock()
         self.markets = {}
+        self._fixed_requester = None
+        if fixed_proxy is not None:
+            from fixed_catalogue_requester import validate_fixed_proxy
+            fixed_proxy = validate_fixed_proxy(fixed_proxy)
+        self._fixed_proxy = fixed_proxy
 
     def requester(self):
+        if self._fixed_proxy is not None:
+            from fixed_catalogue_requester import FixedGuestRequester
+            with self.lock:
+                if self._fixed_requester is None or self._fixed_requester.session.is_closed:
+                    self._fixed_requester = FixedGuestRequester(self._fixed_proxy)
+                return self._fixed_requester
         return _Worker(self)
+
+    def close(self):
+        with self.lock:
+            if self._fixed_requester is not None:
+                self._fixed_requester.close()
 
 
 class _Worker(Requester):

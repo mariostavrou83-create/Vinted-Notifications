@@ -303,7 +303,7 @@ class AlertWorkerPauseTests(test_search_controls.DatabaseFixture, unittest.TestC
         import polling
         import vinted_home_monitor
 
-        poller = Mock(search_alerts_paused=True, shadow=None)
+        poller = Mock(search_alerts_paused=True, shadow=None, routes=None, executor=Mock())
         polling.Poller.run(poller, stop_when_paused=True)
         poller.tick.assert_called_once()
         poller.executor.shutdown.assert_called_once_with(wait=True, cancel_futures=True)

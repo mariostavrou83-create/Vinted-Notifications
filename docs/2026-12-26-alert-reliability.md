@@ -18,6 +18,36 @@ This changes the effective 40-search cycle to approximately 20 seconds when
 healthy; it does not promise a one-second revisit or eliminate upstream limits.
 No additional proxies or services are required.
 
+### Fixed two-proxy mode
+
+The owner subsequently requested the tested ten-second arrangement in production:
+two fixed anonymous HTTP clients, twenty saved searches per client. The optional
+`MSJ_SEARCH_PROXY_ROUTES` configuration enables that mode in the existing main
+service. Each route owns one reusable client and one worker; starts alternate
+at a maximum of four per second overall and two per second per route. Every
+search retains a ten-second minimum interval. A slow or unavailable route does
+not lend its slot or searches to the other route.
+
+The initial `assign-once` configuration persists only the 20/20 search IDs in
+the existing database. Pausing searches or restarting does not rebalance them;
+new searches require an explicit assignment review. Production retains its
+96-item pages and full matching pipeline, whereas the benchmark used 20-item
+pages, so its resource usage is not a production cost forecast.
+
+Proxy credentials remain private runtime configuration. Each client has its own
+anonymous guest cookies, fixed proxy and connection pool, with environment proxy
+discovery and redirects disabled. Account cookies and the authenticated browser
+are not used. The existing matching, unresolved-check retries, durable deduplication
+and final alert gates remain in the production pipeline.
+
+Provider cooldowns and gradual recovery remain shared and survive restarts. The
+ten-second interval is the healthy target, not a promise during a provider hold
+or network outage. The mode adds no Railway service, replica or Chromium process.
+The original direct mode remains the default when fixed routes are not configured.
+Fixed-route rate limits and transport failures wait at least 60 seconds, with
+longer provider Retry-After values taking precedence. Proxy-specific holds
+remain attached to their assigned route and are persisted without credentials.
+
 ## Home delivery
 
 `MSJ_FAST_HOME_ALERTS=1` enables the existing deferred-media delivery path for

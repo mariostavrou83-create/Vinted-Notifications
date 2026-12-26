@@ -14,13 +14,18 @@ MAX_REQUESTS_PER_SECOND = 60
 INDIVIDUAL_REQUESTS_PER_SECOND = 2.0
 
 
-def individual_rate_ceiling(configured, checks, target):
+def individual_rate_ceiling(configured, checks, target, *, route_counts=None):
     """Bound anonymous exact searches independently of the requested revisit time.
 
     Fast mode is a latency preference, not permission to send an unbounded
     burst. A lower owner ceiling or a small/slow search set still wins.
     Provider reductions are applied by RequestBudget after this ceiling.
     """
+    if route_counts is not None:
+        maximum = 2.0 * len(route_counts)
+        return min(maximum, configured or maximum,
+                   len(route_counts) * max(route_counts, default=0) / max(10, target)
+                   if any(route_counts) else maximum)
     return min(INDIVIDUAL_REQUESTS_PER_SECOND,
                configured or INDIVIDUAL_REQUESTS_PER_SECOND,
                checks / target if checks else INDIVIDUAL_REQUESTS_PER_SECOND)
@@ -106,19 +111,30 @@ def summary():
     rate = request_rate()
     target = max(1, float(db.get_parameter("query_refresh_delay") or 15))
     individual = os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1"
-    effective_rate = individual_rate_ceiling(rate, checks, target) if individual else rate
+    route_counts = None
+    if individual:
+        from search_proxy_routes import configured_routes, resolve_routes, RouteConfigurationError
+        routes = resolve_routes(configured_routes(), queries)
+        if routes:
+            assigned = {q for route in routes for q in route.searches}
+            if set(queries) - assigned:
+                raise RouteConfigurationError("Active searches need an explicit fixed route assignment")
+            route_counts = [sum(q in queries for q in route.searches) for route in routes]
+            target = max(10, target)
+    effective_rate = individual_rate_ceiling(rate, checks, target, route_counts=route_counts) if individual else rate
+    effective_checks = max(route_counts) * len(route_counts) if route_counts else checks
     options = [
         {
             "rate": value,
             "name": name,
             "cycle": round(
-                max(target, checks / individual_rate_ceiling(value, checks, target)
+                max(target, effective_checks / individual_rate_ceiling(value, checks, target, route_counts=route_counts)
                     if individual else checks / value if value else 0), 1
             ),
         }
         for value, name in ((0, "Fast"), (10, "Balanced"), (5, "Budget"))
     ]
-    cycle = round(max(target, checks / effective_rate if effective_rate else 0), 1)
+    cycle = round(max(target, effective_checks / effective_rate if effective_rate else 0), 1)
     fresh_after = time.time() - max(120, cycle * 3)
     measured = []
     # Include each independent keyword, not just the last variant which wrote

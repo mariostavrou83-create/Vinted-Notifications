@@ -313,7 +313,7 @@ def _save_rate_state(conn):
     )
 
 
-def _write_health(health_updates):
+def _write_health(health_updates, *, route_snapshot=None):
     """Commit an advisory batch with a short wait, preserving other callers."""
     _health_purchase_priority()
     with closing(search_settings.connection()) as conn:
@@ -331,6 +331,11 @@ def _write_health(health_updates):
                 if deadline > 0:
                     _save_deadline(conn, deadline)
                 _save_rate_state(conn)
+                if route_snapshot:
+                    import json
+                    from search_proxy_routes import HOLD_KEY
+                    conn.execute("INSERT OR REPLACE INTO parameters(key,value) VALUES(?,?)",
+                                 (HOLD_KEY, json.dumps(route_snapshot[1], separators=(",", ":"))))
                 for (
                     scheduler_id,
                     parent_id,
@@ -503,6 +508,7 @@ class Poller:
         self.individual = os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1"
         self.direct = False
         self.catalogue = None
+        self.routes = None
         self.individual_starts = 0
         self.individual_turn = {}
         self.last_exact_report = self.last_report
@@ -510,12 +516,16 @@ class Poller:
         self.next_check = 0.0
         if self.individual:
             self.workers = min(self.workers, INDIVIDUAL_WORKERS)
+            from search_proxy_routes import SearchProxyRoutes
+            self.routes = SearchProxyRoutes.from_environment()
         elif os.environ.get("MSJ_SAVED_SEARCH_FEED") == "1":
             from saved_search_feed import SavedSearchFeed
 
             self.feed = SavedSearchFeed()
         self.request_rate = resource_controls.DEFAULT_REQUESTS_PER_SECOND
-        self.next_dispatch = 0.0
+        # A restart must not repeat an assigned search less than ten seconds
+        # after the old worker's last request. No per-request DB writes needed.
+        self.next_dispatch = time.monotonic() + 10.0 if self.routes else 0.0
         self.recent_reads = {}
         self.rotation_slots = 0
         self.processing_states = {}
@@ -618,6 +628,9 @@ class Poller:
             self.count = int(db.get_parameter("items_per_query") or 96)
             self.request_rate = resource_controls.request_rate()
             self.direct = bool(self.individual and self.queries)
+            if self.routes:
+                self.routes.validate_active(self.queries)
+                self.target = max(10.0, self.target)
             if self.queries and not self.restored_backoff:
                 budget.restore_auth_backoff()
                 if not self.direct and not self.request_rate and len(self.queries) > DEFAULT_WORKERS:
@@ -627,6 +640,8 @@ class Poller:
                     if self.direct:
                         logger.info("Individual saved searches: rules=%s target=%.1fs workers=%s",
                                     len(self.queries), self.target, self.workers)
+                        if self.routes:
+                            logger.info("Fixed saved-search routes: routes=2 assignments=20/20 workers_per_route=1 minimum_interval=10s")
                     elif self.base_fetch is fetch_query and not self.individual:
                         # A slow read at a higher dispatch rate must not open
                         # a second guest session and stall the entire queue.
@@ -636,10 +651,10 @@ class Poller:
                         logger.info("Paced saved searches using one worker with a session per market")
                 self.restored_backoff = True
             if self.base_fetch is fetch_query:
-                if self.individual and self.catalogue is None:
+                if self.individual and self.catalogue is None and self.routes is None:
                     from individual_catalogue import GuestCatalogue
                     self.catalogue = GuestCatalogue()
-                self.fetch = partial(fetch_query, deadline=3.0 if not self.request_rate else None)
+                self.fetch = partial(fetch_query, deadline=3.0 if not self.request_rate and not self.routes else None)
                 if self.catalogue is not None:
                     self.fetch = partial(self.fetch, catalogue=self.catalogue)
             if self.feed:
@@ -683,7 +698,8 @@ class Poller:
                 logger.info("Saved-search startup complete after 30s of healthy catalogue reads")
         five_seconds = bool(self.feed and self.feed.five_seconds)
         if self.direct:
-            ceiling = resource_controls.individual_rate_ceiling(self.request_rate, len(queries), target)
+            ceiling = (self.routes.rate_ceiling(self.request_rate, queries, target) if self.routes
+                       else resource_controls.individual_rate_ceiling(self.request_rate, len(queries), target))
         dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
         target_at_rate = len(queries) / dispatch_rate if dispatch_rate else 0
         restricted = budget.recovery_remaining() > 0
@@ -711,10 +727,13 @@ class Poller:
         if not five_seconds:
             target = max(target, self.backoff_target)
         effective_target = max(target, target_at_rate)
+        if self.routes:
+            effective_target = self.routes.cycle(dispatch_rate, queries, target)
         if not budget.auth_rate:
             target = effective_target
         self._collect_feed(now)
-        urgent_health = self.deadline_pending
+        route_snapshot = self.routes.hold_snapshot() if self.routes else None
+        urgent_health = self.deadline_pending or bool(route_snapshot)
         for query_id, (future, started, wall_start, actual_interval) in list(
             self.pending.items()
         ):
@@ -817,6 +836,8 @@ class Poller:
             duration = now - started
             if actual_interval is not None:
                 self.intervals.append(actual_interval)
+                if self.routes:
+                    self.routes.intervals[self.routes.assignments[query_id]].append(actual_interval)
             self.durations.append(duration)
             # Successful status writes can share a staggered 20-40s maintenance
             # clock without delaying any network check or new-item processing.
@@ -869,7 +890,7 @@ class Poller:
         # Routine writes share one short transaction per second. Errors and
         # recovery bypass that wait. No connection or write lock is
         # held during network requests or listing processing.
-        if (self.pending_health or self.deadline_pending) and now >= self.health_retry_at and (
+        if (self.pending_health or self.deadline_pending or route_snapshot) and now >= self.health_retry_at and (
             urgent_health or now - self.last_health_write >= HEALTH_FLUSH_SECONDS
         ):
             # Retain only each current query's latest observation while storage
@@ -879,10 +900,13 @@ class Poller:
                     self.pending_health.pop(scheduler_id, None)
             health_updates = [update for _, update in self.pending_health.values()]
             try:
-                if health_updates or self.deadline_pending:
+                if health_updates or self.deadline_pending or route_snapshot:
                     # A competing writer cannot stall the fast scheduler for
                     # the normal 15-second critical-transaction timeout.
-                    _write_health(health_updates)
+                    if route_snapshot:
+                        _write_health(health_updates, route_snapshot=route_snapshot)
+                    else:
+                        _write_health(health_updates)
             except HealthWriteDeferred:
                 # The owner marker covers waiting and active Autobuy work.
                 # Keep the latest statuses without competing for its writes.
@@ -903,6 +927,8 @@ class Poller:
                     logger.warning("Search health storage busy; polling continues")
                     self.health_busy_notice_after = now + 60
             else:
+                if self.routes:
+                    self.routes.mark_persisted(route_snapshot)
                 for scheduler_id, *_ in health_updates:
                     self.health_written[scheduler_id] = now
                 self.pending_health.clear()
@@ -920,7 +946,7 @@ class Poller:
                 self.recent_reads.pop(query_id, None)
         for index, query_id in enumerate(queries):
             self.next_due.setdefault(
-                query_id, now + index * target / max(1, len(queries))
+                query_id, now if self.routes else now + index * target / max(1, len(queries))
             )
 
         if budget.auth_rate or self.direct:
@@ -952,6 +978,13 @@ class Poller:
                 for q in queries
                 if q not in self.pending and self.next_due[q] <= now
             )
+            if self.routes:
+                # Each fixed client owns alternate slots, including empty,
+                # slow or refused slots. Never lend capacity to the other IP.
+                eligible = (self.routes.select(eligible, self.pending, now)
+                            if self.direct and dispatch_rate > 0 else [])
+                if dispatch_rate > 0:
+                    self.next_dispatch = now + 1 / dispatch_rate
             # Fast mode can use the extra capacity only while healthy. Keep the
             # original concurrency throughout backoff recovery; the shared
             # request ceiling and Retry-After still apply to every worker.
@@ -1032,7 +1065,8 @@ class Poller:
                 if self.direct and budget.remaining():
                     break
                 wall_start = time.time()
-                future = self.executor.submit(fetch, queries[query_id], count)
+                future = (self.routes.submit(query_id, fetch, queries[query_id], count, now)
+                          if self.routes else self.executor.submit(fetch, queries[query_id], count))
                 future.search_url = url
                 if self.feed:
                     future.feed_hints = self.feed.dispatched(group, now)
@@ -1076,6 +1110,21 @@ class Poller:
             self.last_exact_report = now
             self.individual_starts = 0
         if now - self.last_report >= 30:
+            if self.routes:
+                for index, route in enumerate(self.routes.routes):
+                    active = [q for q in route.searches if q in queries]
+                    stamps = [self.recent_reads[q][0] for q in active if q in self.recent_reads]
+                    route_intervals = sorted(self.routes.intervals[index])
+                    logger.info("Fixed search route: slot=%s name=%s active=%s successful=%s rechecked=%s inflight=%s local_hold=%.1fs oldest_success_age=%s interval_median=%.3fs interval_p95=%.3fs interval_max=%.3fs",
+                                index + 1, route.name, len(active), len(stamps),
+                                sum(q in self.recent_reads and not self.recent_reads[q][2] for q in active),
+                                sum(q in self.pending for q in active),
+                                max(0, self.routes.until[index] - now),
+                                f"{now - min(stamps):.3f}s" if stamps and len(stamps) == len(active) else "incomplete",
+                                route_intervals[len(route_intervals) // 2] if route_intervals else 0,
+                                route_intervals[min(len(route_intervals) - 1, int(len(route_intervals) * .95))] if route_intervals else 0,
+                                max(route_intervals, default=0))
+                    self.routes.intervals[index].clear()
             if self.feed and self.feed.url:
                 self.feed.report(len(queries), now)
                 if five_seconds:
@@ -1217,10 +1266,39 @@ class Poller:
         finally:
             if self.shadow:
                 self.shadow.close()
-            self.executor.shutdown(wait=True, cancel_futures=True)
-            # An owner pause can discard every pending health row before a
-            # final in-flight request reports its wait. Keep the wait only.
-            if budget.auth_deadline > 0:
-                with closing(search_settings.connection()) as conn, conn:
-                    _save_deadline(conn, budget.auth_deadline)
-                    _save_rate_state(conn)
+            shared_saved = False
+            try:
+                if self.routes:
+                    self.routes.close()
+                    route_snapshot = self.routes.hold_snapshot()
+                    deferred_logged = False
+                    while route_snapshot:
+                        try:
+                            # HTTP workers are closed. A clean exit can wait
+                            # for advisory storage without competing with a
+                            # purchase or dropping a long proxy Retry-After.
+                            _write_health([], route_snapshot=route_snapshot)
+                        except (HealthWriteDeferred, sqlite3.OperationalError) as exc:
+                            code = getattr(exc, "sqlite_errorcode", None)
+                            busy = (isinstance(exc, HealthWriteDeferred)
+                                    or type(code) is int and code & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                                    or str(exc) in ("database is locked", "database table is locked"))
+                            if not busy:
+                                raise
+                            if not deferred_logged:
+                                logger.warning("Fixed search hold persistence deferred; stopped workers are waiting for storage")
+                                deferred_logged = True
+                            time.sleep(.25)  # No DB, account or HTTP lock is held.
+                        else:
+                            self.routes.mark_persisted(route_snapshot)
+                            shared_saved = True  # Same transaction saved the shared deadline/rate.
+                            break
+                elif "executor" in self.__dict__:
+                    self.executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                # A failed route-metadata save must never skip the existing
+                # final shared provider-deadline persistence.
+                if budget.auth_deadline > 0 and not shared_saved:
+                    with closing(search_settings.connection()) as conn, conn:
+                        _save_deadline(conn, budget.auth_deadline)
+                        _save_rate_state(conn)
