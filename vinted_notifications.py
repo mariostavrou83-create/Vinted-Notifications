@@ -432,6 +432,16 @@ if __name__ == "__main__":
         if targets is not None:
             logger.info("Finder alert targets applied: home_seconds=%d saved_search_seconds=%d", *targets)
 
+    if os.environ.get("MSJ_ORIGINAL_URL_SELECTION"):
+        try:
+            from original_search_selection import apply_once as select_originals
+
+            selection = select_originals()
+            if selection is not None:
+                logger.info("Original saved-search selection: %s", selection)
+        except Exception as exc:
+            logger.warning("Original saved-search selection rolled back: %s", type(exc).__name__)
+
     # Plugin checker
     plugin_checker()
 

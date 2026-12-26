@@ -568,7 +568,7 @@ class Poller:
             self.count = int(db.get_parameter("items_per_query") or 96)
             self.request_rate = resource_controls.request_rate()
             self.direct = bool(self.individual and self.queries and not self.request_rate
-                               and self.target == 5)
+                               and 1 <= self.target <= 5)
             if self.queries and not self.restored_backoff:
                 budget.restore_auth_backoff()
                 if self.direct or (not self.request_rate and len(self.queries) > DEFAULT_WORKERS):
@@ -806,7 +806,7 @@ class Poller:
                 # Each timer belongs to one keyword, even for identical URLs.
                 # A slow response must complete before another can be sent.
                 self.next_due[query_id] = started + target
-                # A provider hold can reject the tail of each five-second
+                # A provider hold can reject the tail of each scheduled
                 # rotation. Retain those keys' place ahead of successful
                 # repeats. Isolated local errors still take their normal turn.
                 if not shared_backoff:
@@ -1000,7 +1000,7 @@ class Poller:
                         self.last_resume = budget.until
                         logger.info("Individual checks restarting %.3fs after hold", now - budget.until)
                     # Leave a little room for scheduler jitter when behind.
-                    # Each key still has a hard five-second minimum interval.
+                    # Each key still has its configured minimum interval.
                     # Never bank missed slots, including on resume.
                     slot = 1 / dispatch_rate
                     if actual_interval is not None and len(eligible) > 1:
