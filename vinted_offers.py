@@ -13,7 +13,7 @@ import os
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from urllib.parse import parse_qs, urlsplit
@@ -1458,6 +1458,22 @@ def _reserved_slot(conn, config, now, margin):
     ).fetchone()[0]
 
 
+@contextmanager
+def _offer_account_slot(wait_seconds):
+    """Measure the unchanged exclusive account boundary; never weaken it."""
+    waiting = time.monotonic()
+    with buyer.exclusive(wait_seconds=wait_seconds):
+        acquired = time.monotonic()
+        try:
+            yield
+        finally:
+            try:
+                logger.info("Vinted offer account slot: wait_seconds=%.3f hold_seconds=%.3f",
+                            acquired-waiting, time.monotonic()-acquired)
+            except Exception:
+                pass
+
+
 class OfferWorker:
     def __init__(self, *, client_factory=None, clock=None, item_reader=None):
         self.client_factory = client_factory or (
@@ -1473,6 +1489,8 @@ class OfferWorker:
         self.queue_log_after = 0
         self.recent_key = None
         self.front_due = 0
+        self.browser_readiness = None
+        self.browser_preparation_attempted = None
         self.recent_scan = {"page": 1, "latest": 0, "watermark": 0, "next_scan": 0}
 
     def scan(self, client, config, *, recent=False):
@@ -1719,7 +1737,12 @@ class OfferWorker:
                 import vinted_offer_browser
                 logger.info("Vinted offers opening inquiry: queue_id=%s", job["id"])
                 if vinted_offer_browser.enabled():
-                    data = vinted_offer_browser.create(client, job)
+                    if self.browser_preparation_attempted is False:
+                        # A scan found this due job after admission. Prepare it
+                        # next tick outside the lock; no upstream call failed.
+                        _finish(job["id"], "queued")
+                        return
+                    data = vinted_offer_browser.create(client, job, readiness=self.browser_readiness)
                 else:
                     data = client.request(
                         "POST", "/messaging/main/inquiries",
@@ -1952,10 +1975,12 @@ class OfferWorker:
             if sending:
                 return
             pending = conn.execute(
-                """SELECT 1 FROM vinted_offer_jobs WHERE account_id=?
+                """SELECT CASE WHEN conversation_id IS NULL THEN 1 ELSE 0 END
+                FROM vinted_offer_jobs WHERE account_id=?
                 AND (status='queued' OR (? AND status='ready'))
                 AND (? != 'inbox' OR conversation_id IS NOT NULL)
-                AND liked_at>=? AND liked_at<=? AND lease_until<=? LIMIT 1""",
+                AND liked_at>=? AND liked_at<=? AND lease_until<=?
+                ORDER BY conversation_id IS NOT NULL LIMIT 1""",
                 (
                     config["account_id"],
                     config["mode"] in SEND_MODES,
@@ -1975,16 +2000,34 @@ class OfferWorker:
                     if reserved is not None and reserved > now:
                         return
         client = None
+        self.browser_readiness = None
+        self.browser_preparation_attempted = False
         try:
+            yield_to_purchase()
+            import vinted_offer_browser
+            if (config["mode"] == "live" and config["next_send"] <= now
+                    and pending and pending[0] and vinted_offer_browser.enabled()):
+                # Launch a cookie-free disposable browser only when a due job
+                # needs one. Scans and existing conversations do not warm it.
+                self.browser_preparation_attempted = True
+                try:
+                    self.browser_readiness = vinted_offer_browser.prepare_worker()
+                except vinted_offer_browser.WorkerUnavailable:
+                    # Existing conversations/scans can still proceed. A newly
+                    # claimed inquiry defers through the established safe path.
+                    logger.info("Vinted offers browser health deferred before account access")
             # On a dedicated seller connection a Home read can coincide
             # with every five-second poll. Wait briefly for the local lock
             # instead of losing the whole turn. A shared buyer connection
             # must never register an offer as a waiting purchase.
             wait = 1.0 if (_continue_inquiries() and config["mode"] == "live"
                            and seller_role() == "seller") else 0
-            with buyer.exclusive(wait_seconds=wait):
+            with _offer_account_slot(wait):
                 yield_to_purchase()
-                if wait and state()["revision"] != config["revision"]:
+                current = state()
+                if (current["revision"] != config["revision"]
+                        or current["account_id"] != config["account_id"]
+                        or current["mode"] != config["mode"]):
                     return
                 client = self.client_factory()
                 yield_to_purchase()
@@ -2083,5 +2126,3 @@ def run():
             )
             pause("shape")
         time.sleep(5)
-
-

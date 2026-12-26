@@ -44,10 +44,11 @@ class StartupTests(unittest.TestCase):
 
     def test_homepage_refusal_before_dom_timeout_still_refuses(self):
         def refuse(*args, **kwargs):
-            listener = self.page.on.call_args.args[1]
             response = Mock(status=403)
             response.request.is_navigation_request.return_value = True
-            listener(response)
+            for registration in self.page.on.call_args_list:
+                if registration.args[0] == "response":
+                    registration.args[1](response)
             raise BrowserTimeout()
 
         self.page.goto.side_effect = refuse
@@ -57,10 +58,11 @@ class StartupTests(unittest.TestCase):
 
     def test_http_rate_limit_before_dom_timeout_does_not_retry(self):
         def limited(*args, **kwargs):
-            listener = self.page.on.call_args.args[1]
             response = Mock(status=429)
             response.request.is_navigation_request.return_value = True
-            listener(response)
+            for registration in self.page.on.call_args_list:
+                if registration.args[0] == "response":
+                    registration.args[1](response)
             raise BrowserTimeout()
 
         self.page.goto.side_effect = limited

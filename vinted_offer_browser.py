@@ -1,5 +1,7 @@
 """Native inquiry bridge to MSJ's private disposable browser container."""
 import logging
+from contextlib import contextmanager
+from dataclasses import dataclass
 import math
 import os
 import time
@@ -9,6 +11,31 @@ logger = logging.getLogger(__name__)
 NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token", "datadome"}
 DOMAINS = {".vinted.co.uk", "vinted.co.uk", "www.vinted.co.uk", ".www.vinted.co.uk", "api.vinted.co.uk"}
 BASE = "http://msj-offer-browser.railway.internal:8080"
+READINESS_SECONDS = 30
+_UNPREPARED = object()
+
+
+@dataclass(frozen=True)
+class WorkerReadiness:
+    """Private service health only; contains no account or browser state."""
+    checked_at: float
+    preparation_id: str | None = None
+
+
+@contextmanager
+def measured(stage):
+    started = time.monotonic()
+    outcome = "error"
+    try:
+        yield
+        outcome = "ok"
+    finally:
+        try:
+            logger.info("Vinted inquiry timing: stage=%s seconds=%.3f outcome=%s",
+                        stage, time.monotonic()-started, outcome)
+        except Exception:
+            pass  # Diagnostics cannot change a confirmed or refused action.
+
 
 
 class WorkerUnavailable(Exception):
@@ -38,20 +65,62 @@ def await_worker(session):
     raise WorkerUnavailable()
 
 
+def prepare_worker():
+    """Prepare one blank, disposable Chromium before taking an account lock.
+
+    Only the broker token is sent. Account cookies, proxy credentials and
+    marketplace URLs are attached later, after acquiring the account lock.
+    Older workers retain health-only readiness during a rolling deployment.
+    """
+    token = os.environ.get("MSJ_BROWSER_TOKEN", "")
+    if len(token) < 32:
+        raise WorkerUnavailable()
+    with measured("worker_prepare_outside_lock"), requests.Session() as session:
+        session.trust_env = False
+        await_worker(session)
+        try:
+            response = session.post(BASE + "/prepare", headers={"Authorization": "Bearer " + token},
+                                    timeout=(5, 40), allow_redirects=False)
+            if response.status_code == 404:
+                return WorkerReadiness(time.monotonic())
+            if response.status_code != 200 or len(response.content) > 1024:
+                raise WorkerUnavailable()
+            result = response.json()
+            marker = result.get("preparation_id")
+            if (result.get("ready") is not True or not isinstance(marker, str)
+                    or not 20 <= len(marker) <= 100 or not marker.isascii()):
+                raise WorkerUnavailable()
+        except (requests.RequestException, ValueError, AttributeError):
+            # No account data or inquiry was supplied, so startup is safe to defer.
+            raise WorkerUnavailable() from None
+    return WorkerReadiness(time.monotonic(), marker)
+
+
 def enabled():
     return os.environ.get("MSJ_OFFERS_NATIVE_INQUIRIES") == "1"
 
 
-def call(path, payload=None):
+def call(path, payload=None, *, readiness=_UNPREPARED):
     token = os.environ.get("MSJ_BROWSER_TOKEN", "")
     if len(token) < 32 or path not in ("/preflight", "/inquiry"):
         raise ValueError("Private browser is not configured")
     with requests.Session() as session:
         session.trust_env = False
-        await_worker(session)
-        response = session.post(BASE + path, json=payload,
-                                headers={"Authorization": "Bearer " + token},
-                                timeout=(5, 100), allow_redirects=False)
+        if readiness is _UNPREPARED:
+            # Keep the standalone/preflight contract. OfferWorker always passes
+            # an explicit marker (or None), so it never waits for health here.
+            with measured("worker_health_inline"):
+                await_worker(session)
+        elif (not isinstance(readiness, WorkerReadiness)
+                or not 0 <= time.monotonic()-readiness.checked_at <= READINESS_SECONDS):
+            raise WorkerUnavailable()
+        headers = {"Authorization": "Bearer " + token}
+        if isinstance(readiness, WorkerReadiness) and readiness.preparation_id:
+            headers["X-MSJ-Preparation"] = readiness.preparation_id
+        with measured("private_" + path.strip("/")):
+            response = session.post(BASE + path, json=payload,
+                                    headers=headers,
+                                    timeout=(5, 100), allow_redirects=False)
         if response.status_code != 200 or len(response.content) > 65536:
             logger.info("Private inquiry worker response: http=%s", response.status_code)
             if response.status_code == 403 and len(response.content) < 1024:
@@ -102,7 +171,7 @@ def returned_records(cookies):
     return records
 
 
-def create(client, job):
+def create(client, job, *, readiness=_UNPREPARED):
     from vinted_buyer import BuyerError
     from vinted_offer_inquiries import conversation_id
     from vinted_reconnect_browser import _proxy_settings
@@ -112,7 +181,7 @@ def create(client, job):
     try:
         result = call("/inquiry", {"item_id": job["item_id"], "recipient_id": job["recipient_id"],
                                   "account_id": job["account_id"], "cookies": cookies,
-                                  "proxy": _proxy_settings(client.network["proxy"])})
+                                  "proxy": _proxy_settings(client.network["proxy"])}, readiness=readiness)
         cid = conversation_id(result.get("conversation_id"))
         records = returned_records(result.get("cookies"))
         if not cid:
@@ -128,7 +197,7 @@ def create(client, job):
         raise BuyerError("The native Vinted conversation needs checking", reason="browser_unconfirmed") from None
     # Restore only scoped cookies from our own browser. The identity request
     # must still verify this same account before any rotation is saved.
-    with client.accepted_response_cookies("identity"):
+    with measured("returned_cookie_identity"), client.accepted_response_cookies("identity"):
         for c in list(client.session.cookies):
             if c.name in NAMES and c.domain in DOMAINS:
                 client.session.cookies.clear(c.domain, c.path, c.name)
