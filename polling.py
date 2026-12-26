@@ -37,6 +37,7 @@ AUTH_DEADLINE_KEY = "vinted_catalogue_auth_cooldown_until"
 RECOVERY_SAMPLE_SECONDS = 300
 RECHECK_LIMIT_SECONDS = 1080  # Leave two minutes before the 20-minute quiet baseline.
 PAIR_DELAY_LIMIT = 600  # Protect the ordinary rotation when a search falls behind.
+INDIVIDUAL_WORKERS = 32
 
 
 class CoolingDown(Exception):
@@ -300,14 +301,19 @@ def _write_health(health_updates):
 def retry_after_seconds(value, default=60):
     try:
         seconds = float(value)
-        return max(float(default), seconds) if math.isfinite(seconds) else float(default)
     except (TypeError, ValueError):
         try:
-            return max(
-                float(default), parsedate_to_datetime(value).timestamp() - time.time()
-            )
+            seconds = max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
         except (TypeError, ValueError, OverflowError, AttributeError):
             return float(default)
+    if not math.isfinite(seconds) or seconds < 0:
+        return float(default)
+    # Individual polling uses a valid Retry-After as the actual delay.
+    # Missing/invalid headers retain the fallback. Auth refusals have their
+    # own policy in RequestBudget.pause_auth_refusal.
+    if os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1":
+        return seconds
+    return max(float(default), seconds)
 
 
 _local = threading.local()
@@ -343,7 +349,7 @@ class FetchedPage(list):
         )
 
 
-def fetch_query(query, count, *, deadline=None, frontier=None):
+def fetch_query(query, count, *, deadline=None, frontier=None, catalogue=None):
     # Each worker keeps a separate requester for each market. Cookies, locale and
     # headers are never mutated by another thread or copied between markets.
     from urllib.parse import urlparse
@@ -358,10 +364,12 @@ def fetch_query(query, count, *, deadline=None, frontier=None):
         _local.clients = {}
     # A new client is provisional until it has returned a readable page.
     # Failed initialisation must not leave an unusable session in the cache.
-    client = _local.clients.get(host)
+    key = (catalogue, host) if catalogue is not None else host
+    client = _local.clients.get(key)
     provisional = client is None
     if provisional:
-        client = Items(client=Requester(shared_config=True))
+        client = Items(client=catalogue.requester() if catalogue is not None
+                       else Requester(shared_config=True))
     client.requester.request_deadline = deadline
     after_id = (
         frontier["max_item_id"]
@@ -374,12 +382,13 @@ def fetch_query(query, count, *, deadline=None, frontier=None):
         # No replay here. The shared budget and the scheduler are the only
         # authority for commencing any subsequent query.
         if provisional or "access_token_web" not in client.requester.session.cookies:
-            _local.clients.pop(host, None)
+            _local.clients.pop(key, None)
             client.requester.session.close()
         raise
     if provisional:
-        _local.clients[host] = client
-        logger.info("Saved-search session ready: first catalogue page validated")
+        _local.clients[key] = client
+        if catalogue is None:
+            logger.info("Saved-search session ready: first catalogue page validated")
     # Count only catalogue responses that passed status, JSON and list-shape
     # validation, never a raw HTTP 200 or an expired in-flight success.
     budget.server_success(started)
@@ -431,7 +440,16 @@ class Poller:
         self.feed = None
         self.feed_pending = None
         self.deadline_pending = False
-        if os.environ.get("MSJ_SAVED_SEARCH_FEED") == "1":
+        self.individual = os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1"
+        self.direct = False
+        self.catalogue = None
+        self.individual_starts = 0
+        self.last_exact_report = self.last_report
+        self.last_resume = None
+        self.next_check = 0.0
+        if self.individual:
+            self.workers = min(self.workers, INDIVIDUAL_WORKERS)
+        elif os.environ.get("MSJ_SAVED_SEARCH_FEED") == "1":
             from saved_search_feed import SavedSearchFeed
 
             self.feed = SavedSearchFeed()
@@ -448,7 +466,7 @@ class Poller:
         self.last_health_write = time.monotonic()
         self.health_retry_at = 0.0
         self.health_busy_notice_after = 0.0
-        if os.environ.get("MSJ_DISCOVERY_SHADOW") == "1":
+        if not self.individual and os.environ.get("MSJ_DISCOVERY_SHADOW") == "1":
             from discovery_shadow import DiscoveryShadow
 
             # Put the two searches implicated in the reported misses first.
@@ -538,13 +556,18 @@ class Poller:
             self.target = max(1.0, float(db.get_parameter("query_refresh_delay") or 15))
             self.count = int(db.get_parameter("items_per_query") or 96)
             self.request_rate = resource_controls.request_rate()
+            self.direct = bool(self.individual and self.queries and not self.request_rate
+                               and self.target == 5)
             if self.queries and not self.restored_backoff:
                 budget.restore_auth_backoff()
-                if not self.request_rate and len(self.queries) > DEFAULT_WORKERS:
+                if self.direct or (not self.request_rate and len(self.queries) > DEFAULT_WORKERS):
                     budget.start_gradually()
                 if budget.auth_rate:
                     self.queries = _resume_order(self.queries)
-                    if self.base_fetch is fetch_query:
+                    if self.direct:
+                        logger.info("Individual saved searches: rules=%s target=%.1fs workers=%s",
+                                    len(self.queries), self.target, self.workers)
+                    elif self.base_fetch is fetch_query and not self.individual:
                         # A slow read at a higher dispatch rate must not open
                         # a second guest session and stall the entire queue.
                         # Bound both the pool and pending work, so checks can
@@ -553,9 +576,12 @@ class Poller:
                         logger.info("Paced saved searches using one worker with a session per market")
                 self.restored_backoff = True
             if self.base_fetch is fetch_query:
-                self.fetch = partial(
-                    fetch_query, deadline=3.0 if not self.request_rate else None
-                )
+                if self.individual and self.catalogue is None:
+                    from individual_catalogue import GuestCatalogue
+                    self.catalogue = GuestCatalogue()
+                self.fetch = partial(fetch_query, deadline=3.0 if not self.request_rate else None)
+                if self.catalogue is not None:
+                    self.fetch = partial(self.fetch, catalogue=self.catalogue)
             if self.feed:
                 enabled = (
                     self.workers == 1 and budget.auth_rate and not self.request_rate
@@ -596,10 +622,15 @@ class Poller:
                 self.backoff_target = 0.0
                 logger.info("Saved-search startup complete after 30s of healthy catalogue reads")
         five_seconds = bool(self.feed and self.feed.five_seconds)
-        dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
+        dispatch_rate = (len(queries) / target if self.direct else
+                         budget.dispatch_rate(ceiling, now, five_seconds=five_seconds))
         target_at_rate = len(queries) / dispatch_rate if dispatch_rate else 0
         restricted = budget.recovery_remaining() > 0
-        if restricted and not self.was_restricted:
+        if self.direct:
+            # The provider's shared deadline is authoritative. There is no
+            # extra multi-minute application ramp or stretched query timer.
+            self.backoff_target = 0
+        elif restricted and not self.was_restricted:
             # Do not resume a refused request rate immediately after Retry-After.
             self.backoff_target = min(60.0, max(target, self.backoff_target) * 2)
             self.recover_at = now + budget.remaining() + 300
@@ -734,7 +765,7 @@ class Poller:
                 >= self.heartbeat_interval(query_id, base=HEALTH_WRITE_SECONDS)
             ):
                 urgent_health = urgent_health or bool(
-                    error or was_failing or query_id not in self.health_written
+                    error or was_failing or (not self.direct and query_id not in self.health_written)
                 )
                 # A newer result must follow older buffered statuses when
                 # several keyword variants update the same parent search.
@@ -757,12 +788,17 @@ class Poller:
                 else max(target, min(300, 5 * 2 ** min(self.failures[query_id], 6)))
             )
             # No catch-up bursts after a slow response or a cooldown.
-            self.next_due[query_id] = max(
-                started + delay, now + (delay if error else 0.1)
-            )
+            if self.direct:
+                # Each timer belongs to one keyword, even for identical URLs.
+                # A slow response must complete before another can be sent.
+                self.next_due[query_id] = started + target
+            else:
+                self.next_due[query_id] = max(
+                    started + delay, now + (delay if error else 0.1)
+                )
 
-        # Routine writes share one short transaction per second. Errors, first
-        # results and recovery bypass that wait. No connection or write lock is
+        # Routine writes share one short transaction per second. Errors and
+        # recovery bypass that wait. No connection or write lock is
         # held during network requests or listing processing.
         if (self.pending_health or self.deadline_pending) and now >= self.health_retry_at and (
             urgent_health or now - self.last_health_write >= HEALTH_FLUSH_SECONDS
@@ -821,7 +857,8 @@ class Poller:
             # Queue or storage waits can outlast a dispatch slot. Pace from
             # this actual start and recheck for refusals received mid-tick.
             now = time.monotonic()
-            dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
+            if not self.direct:
+                dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
         # Bring only the next confirmation forward by at most 250ms. Repay
         # the time on the following start. No overlap, catch-up or extra
         # capacity during provider recovery or an owner-configured rate.
@@ -848,7 +885,18 @@ class Poller:
             # Fast mode can use the extra capacity only while healthy. Keep the
             # original concurrency throughout backoff recovery; the shared
             # request ceiling and Retry-After still apply to every worker.
-            if budget.auth_rate:
+            if self.direct:
+                # One probe at startup and at the end of every provider hold.
+                # Old in-flight successes cannot release the next round.
+                worker_limit = 1 if budget.last_valid_start < budget.until else self.workers
+                if not eligible:
+                    self.next_check = min((self.next_due[q] for q in queries
+                                           if q not in self.pending), default=now + .005)
+                elif len(self.pending) >= worker_limit:
+                    self.next_check = now + .003
+                else:
+                    self.next_check = 0
+            elif budget.auth_rate:
                 # Keep one guest session in flight at initial recovery speed,
                 # even when the first result takes more than one dispatch slot.
                 worker_limit = min(self.workers, RECOVERY_WORKERS, budget.auth_rate)
@@ -894,7 +942,7 @@ class Poller:
                         slots = 0
                     elif early:
                         self.feed.stats["early"] += 1
-            if slots and eligible and budget.auth_rate:
+            if slots and eligible and budget.auth_rate and not self.individual:
                 self._select_recheck(eligible, now)
             for _, _, query_id in eligible[:slots]:
                 fetch = self.fetch
@@ -903,12 +951,15 @@ class Poller:
                 if self.base_fetch is fetch_query and not self.shadow:
                     # Only simultaneous, already-due checks for the exact same
                     # market and URL may share a single outbound catalogue page.
-                    if self.workers == 1 and budget.auth_rate and url.startswith("https://"):
+                    if (not self.individual and self.workers == 1 and budget.auth_rate
+                            and url.startswith("https://")):
                         group.extend(q for _, _, q in eligible[1:] if queries[q][1] == url)
                     # Each recipient has an independent committed frontier, so
                     # the worker cannot omit items using just the first one.
                     state = self.processing_states.get(query_id) if len(group) == 1 else None
                     fetch = partial(fetch, frontier=dict(state) if state else None)
+                if self.direct and budget.remaining():
+                    break
                 wall_start = time.time()
                 future = self.executor.submit(fetch, queries[query_id], count)
                 future.search_url = url
@@ -922,9 +973,36 @@ class Poller:
                     self.pending[q] = (future, now, wall_start, actual_interval)
                 self.rotation_slots = min(3, self.rotation_slots + 1)
                 # One global slot, with no burst credits after idle time or errors.
+                if self.direct:
+                    self.individual_starts += 1
+                    if budget.until > 0 and self.last_resume != budget.until:
+                        self.last_resume = budget.until
+                        logger.info("Individual checks restarting %.3fs after hold", now - budget.until)
+                    # Leave a little room for scheduler jitter when behind.
+                    # Each key still has a hard five-second minimum interval.
+                    # Never bank missed slots, including on resume.
+                    slot = 1 / dispatch_rate
+                    if actual_interval is not None and len(eligible) > 1:
+                        slot *= .9
+                    due = self.next_dispatch
+                    self.next_dispatch = (due if 0 <= now - due < slot / 2 else now) + slot
+                    break
                 if dispatch_rate:
                     self.next_dispatch = (self.next_dispatch if early else now) + 1 / dispatch_rate
                     break
+        if self.direct and now - self.last_exact_report >= 5:
+            logger.info(
+                "Individual search results: active=%s starts=%s last_5s_started=%s "
+                "last_5s_successful=%s last_5s_parents=%s inflight=%s hold=%.2fs",
+                len(queries), self.individual_starts,
+                sum(now - start <= 5 for start in self.previous_start.values()),
+                sum(now - read[0] <= 5 for read in self.recent_reads.values()),
+                len({queries[k][0] for k, read in self.recent_reads.items()
+                     if k in queries and now - read[0] <= 5}),
+                len(self.pending), budget.remaining(),
+            )
+            self.last_exact_report = now
+            self.individual_starts = 0
         if now - self.last_report >= 30:
             if self.feed and self.feed.url:
                 self.feed.report(len(queries), now)
@@ -1049,7 +1127,18 @@ class Poller:
                 if stop_when_paused and self.search_alerts_paused:
                     logger.info("Saved-search worker stopped because alerts are paused")
                     return
-                time.sleep(0.25 if self.search_alerts_paused else 0.025)
+                if self.direct:
+                    now = time.monotonic()
+                    hold = budget.remaining()
+                    if hold and not self.pending:
+                        sleep = min(.5, hold)
+                    else:
+                        sleep = min(.025, max(.0005, max(self.next_dispatch, self.next_check) - now))
+                        if hold:
+                            sleep = min(.025, hold)
+                    time.sleep(sleep)
+                else:
+                    time.sleep(0.25 if self.search_alerts_paused else 0.025)
         finally:
             if self.shadow:
                 self.shadow.close()
