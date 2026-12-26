@@ -69,7 +69,7 @@ class FixedCatalogueTests(unittest.TestCase):
         self.assertEqual(self.options[0]["limits"].max_connections, 8)
         self.assertEqual(len(self.clients), 1)
 
-    def test_two_catalogues_keep_exactly_two_separate_clients_and_close_them(self):
+    def test_two_or_five_catalogues_keep_one_separate_client_each_and_close_them(self):
         real_client = httpx.Client
         def factory(**kwargs):
             self.options.append(dict(kwargs))
@@ -78,17 +78,22 @@ class FixedCatalogueTests(unittest.TestCase):
             self.clients.append(client)
             self.addCleanup(client.close)
             return client
-        with patch.object(fixed.httpx, "Client", side_effect=factory):
-            routes = [GuestCatalogue(fixed_proxy=f"http://route{i}.invalid:1234") for i in range(2)]
-            a, b = [route.requester() for route in routes]
-            self.assertIs(a, routes[0].requester())
-            self.assertIs(b, routes[1].requester())
-            a.session.cookies.set("local", "only-a")
-            self.assertNotIn("local", b.session.cookies)
-            self.assertEqual(len(self.clients), 2)
-            for route in routes:
-                route.close()
-            self.assertTrue(all(c.is_closed for c in self.clients))
+        for count in (2, 5):
+            with self.subTest(count=count), patch.object(fixed.httpx, "Client", side_effect=factory):
+                before = len(self.clients)
+                routes = [GuestCatalogue(fixed_proxy=f"http://route{i}.invalid:1234") for i in range(count)]
+                requesters = [route.requester() for route in routes]
+                for route, requester in zip(routes, requesters):
+                    self.assertIs(requester, route.requester())
+                self.assertEqual(len({id(requester.session) for requester in requesters}), count)
+                requesters[0].session.cookies.set("local", "only-first-route")
+                for requester in requesters[1:]:
+                    self.assertNotIn("local", requester.session.cookies)
+                self.assertEqual(len(self.clients) - before, count)
+                for route in routes:
+                    route.close()
+                self.assertTrue(all(c.is_closed for c in self.clients))
+        self.assertEqual(self.requests, [])
 
     def test_guest_anonymous_id_forwarded_and_missing_token_stops_before_catalogue(self):
         requester = self.requester()

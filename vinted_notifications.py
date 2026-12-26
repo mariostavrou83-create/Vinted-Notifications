@@ -173,6 +173,11 @@ def monitor_search_workers(items_queue, new_items_queue, rss_queue, stop_events)
     global scrape_process, item_extractor_process, dispatcher_process
     extractor_stop, dispatcher_stop = stop_events
 
+    if os.environ.get("MSJ_SEARCH_COHORT_BLOCKED") == "1":
+        # Startup selected a committed cohort whose private route configuration
+        # is unavailable. Other account and delivery workers still run.
+        return
+
     if state("search").paused:
         # Let producers finish before their consumers exit. Terminating a
         # worker while it owns a multiprocessing queue can break the next run.
@@ -441,6 +446,16 @@ if __name__ == "__main__":
                 logger.info("Original saved-search selection: %s", selection)
         except Exception as exc:
             logger.warning("Original saved-search selection rolled back: %s", type(exc).__name__)
+
+    # Only this parent startup can change the live saved-search cohort. A stale
+    # plan retains the original two clients; a committed plan restores five.
+    from search_cohort_activation import startup as select_search_cohort, emit_startup_preview
+
+    emit_startup_preview()
+    cohort = select_search_cohort()
+    if cohort["state"] != "not_requested":
+        logger.info("Saved-search cohort startup: state=%s searches=%s routes=%s reason_code=%s",
+                    cohort["state"], cohort.get("searches"), cohort.get("routes"),cohort.get("reason_code","none"))
 
     # Plugin checker
     plugin_checker()

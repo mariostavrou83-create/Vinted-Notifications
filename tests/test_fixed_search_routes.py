@@ -19,9 +19,10 @@ import search_settings
 from test_search_controls import DatabaseFixture
 
 
-def configuration():
+def configuration(count=2, *, expanded=False):
     return [{"name": f"route-{i + 1}", "proxy": f"http://private-user:private-password@proxy-{i + 1}.invalid:8080",
-             "searches": list(range(i * 20 + 1, i * 20 + 21))} for i in range(2)]
+             "searches": [(-q if expanded else q) for q in range(i * 20 + 1, i * 20 + 21)]}
+            for i in range(count)]
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -32,6 +33,16 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(parsed[0].searches[0], -100)
         self.assertNotIn("private-password", repr(parsed))
         self.assertEqual(routes.parse_routes(None), ())
+
+    def test_only_reviewed_two_or_five_route_geometries_are_permitted(self):
+        for count in (2, 5):
+            with self.subTest(count=count):
+                parsed = routes.parse_routes(json.dumps(configuration(count, expanded=True)))
+                self.assertEqual(len(parsed), count)
+                self.assertEqual(len({q for route in parsed for q in route.searches}), count * 20)
+        for count in (0, 1, 3, 4, 6, 7):
+            with self.subTest(count=count), self.assertRaises(routes.RouteConfigurationError):
+                routes.parse_routes(json.dumps(configuration(count)))
 
     def test_invalid_configuration_never_exposes_input_or_silently_falls_back(self):
         for change in (lambda v: v.pop(),
@@ -72,13 +83,25 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(manager.select([(0, 0, 1), (0, 0, 21)], {}, 101.25), [(0, 0, 21)])
 
 
-class FixedSchedulerTests(DatabaseFixture, unittest.TestCase):
+class FixedSchedulerFixture(DatabaseFixture):
+    route_count = 2
+    expanded = False
+    tick_step = .025
+
     def setUp(self):
         super().setUp()
-        raw = json.dumps(configuration())
+        raw = json.dumps(configuration(self.route_count, expanded=self.expanded))
         self.enterContext(patch.dict(os.environ, MSJ_INDIVIDUAL_SEARCHES="1", MSJ_SEARCH_PROXY_ROUTES=raw))
         with closing(search_settings.connection()) as conn, conn:
-            conn.execute("DELETE FROM queries WHERE id>40")
+            count = self.route_count * 20
+            conn.execute("DELETE FROM queries WHERE id>?", (count,))
+            conn.executemany("INSERT INTO queries(id,query,last_item,query_name) VALUES(?,?,100,?)",
+                             [(q, f"https://www.vinted.co.uk/catalog?search_text=test{q}", f"Search {q}")
+                              for q in range(45, count + 1)])
+            if self.expanded:
+                for q in range(1, count + 1):
+                    url = f"https://www.vinted.co.uk/catalog?search_text=test{q}"
+                    polling.vinted_keywords.save(conn, q, url, [f"test{q}"])
         resource_controls.save_rate("0", interval=1)
         self.now = 100.0
         self.starts = []
@@ -96,14 +119,15 @@ class FixedSchedulerTests(DatabaseFixture, unittest.TestCase):
         self.addCleanup(self.manager.close)
 
     def submit(self, run, index, fetch, query, count):
+        query_id = -query[4] if len(query) > 4 else query[0]
         self.assertEqual(self.budget.remaining(), 0)
-        self.assertNotIn(query[0], self.inflight)
+        self.assertNotIn(query_id, self.inflight)
         self.assertFalse(any(self.manager.assignments[q] == index for q in self.inflight))
         self.assertIs(fetch.keywords["catalogue"], self.manager.catalogues[index])
-        self.starts.append((self.now, query[0], index))
+        self.starts.append((self.now, query_id, index))
         future = Future()
         future.set_running_or_notify_cancel()
-        self.inflight[query[0]] = (self.now, future)
+        self.inflight[query_id] = (self.now, future)
         return future
 
     def tick(self, now):
@@ -118,7 +142,10 @@ class FixedSchedulerTests(DatabaseFixture, unittest.TestCase):
     def advance(self, seconds):
         end = self.now + seconds
         while self.now < end:
-            self.tick(min(end, self.now + .025))
+            self.tick(min(end, self.now + self.tick_step))
+
+
+class FixedSchedulerTests(FixedSchedulerFixture, unittest.TestCase):
 
     def test_all_forty_recheck_each_ten_seconds_on_fixed_disjoint_clients(self):
         self.tick(self.now)
@@ -294,12 +321,142 @@ class FixedSchedulerTests(DatabaseFixture, unittest.TestCase):
         self.assertAlmostEqual(restarted.remaining(), 149)
 
 
+class FiveFixedSchedulerTests(FixedSchedulerFixture, unittest.TestCase):
+    route_count = 5
+    expanded = True
+    tick_step = .005
+
+    def test_hundred_expanded_searches_keep_twenty_per_route_and_ten_second_floor(self):
+        self.tick(self.now)
+        self.advance(36)
+        by_query, by_route = defaultdict(list), defaultdict(list)
+        for at, key, index in self.starts:
+            self.assertEqual(index, (abs(key) - 1) // 20)
+            by_query[key].append(at)
+            by_route[index].append(at)
+        self.assertEqual(set(by_query), set(range(-100, 0)))
+        self.assertEqual(set(self.worker.recent_reads), set(range(-100, 0)))
+        self.assertEqual(self.worker.workers, 5)
+        self.assertEqual(self.worker.coalesced, 0)
+        self.assertEqual(len(self.manager.executors), 5)
+        for stamps in by_query.values():
+            self.assertGreaterEqual(len(stamps), 3)
+            self.assertTrue(all(10 <= b - a <= 10.6 for a, b in zip(stamps, stamps[1:])))
+        for stamps in by_route.values():
+            self.assertTrue(all(b - a >= .5 - 1e-8 for a, b in zip(stamps, stamps[1:])))
+        self.assertTrue(all(b[0] - a[0] >= .1 - 1e-8 for a, b in zip(self.starts, self.starts[1:])))
+        self.assertEqual(resource_controls.summary()["cycle"], 10)
+
+    def test_five_slow_clients_can_run_once_each_without_global_two_worker_bottleneck(self):
+        self.budget.server_success(self.now)
+        self.latencies = dict.fromkeys(range(-100, 0), .49)
+        self.tick(self.now)
+        self.advance(.45)
+        self.assertEqual(len(self.worker.pending), 5)
+        self.assertEqual({index for _, _, index in self.starts}, set(range(5)))
+        self.advance(2)
+        self.assertLessEqual(len(self.worker.pending), 5)
+        for index in range(5):
+            stamps = [at for at, _, route in self.starts if route == index]
+            self.assertTrue(all(b - a >= .5 - 1e-8 for a, b in zip(stamps, stamps[1:])))
+
+    def test_one_proxy_hold_never_moves_its_twenty_searches_to_other_clients(self):
+        self.manager._hold(2, 137)
+        self.tick(self.now)
+        self.advance(24)
+        self.assertEqual(self.budget.remaining(), 0)
+        self.assertNotIn(2, {index for _, _, index in self.starts})
+        seen = {key for _, key, _ in self.starts}
+        self.assertEqual(seen, set(range(-100, 0)) - set(range(-60, -40)))
+        for index in (0, 1, 3, 4):
+            stamps = [at for at, _, route in self.starts if route == index]
+            self.assertTrue(all(b - a >= .5 - 1e-8 for a, b in zip(stamps, stamps[1:])))
+        snapshot = self.manager.hold_snapshot()
+        polling._write_health([], route_snapshot=snapshot)
+        restarted = routes.SearchProxyRoutes(
+            routes.parse_routes(json.dumps(configuration(5, expanded=True))), catalogue_factory=Mock())
+        restarted.validate_active(dict.fromkeys(range(-100, 0)))
+        self.assertAlmostEqual(restarted.until[2] - self.now, 113)
+        self.assertTrue(all(restarted.until[i] <= self.now for i in (0, 1, 3, 4)))
+
+    def test_provider_retry_after_still_stops_all_five_routes_and_halves_total_rate(self):
+        self.tick(self.now)
+        self.advance(3)
+        self.budget.pause(83, rate_limited=True)
+        deadline, before = self.now + 83, len(self.starts)
+        self.tick(deadline - .001)
+        self.assertEqual(len(self.starts), before)
+        self.tick(deadline)
+        self.advance(24)
+        resumed = self.starts[before:]
+        self.assertEqual({key for _, key, _ in resumed[:100]}, set(range(-100, 0)))
+        self.assertTrue(all(b[0] - a[0] >= .2 - 1e-8 for a, b in zip(resumed, resumed[1:])))
+        self.assertEqual(self.budget.rate_percent, 50)
+
+    def test_old_two_route_hold_map_is_not_silently_discarded_during_expansion(self):
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("INSERT INTO parameters(key,value) VALUES(?,?)",
+                         (routes.HOLD_KEY, json.dumps({"route-1": 1700000400, "route-2": 1700000500})))
+        with self.assertRaises(routes.RouteConfigurationError):
+            self.tick(self.now)
+        self.assertEqual(self.starts, [])
+        self.assertFalse(self.manager.holds_loaded)
+
+    def test_new_geometry_obeys_existing_capacity_recovery_instead_of_jumping_to_ten(self):
+        self.budget.auth_rate = 4
+        self.tick(self.now)
+        self.advance(8)
+        self.assertEqual(self.budget.auth_rate, 4)
+        self.assertTrue(all(b[0] - a[0] >= .25 - 1e-8 for a, b in zip(self.starts, self.starts[1:])))
+        self.assertLessEqual(len(self.starts), 33)
+
+    def test_missing_committed_route_configuration_blocks_workers_and_capacity_without_fallback(self):
+        for individual in ("0", "1"):
+            with self.subTest(individual=individual), patch.dict(
+                    os.environ, MSJ_SEARCH_COHORT_BLOCKED="1", MSJ_INDIVIDUAL_SEARCHES=individual,
+                    MSJ_SEARCH_PROXY_ROUTES="invalid-old-private-configuration"), patch.object(
+                    routes, "configured_routes") as configured, patch.object(
+                    routes.SearchProxyRoutes, "from_environment") as factory:
+                with self.assertRaises(routes.RouteConfigurationError) as error:
+                    polling.Poller(Queue())
+                self.assertNotIn("private", str(error.exception))
+                status = resource_controls.summary()
+                self.assertTrue(status["blocked"])
+                self.assertEqual((status["active"], status["checks"]), (100, 100))
+                self.assertEqual(status["effective_rate_ceiling"], 0)
+                self.assertIsNone(status["measured_cycle"])
+                self.assertEqual(status["options"], [])
+                configured.assert_not_called()
+                factory.assert_not_called()
+        self.assertEqual(self.starts, [])
+
+
 class DurableAssignmentTests(DatabaseFixture, unittest.TestCase):
-    def auto_routes(self):
-        value = configuration()
+    def auto_routes(self, count=2):
+        value = configuration(count)
         for route in value:
             route["searches"] = "assign-once"
         return routes.parse_routes(json.dumps(value))
+
+    def test_five_route_first_assignment_requires_one_hundred_and_persists_negative_ids(self):
+        manager = routes.SearchProxyRoutes(self.auto_routes(5), catalogue_factory=Mock())
+        for count in (40, 99, 140):
+            with self.subTest(count=count), self.assertRaises(routes.RouteConfigurationError):
+                manager.validate_active(dict.fromkeys(range(-count, 0)))
+        manager.validate_active(dict.fromkeys(range(-100, 0)))
+        self.assertEqual([len(route.searches) for route in manager.routes], [20] * 5)
+        expected = dict(manager.assignments)
+        restarted = routes.SearchProxyRoutes(self.auto_routes(5), catalogue_factory=Mock())
+        restarted.validate_active(dict.fromkeys(range(-50, 0)))
+        self.assertEqual(restarted.assignments, expected)
+
+    def test_two_route_saved_assignment_requires_explicit_review_before_five_routes(self):
+        routes.resolve_routes(self.auto_routes(), dict.fromkeys(range(1, 41)), persist=True)
+        with self.assertRaises(routes.RouteConfigurationError):
+            routes.resolve_routes(self.auto_routes(5), dict.fromkeys(range(-100, 0)), persist=True)
+        original = routes.resolve_routes(self.auto_routes(), dict.fromkeys(range(1, 41)))
+        self.assertEqual([route.searches for route in original],
+                         [tuple(range(1, 21)), tuple(range(21, 41))])
 
     def test_first_assignment_is_sorted_persisted_and_not_rebalanced_after_restart(self):
         active = list(range(1, 40)) + [-101]

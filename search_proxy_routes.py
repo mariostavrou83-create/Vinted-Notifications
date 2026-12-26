@@ -1,4 +1,4 @@
-"""Two immutable anonymous routes; unavailable slots are never reassigned."""
+"""Bounded immutable anonymous routes; unavailable slots are never reassigned."""
 
 import json
 import math
@@ -18,7 +18,7 @@ from requests.exceptions import ConnectionError, HTTPError, Timeout
 import db
 
 ENVIRONMENT_KEY = "MSJ_SEARCH_PROXY_ROUTES"
-ROUTE_COUNT = 2
+SUPPORTED_ROUTE_COUNTS = (2, 5)
 SEARCHES_PER_ROUTE = 20
 REQUESTS_PER_ROUTE = 2.0
 MINIMUM_INTERVAL = 10.0
@@ -48,8 +48,8 @@ def parse_routes(raw):
         values = json.loads(raw)
     except (ValueError, TypeError):
         raise RouteConfigurationError("Fixed search routes must be valid JSON") from None
-    if not isinstance(values, list) or len(values) != ROUTE_COUNT:
-        raise RouteConfigurationError("Configure exactly two fixed search routes")
+    if not isinstance(values, list) or len(values) not in SUPPORTED_ROUTE_COUNTS:
+        raise RouteConfigurationError("Configure exactly two or five fixed search routes")
     routes, names, endpoints, assigned = [], set(), set(), set()
     automatic = all(isinstance(v, dict) and v.get("searches") == "assign-once" for v in values)
     for value in values:
@@ -69,7 +69,7 @@ def parse_routes(raw):
         except ValueError:
             valid = False
         if not valid or identity in endpoints:
-            raise RouteConfigurationError("Use two distinct fixed HTTP proxy endpoints with ports")
+            raise RouteConfigurationError("Use distinct fixed HTTP proxy endpoints with ports")
         if automatic:
             searches = []
         elif (not isinstance(searches, list) or len(searches) != SEARCHES_PER_ROUTE
@@ -104,9 +104,10 @@ def resolve_routes(routes, queries, *, persist=False):
             except (ValueError, TypeError):
                 raise RouteConfigurationError("Saved fixed route assignment is invalid; explicit review is required") from None
         else:
-            if (len(queries) != ROUTE_COUNT * SEARCHES_PER_ROUTE
+            if (len(queries) != len(routes) * SEARCHES_PER_ROUTE
                     or any(type(q) is not int or q == 0 for q in queries)):
-                raise RouteConfigurationError("Initial fixed route assignment requires exactly forty active expanded searches")
+                raise RouteConfigurationError(
+                    "Initial fixed route assignment requires exactly twenty active expanded searches per route")
             identifiers = sorted(queries)
             saved = {route.name: identifiers[i * SEARCHES_PER_ROUTE:(i + 1) * SEARCHES_PER_ROUTE]
                      for i, route in enumerate(routes)}
@@ -119,7 +120,7 @@ def resolve_routes(routes, queries, *, persist=False):
 
 
 class SearchProxyRoutes:
-    """One persistent HTTP worker per route, alternating slots without credits."""
+    """One persistent HTTP worker per route, round-robin slots without credits."""
 
     def __init__(self, routes, *, catalogue_factory=None, executor_factory=ThreadPoolExecutor):
         if catalogue_factory is None:

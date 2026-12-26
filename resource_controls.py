@@ -110,6 +110,17 @@ def summary():
     checks = len(queries)
     rate = request_rate()
     target = max(1, float(db.get_parameter("query_refresh_delay") or 15))
+    if os.environ.get("MSJ_SEARCH_COHORT_BLOCKED") == "1":
+        # A committed cohort must never be estimated against stale/fallback
+        # routes, nor display old measurements as current operating capacity.
+        return {
+            "active": active, "checks": checks, "rate": rate,
+            "blocked": True, "effective_rate_ceiling": 0,
+            "cycle": target, "target": target, "measured_checks": 0,
+            "measured_cycle": None, "measured_max": None,
+            "measured_p95": None, "over_five_seconds": 0,
+            "mode": "Blocked", "options": [],
+        }
     individual = os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1"
     route_counts = None
     if individual:
@@ -163,6 +174,7 @@ def summary():
         "active": active,
         "checks": checks,
         "rate": rate,
+        "blocked": False,
         "effective_rate_ceiling": effective_rate,
         "cycle": cycle,
         "target": target,

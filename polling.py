@@ -475,6 +475,9 @@ def _resume_order(queries, *, by_success=False):
 
 class Poller:
     def __init__(self, queue, workers=DEFAULT_WORKERS, fetch=fetch_query):
+        if os.environ.get("MSJ_SEARCH_COHORT_BLOCKED") == "1":
+            from search_proxy_routes import RouteConfigurationError
+            raise RouteConfigurationError("Saved searches are waiting for their committed fixed route configuration")
         self.queue = queue
         self.workers = workers
         self.fetch = fetch
@@ -515,9 +518,9 @@ class Poller:
         self.last_resume = None
         self.next_check = 0.0
         if self.individual:
-            self.workers = min(self.workers, INDIVIDUAL_WORKERS)
             from search_proxy_routes import SearchProxyRoutes
             self.routes = SearchProxyRoutes.from_environment()
+            self.workers = min(self.workers, len(self.routes.routes) if self.routes else INDIVIDUAL_WORKERS)
         elif os.environ.get("MSJ_SAVED_SEARCH_FEED") == "1":
             from saved_search_feed import SavedSearchFeed
 
@@ -641,7 +644,9 @@ class Poller:
                         logger.info("Individual saved searches: rules=%s target=%.1fs workers=%s",
                                     len(self.queries), self.target, self.workers)
                         if self.routes:
-                            logger.info("Fixed saved-search routes: routes=2 assignments=20/20 workers_per_route=1 minimum_interval=10s")
+                            logger.info("Fixed saved-search routes: routes=%s assignments=%s workers_per_route=1 minimum_interval=10s",
+                                        len(self.routes.routes),
+                                        "/".join(str(len(route.searches)) for route in self.routes.routes))
                     elif self.base_fetch is fetch_query and not self.individual:
                         # A slow read at a higher dispatch rate must not open
                         # a second guest session and stall the entire queue.
@@ -979,8 +984,8 @@ class Poller:
                 if q not in self.pending and self.next_due[q] <= now
             )
             if self.routes:
-                # Each fixed client owns alternate slots, including empty,
-                # slow or refused slots. Never lend capacity to the other IP.
+                # Each fixed client owns its round-robin slots, including empty,
+                # slow or refused slots. Never lend capacity to another IP.
                 eligible = (self.routes.select(eligible, self.pending, now)
                             if self.direct and dispatch_rate > 0 else [])
                 if dispatch_rate > 0:
@@ -1254,7 +1259,7 @@ class Poller:
                     if hold and not self.pending:
                         sleep = min(.5, hold)
                     else:
-                        # Two bounded clients do not need a sub-millisecond
+                        # Bounded clients do not need a sub-millisecond
                         # busy loop while waiting for their next network slot.
                         sleep = min(.025 if self.pending else .25,
                                     max(.005, max(self.next_dispatch, self.next_check) - now))
