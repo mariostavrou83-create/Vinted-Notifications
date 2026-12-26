@@ -101,7 +101,7 @@ def create_app(test_config=None):
             return None
         if request.endpoint == "static":
             return None
-        if request.endpoint == "search_review_apply":
+        if request.endpoint in {"search_review_apply", "search_draft_import"}:
             request.max_content_length = 600_000
             request.max_form_memory_size = 600_000
         # This single callback uses eBay's cryptographic signature instead of
@@ -458,6 +458,22 @@ def create_app(test_config=None):
         <form method="post"><input type="hidden" name="csrf" value="{{csrf}}">
         <label>Reviewed changes<textarea name="manifest" rows="20" cols="100" required></textarea></label>
         <button>Apply reviewed changes</button></form>''', csrf=session.get("csrf"))
+
+    @app.route("/search-review/drafts", methods=["GET", "POST"])
+    def search_draft_import():
+        import sqlite3
+        from search_draft_import import apply
+
+        if request.method == "POST":
+            raw = request.form.get("manifest", "")
+            try:
+                result = apply(raw)
+            except ValueError as exc:
+                return render_template("msj_search_drafts.html", error=str(exc), manifest=raw), 409
+            except sqlite3.OperationalError:
+                return render_template("msj_search_drafts.html", error="The database is busy. Try saving the same collection again.", manifest=raw), 503
+            return render_template("msj_search_drafts.html", result=result)
+        return render_template("msj_search_drafts.html")
 
     @app.get("/search-review.json")
     def search_review_export():

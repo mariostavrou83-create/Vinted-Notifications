@@ -1,0 +1,19 @@
+{% extends 'msj_base.html' %}
+{% block content %}
+<a class="back-link" href="/">← All searches</a>
+<div class="page-heading compact"><div><h1>Save searches for review</h1>
+<p class="muted">Import 100 ranked searches into a new review folder. Every new search starts paused.</p></div></div>
+{% if result %}
+<section class="form-card"><h2>{{ 'Drafts already saved' if result.replayed else '100 paused searches saved' }}</h2>
+{% if result.replayed %}<p>This collection was already imported as 100 paused searches. Your later edits are preserved.</p>
+{% else %}<p>Your current 40 live searches are unchanged. The review searches will stay paused until you choose to activate them.</p>{% endif %}
+<a class="primary" href="/?folder={{result.folder_id}}">Review {{result.folder_name}} →</a></section>
+{% else %}
+{% if error %}<div class="notice error" role="alert">{{error}}</div>{% endif %}
+<form class="form-card" method="post"><input type="hidden" name="csrf" value="{{csrf}}">
+<label for="manifest">Reviewed search collection</label>
+<textarea id="manifest" name="manifest" rows="20" maxlength="400000" required>{{manifest or ''}}</textarea>
+<small>Paste the prepared JSON collection. Each search has one keyword phrase, filters, a budget and buying notes.</small>
+<p><button class="primary">Save 100 paused searches</button></p></form>
+{% endif %}
+{% endblock %}
