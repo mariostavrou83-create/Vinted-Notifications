@@ -138,12 +138,9 @@ def saved_time(status, key):
 
 
 def active_searches():
-    with db.connection_scope():
-        return [
-            search
-            for row in search_settings.active_queries(include_home=True)
-            if (search := search_settings.get_search(row[0])) is not None
-        ]
+    from home_search_scope import active_searches as home_searches
+
+    return home_searches()
 
 
 def global_filters_allow(item):
@@ -1146,7 +1143,9 @@ class Monitor:
             if searches and item.get("description_complete") and global_filters_allow(item):
                 proposed = match_candidate(item, searches, eligible=eligible)
                 if proposed:
-                    search = search_settings.get_search(proposed["query_id"])
+                    from home_search_scope import get_search
+
+                    search = get_search(proposed["query_id"])
                     match = match_candidate(item, [search]) if search else None
         except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
             eligible.clear()
@@ -1181,7 +1180,9 @@ class Monitor:
         if not styles or not enabled():
             return
         candidate = match_candidate(item, searches, photo_styles=styles)
-        search = search_settings.get_search(candidate["query_id"]) if candidate else None
+        from home_search_scope import get_search
+
+        search = get_search(candidate["query_id"]) if candidate else None
         match = match_candidate(item, [search], photo_styles=styles) if search else None
         if match and _publish(item, search, match, age, role, now=self.clock()):
             self.counts[role]["photo_matches"] += 1

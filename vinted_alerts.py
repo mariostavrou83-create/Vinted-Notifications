@@ -83,7 +83,8 @@ def prepare_listing(row, details=None):
         ):
             return False
         rules = conn.execute(
-            """SELECT COALESCE(p.exclusions,'[]') AS exclusions,
+            """SELECT q.id, COALESCE(d.revision,0) AS revision,
+            COALESCE(p.exclusions,'[]') AS exclusions,
             COALESCE(d.paused,0) AS paused,COALESCE(d.archived,0) AS archived,
             COALESCE(s.vinted_enabled,1) AS vinted_enabled,
             COALESCE(s.ebay_config,'{}') AS platform_config,
@@ -103,6 +104,10 @@ def prepare_listing(row, details=None):
         reason, estimate = "", None
         home_detail = saved_details.get("home_discovery")
         source = "home" if "home_discovery" in saved_details else alert_controls.row_source(current)
+        if source == "home" and isinstance(home_detail, dict) and rules is not None:
+            from home_search_scope import for_home
+
+            rules = for_home(dict(rules), conn=conn)
         source_state = alert_controls.state(source, conn)
         from finder_connections import allows_listing
         from home_routing_store import native_allowed

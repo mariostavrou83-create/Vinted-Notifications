@@ -197,6 +197,10 @@ def purchase_limits(row):
                 return PurchaseLimits(shipping_maximum=shipping_maximum)
             return PurchaseLimits(total_maximum=cap)
     search = get_search(row.get("query_id"))
+    if search and (search.get("paused") or not search.get("vinted_enabled", True)):
+        from home_search_scope import for_purchase
+
+        search = for_purchase(search, row)
     if (
         not search
         or search.get("paused")
