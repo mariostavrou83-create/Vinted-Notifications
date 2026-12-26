@@ -94,6 +94,62 @@ class PreparedLifecycleTests(TestCase):
             self.assertIsNone(server.PREPARED)
             p.close.assert_called_once()
 
+    def test_reuse_keeps_original_deadline_without_another_browser_or_timer(self):
+        p = self.prepared()
+        p.close = Mock()
+        with patch.object(server, "PREPARED", p), patch.object(server, "PreparedBrowser") as create, \
+                patch.object(server.threading, "Timer") as timer, \
+                patch.object(server.time, "monotonic", return_value=114):
+            self.assertEqual(server.prepare_browser(), (200, {"ready": True, "preparation_id": p.marker}))
+            self.assertEqual(p.ready_at, 100)
+            create.assert_not_called()
+            timer.assert_not_called()
+            p.close.assert_not_called()
+        with patch.object(server.time, "monotonic", return_value=130):
+            self.assertEqual(p.run({"cookies": "fresh"}), (503, {"error": "browser_not_started"}))
+        p.pipe.send_bytes.assert_not_called()
+
+    def test_nearly_expired_reuse_replaces_blank_child_before_account_work(self):
+        # Live incident: /prepare returned a 28.95-second-old token; the locked
+        # checks took another 3.95 seconds and /inquiry then received safe 503.
+        for age in (14.001, 28.95):
+            with self.subTest(age=age):
+                old, fresh = self.prepared(), self.prepared()
+                now = [100 + age]
+                fresh.marker = "f" * 32
+                fresh.ready_at = now[0]
+                fresh.pipe.recv_bytes.return_value = b'[200,{"conversation_id":"999"}]'
+                events = []
+                old.close = Mock(side_effect=lambda: events.append("old closed"))
+                fresh.close = Mock()
+                def create():
+                    self.assertIsNone(server.PREPARED)
+                    events.append("fresh launched")
+                    return fresh
+                with patch.object(server, "PREPARED", old), \
+                        patch.object(server, "PreparedBrowser", side_effect=create) as launch, \
+                        patch.object(server.threading, "Timer") as timer, \
+                        patch.object(server.time, "monotonic", side_effect=lambda: now[0]):
+                    code, response = server.prepare_browser()
+                    self.assertEqual((code, response), (200, {"ready": True, "preparation_id": fresh.marker}))
+                    self.assertEqual(events, ["old closed", "fresh launched"])
+                    old.pipe.send_bytes.assert_not_called()
+                    fresh.pipe.send_bytes.assert_not_called()
+                    timer.assert_called_once_with(30, server.expire_prepared, args=(fresh,))
+                    timer.return_value.start.assert_called_once()
+                    self.assertEqual(server.run_prepared(old.marker, {"cookies": "stale"}),
+                                     (503, {"error": "browser_not_started"}))
+                    fresh.pipe.send_bytes.assert_not_called()
+                    now[0] += 3.95
+                    self.assertEqual(server.prepare_browser()[1]["preparation_id"], fresh.marker)
+                    launch.assert_called_once()
+                    timer.assert_called_once()
+                    self.assertEqual(server.run_prepared(fresh.marker, {"cookies": "fresh"}),
+                                     (200, {"conversation_id": "999"}))
+                    self.assertIsNone(server.PREPARED)
+                    fresh.pipe.send_bytes.assert_called_once()
+                    fresh.close.assert_called_once()
+
     def test_late_timer_cannot_dispose_a_new_slot(self):
         old, current = Mock(), Mock()
         with patch.object(server, "PREPARED", current):

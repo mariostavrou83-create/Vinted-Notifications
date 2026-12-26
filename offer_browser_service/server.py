@@ -26,6 +26,7 @@ CONVERSATION_ID = re.compile(r"(?:[0-9]{1,24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4
 COOKIE_NAMES = {"access_token_web", "refresh_token_web", "anon_id", "csrf_token", "datadome"}
 LOCK = threading.Lock()
 PREPARED_TTL = 30
+PREPARED_REUSE_RESERVE = 15
 PREPARED = None
 
 
@@ -463,9 +464,11 @@ class PreparedBrowser:
         finally:
             child_pipe.close()
 
-    def ready(self):
+    def ready(self, *, minimum_remaining=0):
+        age = time.monotonic() - self.ready_at
         return (not self.consumed and self.child is not None and self.child.is_alive()
-                and 0 <= time.monotonic() - self.ready_at < PREPARED_TTL - 1)
+                and 0 <= age < PREPARED_TTL - 1
+                and age + minimum_remaining <= PREPARED_TTL - 1)
 
     def run(self, data):
         if not self.ready():
@@ -516,7 +519,11 @@ def expire_prepared(prepared):
 
 def prepare_browser():
     global PREPARED
-    if PREPARED is not None and PREPARED.ready():
+    # A scan-only offer turn may leave this blank child unused. Do not hand a
+    # later turn its nearly expired token: Home handoff and locked identity/
+    # listing checks still need time before the inquiry can start. Replace the
+    # blank child rather than extending its original timer or child deadline.
+    if PREPARED is not None and PREPARED.ready(minimum_remaining=PREPARED_REUSE_RESERVE):
         return 200, {"ready": True, "preparation_id": PREPARED.marker}
     discard_prepared()
     PREPARED = PreparedBrowser()
