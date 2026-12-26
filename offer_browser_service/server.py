@@ -182,10 +182,19 @@ class NativeInquiry:
         self.sent = False
         self.stopped = False
         self.refresh_started = False
+        self.skipped_resources = {"image": 0, "media": 0, "font": 0}
 
     def route(self, route):
         request = route.request
         if self.stopped or not request_allowed(request, self.job):
+            return route.abort()
+        resource_type = getattr(request, "resource_type", "")
+        if (request.method == "GET" and resource_type in self.skipped_resources
+                and not request.is_navigation_request()):
+            # Native inquiries depend on the site's scripts and API responses,
+            # not rendered photos, audio/video or fonts. Keep documents, CSS,
+            # JS, fetch/XHR and all permitted authentication traffic unchanged.
+            self.skipped_resources[resource_type] += 1
             return route.abort()
         if request.method == "POST" and request.url == INQUIRY_URL:
             if not self.started or self.sent:
@@ -196,6 +205,14 @@ class NativeInquiry:
             # after starting that write cannot be declared safe to repeat.
             self.refresh_started = True
         return route.continue_()
+
+    def log_resource_skips(self):
+        try:
+            print("Native inquiry resource skips: " + " ".join(
+                kind + "=" + str(count) for kind, count in self.skipped_resources.items()
+            ), flush=True)
+        except Exception:
+            pass  # Diagnostic output cannot alter a confirmed/refused outcome.
 
     def terminal_response(self, response):
         if response.url != INQUIRY_URL:
@@ -246,6 +263,7 @@ class NativeInquiry:
 def inquiry_context(browser, data, cookies, proxy, report, *, prepared=False):
     """One fresh context, with the current locked session; never reused."""
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
+    action = None
     try:
         print("Native inquiry stage: browser_started", flush=True)
         context = browser.new_context(locale="en-GB", accept_downloads=False, service_workers="block",
@@ -294,6 +312,9 @@ def inquiry_context(browser, data, cookies, proxy, report, *, prepared=False):
         report(403, {"error": "vinted_refused", "stage": "inquiry_post"})
     except VintedRefused:
         report(403, {"error": "vinted_refused"})
+    finally:
+        if action is not None:
+            action.log_resource_skips()
 
 
 def inquiry(data, report):

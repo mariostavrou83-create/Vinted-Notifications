@@ -169,6 +169,77 @@ class InquiryResponseTests(unittest.TestCase):
 
 
 class NativeBrowserBoundaryTests(unittest.TestCase):
+    def asset_route(self, kind, *, method="GET", navigation=False,
+                    url="https://images1.vinted.net/t/resource", body=None):
+        request = Mock(method=method, resource_type=kind, url=url, post_data=body)
+        request.is_navigation_request.return_value = navigation
+        return Mock(request=request)
+
+    def test_only_non_navigation_get_images_media_and_fonts_are_skipped(self):
+        action = NativeInquiry(JOB)
+        for kind in ("image", "media", "font"):
+            route = self.asset_route(kind)
+            action.route(route)
+            route.abort.assert_called_once()
+            route.continue_.assert_not_called()
+        self.assertEqual(action.skipped_resources, {"image": 1, "media": 1, "font": 1})
+        self.assertFalse(action.started or action.sent or action.refresh_started or action.stopped)
+
+    def test_documents_scripts_styles_fetch_and_navigation_remain_unchanged(self):
+        action = NativeInquiry(JOB)
+        for kind in ("document", "script", "stylesheet", "fetch", "xhr", "other"):
+            route = self.asset_route(kind)
+            action.route(route)
+            route.continue_.assert_called_once()
+            route.abort.assert_not_called()
+        for kind in ("image", "media", "font"):
+            for method, navigation in (("GET", True), ("HEAD", False), ("OPTIONS", False)):
+                route = self.asset_route(kind, method=method, navigation=navigation)
+                action.route(route)
+                route.continue_.assert_called_once()
+                route.abort.assert_not_called()
+        self.assertEqual(sum(action.skipped_resources.values()), 0)
+
+    def test_resource_filter_does_not_change_refresh_or_bound_single_inquiry(self):
+        action = NativeInquiry(JOB)
+        refresh = self.asset_route("fetch", method="POST", url="https://www.vinted.co.uk/web/api/auth/refresh")
+        action.route(refresh)
+        refresh.continue_.assert_called_once()
+        self.assertTrue(action.refresh_started)
+        inquiry = self.asset_route("fetch", method="POST", url=INQUIRY_URL, body=BODY)
+        action.route(inquiry)
+        inquiry.abort.assert_called_once()
+        action.started = True
+        action.route(inquiry)
+        action.route(inquiry)
+        inquiry.continue_.assert_called_once()
+        self.assertEqual(inquiry.abort.call_count, 2)
+
+    def test_resource_filter_preserves_allowlist_and_terminal_refusal(self):
+        action = NativeInquiry(JOB)
+        foreign = self.asset_route("image", url="https://untrusted.test/picture")
+        action.route(foreign)
+        foreign.abort.assert_called_once()
+        self.assertEqual(sum(action.skipped_resources.values()), 0)
+        response = Mock(url=INQUIRY_URL, status=403, request=Mock(method="OPTIONS"))
+        self.assertTrue(action.terminal_response(response))
+        for kind in ("document", "script", "fetch", "image"):
+            route = self.asset_route(kind)
+            action.route(route)
+            route.abort.assert_called_once()
+            route.continue_.assert_not_called()
+        self.assertEqual(sum(action.skipped_resources.values()), 0)
+
+    def test_resource_diagnostics_contain_counts_only_and_cannot_change_outcome(self):
+        action = NativeInquiry(JOB)
+        action.route(self.asset_route("image", url="https://images1.vinted.net/private-sensitive"))
+        with patch("builtins.print") as output:
+            action.log_resource_skips()
+        self.assertEqual(output.call_args.args[0], "Native inquiry resource skips: image=1 media=0 font=0")
+        self.assertNotIn("private-sensitive", str(output.call_args_list))
+        with patch("builtins.print", side_effect=OSError()):
+            action.log_resource_skips()
+
     def test_refused_navigation_stops_without_retry_or_sensitive_logging(self):
         page = Mock()
         response = page.goto.return_value
