@@ -50,6 +50,12 @@ class Card:
         self.id = int(_id(getattr(item, "id", raw.get("id"))) or 0)
         self.brand_id = _id(getattr(item, "brand_id", raw.get("brand_id")))
         self.label = " ".join(_tokens(getattr(item, "brand_title", raw.get("brand_title"))))
+        # Preserve punctuation and ranges. A displayed size is a ranking
+        # hint only, never a substitute for a numeric catalogue attribute.
+        size = getattr(item, "size_title", raw.get("size_title"))
+        self.size_label = (
+            " ".join(size.casefold().split()) if isinstance(size, str) and len(size) <= 100 else ""
+        )
         brand = frozenset(self.label.split())
         title = _tokens(getattr(item, "title", raw.get("title")))
         description = _tokens(raw.get("description"))
@@ -98,7 +104,7 @@ class _Rule:
             return 1
         return 0
 
-    def score(self, card, labels):
+    def score(self, card, labels, size_labels=None):
         """Missing card fields never establish a match. Exact checks decide."""
         if not card.id or not card.price or not self.minimum <= card.price <= self.maximum:
             return 0
@@ -132,6 +138,9 @@ class _Rule:
                     return 0
                 if key == "attribute_ids[catalog]" or score:
                     score += 1
+            elif (key == "attribute_ids[size]" and score and size_labels and card.size_label
+                  and any(size_labels.get(size) == card.size_label for size in allowed)):
+                score += 2
         return score
 
 

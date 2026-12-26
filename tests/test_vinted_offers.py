@@ -1037,6 +1037,79 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
         self.worker.tick()
         self.assertEqual(len(self.client.writes()), 1)
 
+    @patch.dict("os.environ", MSJ_OFFERS_CONTINUE="1")
+    def test_held_inquiries_leave_live_queue_paced_and_never_repeat(self):
+        self.enable(history="three_months")
+        for n in range(3):
+            self.add(item=1001+n, recipient=222+n)
+        def reject(method, path, body):
+            if path == "/messaging/main/inquiries":
+                raise buyer.BuyerError("no", 403, reason="forbidden", stage="inquiry_post")
+        self.client.fail = reject
+        for delay in (offers.SEND_GAP, 2 * offers.SEND_GAP):
+            self.worker.tick()
+            self.assertEqual(offers.state()["mode"], "live")
+            self.assertEqual(offers.state()["next_send"], self.now + delay)
+            self.now += delay - 1
+            self.worker.tick()
+            self.assertFalse(self.client.writes())
+            self.now += 1
+        self.client.fail = None
+        self.worker.tick()
+        self.assertEqual([j["status"] for j in self.jobs()], ["skipped", "skipped", "sent"])
+        self.assertEqual(self.client.recipient_id, "224")
+        self.assertEqual(len(self.client.writes()), 1)
+        self.assertEqual([body["receiver_id"] for _, path, body in self.client.calls
+                          if path == "/messaging/main/inquiries"], ["222", "223", "224"])
+
+    def test_continuation_upgrades_only_recorded_declined_chat(self):
+        self.declined_chat()
+        with patch.dict("os.environ", MSJ_OFFERS_CONTINUE="1"):
+            self.now += 1
+            self.worker.tick()
+            self.assertEqual(offers.state()["mode"], "live")
+            self.assertFalse(self.client.writes())
+            self.now += offers.SEND_GAP
+            self.worker.tick()
+            self.assertEqual([j["status"] for j in self.jobs()], ["sent", "skipped", "sent"])
+            self.assertEqual(self.client.recipient_id, "223")
+            self.assertEqual(len(self.client.writes()), 1)
+
+    def test_continuation_never_releases_account_or_manual_holds(self):
+        self.declined_chat()
+        self.now += 3600
+        with patch.dict("os.environ", MSJ_OFFERS_CONTINUE="1"):
+            with closing(search_settings.connection()) as conn, conn:
+                conn.execute("UPDATE vinted_buyer SET user_id='222'")
+            self.worker.tick()
+            self.assertEqual(offers.state()["mode"], "paused")
+            with closing(search_settings.connection()) as conn, conn:
+                conn.execute("UPDATE vinted_buyer SET user_id='111'")
+                conn.execute("UPDATE vinted_offer_jobs SET status='uncertain' WHERE item_id='1002'")
+            self.worker.tick()
+            self.assertEqual(offers.state()["mode"], "paused")
+            with closing(search_settings.connection()) as conn, conn:
+                conn.execute("UPDATE vinted_offer_jobs SET status='queued' WHERE item_id='1002'")
+            for reason in ("restricted", ""):
+                offers.pause(reason)
+                self.worker.tick()
+                self.assertEqual(offers.state()["mode"], "paused")
+            self.assertFalse(self.client.writes())
+
+    @patch.dict("os.environ", MSJ_OFFERS_CONTINUE="1")
+    def test_inquiry_with_retry_after_or_challenge_does_not_continue(self):
+        self.enable()
+        self.add()
+        def reject(method, path, body):
+            if path == "/messaging/main/inquiries":
+                raise buyer.BuyerError("no", 403, reason="forbidden",
+                                       stage="inquiry_post", retry_after=600)
+        self.client.fail = reject
+        self.worker.tick()
+        self.assertEqual(offers.state()["mode"], "paused")
+        self.assertGreaterEqual(offers.state()["cooldown_until"], self.now + 600)
+        self.assertFalse(self.client.writes())
+
     def test_reviewed_legacy_pause_is_scoped_to_exact_job_and_time(self):
         failed, other = self.declined_chat(legacy=True)
         self.renew_seller(NOW + 100)

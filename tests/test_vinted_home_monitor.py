@@ -2,6 +2,7 @@
 
 import json
 import multiprocessing
+import os
 import signal
 import sqlite3
 import time
@@ -276,6 +277,7 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.fetch.call_count, 2)
         self.assertTrue(all(call.args[0] == "seller" for call in self.fetch.call_args_list))
 
+    @patch.dict(os.environ, MSJ_HOME_FAST="0")
     def test_fast_home_only_accelerates_after_successful_checks(self):
         home.controls.save_target("1")
         self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
@@ -290,6 +292,100 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.status()["target_seconds"], 1)
         self.assertEqual(self.status()["measured_seconds"], 1)
         self.assertTrue(all(call.args[0] == "seller" for call in self.fetch.call_args_list))
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_one_second_refresh_after_first_success_preserves_other_targets(self):
+        home.parse_home.return_value["items"] = []
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        for target, delay in (("0", 60), ("3", 8), ("1", 1)):
+            home.controls.save_target(target)
+            self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+            self.worker.tick()
+            self.assertEqual(self.worker.next_home["seller"], self.now + delay)
+        self.fetch.reset_mock()
+        self.now += 0.99
+        self.worker.tick()
+        self.fetch.assert_not_called()
+        self.now = 1001
+        self.worker.tick()
+        self.fetch.assert_called_once_with("seller", home.buyer.BASE + "/")
+        self.assertEqual(self.worker.measured_seconds["seller"], 1)
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_one_second_mode_preserves_restart_wait_and_gradual_rate_recovery(self):
+        home.controls.save_target("1")
+        home.parse_home.return_value["items"] = []
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.tick()
+        self.now += 1
+        self.fetch.side_effect = home.buyer.BuyerError(
+            "Cooldown", 429, reason="rate_limited", retry_after=125
+        )
+        self.worker.tick()
+        self.assertEqual(self.status()["retry_at"], 1126)
+        self.now = 1125
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.fetch.reset_mock()
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        self.worker.tick()
+        self.fetch.assert_not_called()
+        for self.now in range(1126, 1726, 8):
+            self.worker.tick()
+            self.assertEqual(self.worker.scheduled_seconds, 8)
+        for self.now in (1726, 1730):
+            self.worker.tick()
+            self.assertEqual(self.worker.scheduled_seconds, 4)
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_repeat_backlog_keeps_home_due_and_new_garment_gets_exact_check(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        calls = []
+
+        def fetch(role, url):
+            calls.append((self.now, url))
+            return "page", self.now
+
+        def details(body, identity, observed, **kwargs):
+            if identity != self.item["id"]:
+                return {"reason": "unavailable"}
+            return {"item": self.item, "age": dict(self.age, checked_at=observed)}
+
+        self.fetch.side_effect = fetch
+        home.parse_listing.side_effect = details
+        old = [dict(self.item, id=str(i), url=f"{home.buyer.BASE}/items/{i}-jacket")
+               for i in range(700, 724)]
+        other = dict(self.item, id="999", category_ids=[], title="Trainers",
+                     url=f"{home.buyer.BASE}/items/999-trainers")
+        fresh = dict(self.item, category_ids=[], title="", url=f"{home.buyer.BASE}/items/500-top")
+        for tick in range(80):
+            self.now = 1000 + tick / 4
+            home.parse_home.return_value["items"] = old + ([other, fresh] if self.now >= 1011 else [])
+            self.worker.tick()
+        refreshes = [t for t, url in calls if url == home.buyer.BASE + "/"]
+        self.assertEqual(refreshes, [t for t in range(1000, 1020) if t != 1012])
+        self.assertEqual([t for t, url in calls if url == fresh["url"]], [1012])
+        self.assertEqual(len(calls), 20 + home.MAX_DETAILS)
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+        self.assertTrue(any(item["id"] == "999" for item in self.worker.pending["seller"]))
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_garment_words_do_not_prove_category_or_bypass_a_detail_wait(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        other = dict(self.item, category_ids=["5"], title="Vintage jacket")
+        home.parse_home.return_value["items"] = [dict(other, category_ids=[])]
+        home.parse_listing.side_effect = None
+        home.parse_listing.return_value = {"item": other, "age": self.age}
+        self.worker.detail_retry_at["seller"] = self.now + 2
+        self.worker.tick()
+        self.now += 1
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 1)
+        self.now += 1
+        self.worker.tick()
+        self.assertEqual(self.worker.counts["seller"]["scope_miss"], 1)
+        self.assertFalse(self.rows())
 
     def test_fast_home_runs_listing_checks_and_restarts_into_provider_cooldown(self):
         home.controls.save_target("1")
@@ -1256,6 +1352,7 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.status()["detail_code"], "home_not_authenticated")
         self.assertEqual(self.status()["retry_at"], 1300)
 
+    @patch.dict(os.environ, MSJ_HOME_FAST="0")
     def test_fast_home_keeps_unchecked_cards_across_rotation(self):
         home.controls.save_target("1")
         self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
@@ -1288,6 +1385,7 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.fetch.call_args.args, ("seller", original[-1]["url"]))
         self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
 
+    @patch.dict(os.environ, MSJ_HOME_FAST="0")
     def test_fast_home_retention_is_bounded_and_expires(self):
         home.controls.save_target("1")
         self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
@@ -1314,6 +1412,32 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual({card["id"] for card in pending}, {card["id"] for card in new})
         self.assertTrue(all(card["_home_verify_until"] == 1181 for card in pending))
         self.assertEqual(self.fetch.call_count, 3)
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_one_second_backlog_favours_new_cards_with_original_expiry_and_bound(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.next_detail_at["seller"] = 1200
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        for start in (600, 700):
+            home.parse_home.return_value["items"] = [
+                dict(self.item, id=str(i), url=f"{home.buyer.BASE}/items/{i}-top")
+                for i in range(start, start + 70)
+            ]
+            self.worker.tick()
+            self.now += 1
+        pending = self.worker.pending["seller"]
+        self.assertEqual(len(pending), home.MAX_ITEMS)
+        self.assertEqual([item["id"] for item in list(pending)[:70]],
+                         [str(i) for i in range(769, 699, -1)])
+        self.now = 1180
+        self.worker.tick()
+        self.assertEqual(len(self.worker.pending["seller"]), 70)
+        self.assertEqual({item["_home_verify_until"] for item in self.worker.pending["seller"]}, {1181})
+        self.now = 1181
+        self.worker.tick()
+        self.assertFalse(self.worker.pending["seller"])
+        self.assertFalse(self.rows())
 
     def test_detail_budget_and_deadline_are_bounded(self):
         with patch.object(

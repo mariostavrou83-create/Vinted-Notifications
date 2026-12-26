@@ -6,6 +6,8 @@ No cookie copies, login, renewal, solver tasks or checkout writes originate here
 
 import json
 import math
+import os
+import re
 import signal
 import sqlite3
 import time
@@ -40,6 +42,7 @@ FAST_START_SECONDS = 8
 FAST_STEP_SECONDS = 90
 FAST_STEP_CHECKS = 6
 FAST_STATUS_SECONDS = 5
+PRIORITY_SECONDS = 3
 RATE_RECOVERY_SECONDS = 600
 MAX_RATE_LIMIT_LEVEL = 4
 WORKER_STALL_SECONDS = 180
@@ -202,6 +205,23 @@ def has_listing_title(item):
     return isinstance(title, str) and 0 < len(title.strip()) <= 500
 
 
+def detail_priority(item):
+    """Order detail reads only. The listing must still prove its category."""
+    if womens_clothing(item):
+        return 0
+    # Some UK Home cards have only a size and an item URL. The URL slug
+    # is useful for scheduling but never supplies a title or proves a match.
+    text = (item.get("title") or item.get("url") or "")[:500]
+    size = item.get("size_title") or ""
+    if (over_limit(size, text) or "5" in item.get("category_ids", ())
+            or re.search(r"\b(?:men|mens|boys?|kids?|girls?|baby|bags?|shoes?|trainers?|boots?)\b", text, re.I)):
+        return 3
+    if re.search(r"\b(?:dress|skirt|blouse|cami|top|cardigan|jumper|trousers|jeans|jacket|coat|hoodie|knitwear)\b",
+                 text, re.I):
+        return 1
+    return 2
+
+
 def _publish(item, search, match, age, role, *, now):
     """One atomic global seen/outbox insertion, without search watermark changes."""
     import vinted_alerts
@@ -334,6 +354,8 @@ class Monitor:
         self.last_home_at = dict.fromkeys(self.roles, 0)
         self.measured_seconds = dict.fromkeys(self.roles, None)
         self.target = controls.target_seconds()
+        self.fast_home = os.environ.get("MSJ_HOME_FAST") == "1"
+        self.local_warmup = True
         self.check_target_at = 0
         self.scheduled_seconds = max(self.target, FAST_START_SECONDS)
         self.speedup_at = self.clock() + FAST_STEP_SECONDS
@@ -381,6 +403,7 @@ class Monitor:
                 ):
                     self.rate_limit_level[role] = level
                     self.rate_recovery_at[role] = recovery
+                    self.local_warmup = False
             except (ValueError, TypeError):
                 pass
 
@@ -583,6 +606,7 @@ class Monitor:
             if target != self.target:
                 self.target = target
                 self.reader.close()
+                self.local_warmup = not any(self.rate_limit_level.values())
                 self.scheduled_seconds = max(target, FAST_START_SECONDS)
                 self.speedup_at = now + FAST_STEP_SECONDS
                 self.fast_checks = 0
@@ -670,6 +694,7 @@ class Monitor:
                         else 0
                     )
                     if rate_limited:
+                        self.local_warmup = False
                         level = min(MAX_RATE_LIMIT_LEVEL, self.rate_limit_level[role] + 1)
                         self.rate_limit_level[role] = level
                         minimum = min(300, INTERVAL * 2 ** (level - 1))
@@ -723,9 +748,16 @@ class Monitor:
         home_due = now >= self.next_home[role]
         # After the ordinary detail allowance, alternate between refreshing
         # Home and spending a due refresh slot on its newest unverified card.
-        detail_slot = len(self.detail_reads[role]) < MAX_DETAILS or (
-            home_due and self.can_share_home_slots(role)
-        )
+        share = home_due and self.can_share_home_slots(role)
+        if share and self.fast_home and self.target == 1 and pending:
+            # Keep the ordinary six detail reads per minute. Spend an extra
+            # Home slot only on a newly visible likely garment, never a retry
+            # or a backlog of old recommendations on a repeated page.
+            card = pending[0]
+            share = (str(card["id"]) not in self.recheck_until
+                     and 0 <= now - card["_home_first_seen_at"] < PRIORITY_SECONDS
+                     and detail_priority(card) <= 1)
+        detail_slot = len(self.detail_reads[role]) < MAX_DETAILS or share
         listing_due = (
             pending and detail_slot
             and now >= max(self.next_detail_at[role], self.detail_retry_at[role])
@@ -755,7 +787,15 @@ class Monitor:
         self.last_home_at[role] = now
         if self.target:
             self.fast_checks += 1
-            if self.fast_checks >= FAST_STEP_CHECKS and now >= self.speedup_at:
+            # Only a successful authenticated page can end local warm-up.
+            # A server refusal, including one restored after restart, keeps
+            # its original wait and recovery schedule.
+            if (self.fast_home and self.local_warmup and self.target == 1 and http_status == 200
+                    and not self.rate_limit_level[role] and now >= self.rate_recovery_at[role]
+                    and now >= max(self.retry_at[role], self.detail_retry_at[role])):
+                self.scheduled_seconds = self.target
+                self.local_warmup = False
+            elif self.fast_checks >= FAST_STEP_CHECKS and now >= self.speedup_at:
                 self.scheduled_seconds = max(self.target, self.scheduled_seconds / 2)
                 self.speedup_at = now + FAST_STEP_SECONDS
                 self.fast_checks = 0
@@ -897,13 +937,19 @@ class Monitor:
             # The request budget limits which cards we can check, but refreshing
             # Home must not discard unchecked cards that can still qualify.
             waiting = fresh_ids + rechecks + list(previous_pending.values())
+
+            def priority(item):
+                recheck = str(item["id"]) in self.recheck_until
+                first = item["_home_first_seen_at"]
+                if self.fast_home and self.target == 1:
+                    rank = detail_priority(item)
+                    return (recheck, rank >= 2, received_at - first >= PRIORITY_SECONDS,
+                            rank, -first, -int(item["id"]))
+                return (recheck, not womens_clothing(item), first)
+
             retained = sorted(
                 (item for item in waiting if item["_home_verify_until"] > received_at),
-                key=lambda item: (
-                    str(item["id"]) in self.recheck_until,
-                    not womens_clothing(item),
-                    item["_home_first_seen_at"],
-                ),
+                key=priority,
             )
             self.pending[role] = deque(retained[:MAX_ITEMS])
         else:

@@ -44,7 +44,7 @@ def _card(row, since, now):
         or over_limit(row.get("size"), title)
     ):
         return None
-    card = Card({"id": match[1], "title": title, "brand_title": brand,
+    card = Card({"id": match[1], "title": title, "brand_title": brand, "size_title": row.get("size"),
                  "price": {"amount": price, "currency_code": "GBP"}})
     card.first_seen_at = seen
     return card if card.price and card.words else None

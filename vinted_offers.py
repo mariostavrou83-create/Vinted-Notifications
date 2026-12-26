@@ -903,6 +903,23 @@ def snapshot():
     }
 
 
+def _continue_inquiries():
+    return os.getenv("MSJ_OFFERS_CONTINUE") == "1"
+
+
+def _next_inquiry(conn, account_id, at):
+    # A rejected chat is not a successful offer. Still space out attempts
+    # across restarts and slow down if several different buyers are blocked.
+    count = conn.execute(
+        """SELECT COUNT(*) FROM vinted_offer_jobs WHERE account_id=?
+        AND status='skipped' AND reason='inquiry_review' AND checked_at>MAX(?,
+        COALESCE((SELECT MAX(sent_at) FROM vinted_offer_jobs
+        WHERE account_id=? AND status='sent'),0))""",
+        (account_id, at - 3600, account_id),
+    ).fetchone()[0]
+    return at + min(900, SEND_GAP * 2 ** min(3, max(0, count - 1)))
+
+
 def _hold_declined_inquiry(job, config, now):
     """Quarantine the exact denied chat, even across process restarts."""
     with closing(connection()) as conn, conn:
@@ -917,6 +934,17 @@ def _hold_declined_inquiry(job, config, now):
         ).rowcount
         if held:
             event(conn, "skipped", "inquiry_review", job["id"], now)
+            if _continue_inquiries():
+                # Only this precise pre-offer rejection takes this path.
+                # Account errors, challenges and server waits are separate.
+                next_attempt = _next_inquiry(conn, config["account_id"], now)
+                conn.execute(
+                    """UPDATE vinted_offer_settings SET next_send=MAX(next_send,?)
+                    WHERE id=1 AND account_id=?""", (next_attempt, config["account_id"]),
+                )
+                logger.info("Vinted offers skipped declined inquiry; next eligible in %ds",
+                            next_attempt - now)
+                return
         # Do not replace a concurrent owner pause or an account switch.
         if conn.execute(
             """UPDATE vinted_offer_settings SET mode='paused',pause_reason='restricted',
@@ -977,6 +1005,22 @@ def _unrelated_after_renewal(conn, config, control, now):
     return job_id
 
 
+def _previous_inquiry(conn, config, control):
+    """Recognise a paused chat from the old worker by its atomic audit pair."""
+    if not (_continue_inquiries() and control["job_id"] and control["reason"] == "restricted"):
+        return False
+    return bool(conn.execute(
+        """SELECT 1 FROM vinted_offer_jobs j JOIN vinted_offer_events e ON e.job_id=j.id
+        WHERE j.id=? AND j.account_id=? AND j.status='skipped' AND j.reason='inquiry_review'
+        AND j.lease_until=0 AND j.conversation_id IS NULL AND j.transaction_id IS NULL
+        AND j.sent_at IS NULL AND j.offer_id IS NULL AND j.recipient_id<>j.account_id
+        AND e.action='skipped' AND e.reason='inquiry_review' AND e.happened=? AND e.id=?
+        AND j.checked_at=e.happened AND NOT EXISTS (SELECT 1 FROM vinted_offer_events
+        WHERE job_id=j.id AND action IN ('sending','sent','uncertain','opened_on_vinted','recheck'))""",
+        (control["job_id"], config["account_id"], control["happened"], control["id"] - 1),
+    ).fetchone())
+
+
 def _recover_auth(conn, now):
     """Restore a read pause using evidence newer than that exact pause.
 
@@ -1007,11 +1051,14 @@ def _recover_auth(conn, now):
         and account["session"]
         and str(account["user_id"]) == config["account_id"]
         and account["verified_at"]
-        and control["happened"] < account["verified_at"] <= now
+        and account["verified_at"] <= now
     ):
         return
+    chat_only = active["action"] == "live" and _previous_inquiry(conn, config, control)
+    if not chat_only and account["verified_at"] <= control["happened"]:
+        return
     held = None
-    if reason in ("restricted", "cookie_scope"):
+    if not chat_only and reason in ("restricted", "cookie_scope"):
         reconnect = conn.execute(
             f"SELECT buyer_id,checked FROM {account_table('vinted_buyer_event')} "
             "WHERE channel='connection' AND kind='reconnected'"
@@ -1049,6 +1096,17 @@ def _recover_auth(conn, now):
         ),
     ).rowcount
     if updated:
+        if chat_only:
+            # Normal session verification must still succeed for this seller
+            # before the live worker may claim the next eligible job.
+            next_attempt = _next_inquiry(conn, config["account_id"], control["happened"])
+            conn.execute(
+                """UPDATE vinted_offer_settings SET next_send=MAX(next_send,?),
+                next_scan=0,scan_page=1,scan_latest=0 WHERE id=1""", (next_attempt,),
+            )
+            event(conn, "resumed", "other_favourites", control["job_id"], now)
+            logger.info("Vinted offers resumed for other favourites; declined chat remains skipped")
+            return
         if held:
             if not control["job_id"]:
                 changed = conn.execute(
@@ -1564,8 +1622,8 @@ class OfferWorker:
                 WHERE account_id=? AND status IN ('queued','ready') AND liked_at<?""",
                 (fresh["account_id"], cutoff),
             )
-            # A refusal still pauses all sends. On a later resume, check a
-            # different favourite first so one blocked pair cannot monopolise the queue.
+            # After an account-level refusal, prefer a different favourite
+            # on resume so one blocked pair cannot monopolise the queue.
             failed = None
             if fresh["mode"] == "live":
                 failed = conn.execute(

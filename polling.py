@@ -36,6 +36,7 @@ AUTH_RESTART_WINDOW = 1800
 AUTH_DEADLINE_KEY = "vinted_catalogue_auth_cooldown_until"
 RECOVERY_SAMPLE_SECONDS = 300
 RECHECK_LIMIT_SECONDS = 1080  # Leave two minutes before the 20-minute quiet baseline.
+PAIR_DELAY_LIMIT = 600  # Protect the ordinary rotation when a search falls behind.
 
 
 class CoolingDown(Exception):
@@ -58,6 +59,8 @@ class RequestBudget:
         self.last_valid_start = float("-inf")
         self.auth_rate = 0
         self.auth_healthy_since = None
+        self.startup_reads = 0
+        self.startup_since = None
         self.auth_deadline = 0.0
         self.refusal_delay = 0
 
@@ -104,7 +107,7 @@ class RequestBudget:
                 self.rate_limit_until = max(self.rate_limit_until, deadline)
                 self.raise_rate_at = self.rate_limit_until + RATE_RECOVERY_SECONDS
 
-    def dispatch_rate(self, configured, now):
+    def dispatch_rate(self, configured, now, *, five_seconds=False):
         """Pace the actual starts across all searches, including overdue ones."""
         with self.lock:
             if (
@@ -128,12 +131,33 @@ class RequestBudget:
                     self.auth_rate = min(ceiling, self.auth_rate + 1)
                     self.auth_healthy_since = self.last_valid_start
                 ceiling = min(ceiling, self.auth_rate)
+            if five_seconds and self.auth_rate and configured == PACED_LARGE_QUEUE_LIMIT:
+                # One successful probe after the shared deadline restores
+                # the normal single-session pace. No overdue burst credits.
+                if (now < self.until or self.last_valid_start < self.until
+                        or self.auth_healthy_since is None or now - self.last_valid_start > 5):
+                    return 1
+                return ceiling
             return ceiling * self.rate_percent / 100
 
     def recovery_remaining(self):
         """Only explicit/rate/auth pauses require prolonged capacity recovery."""
         with self.lock:
             return max(0.0, self.restricted_until - time.monotonic())
+
+    def finish_startup(self, now):
+        """Lift only the local one-read startup cap after proven steady service."""
+        with self.lock:
+            if (self.auth_rate != 1 or self.rate_percent != 100 or self.rate_limit_until
+                    or self.startup_reads < 25 or self.startup_since is None
+                    or self.auth_healthy_since is None
+                    or self.startup_since < max(self.until, self.auth_healthy_since)
+                    or self.last_valid_start - self.startup_since < 30
+                    or now - self.last_valid_start > 3):
+                return False
+            self.auth_rate = PACED_LARGE_QUEUE_LIMIT
+            self.auth_healthy_since = self.last_valid_start
+            return True
 
     def pause_server_error(self):
         """Back off briefly for an isolated 5xx with no Retry-After directive.
@@ -166,6 +190,12 @@ class RequestBudget:
                 self.auth_healthy_since is None or started > self.last_valid_start + 60
             ):
                 self.auth_healthy_since = started
+            if self.auth_rate == 1 and started >= self.until and started > self.last_valid_start:
+                if (self.startup_since is None or self.startup_since < self.auth_healthy_since
+                        or started - self.last_valid_start > 3):
+                    self.startup_since = started
+                    self.startup_reads = 0
+                self.startup_reads += 1
             self.last_valid_start = max(self.last_valid_start, started)
             # Earlier in-flight requests are not evidence that the failing
             # service recovered. Each newer 5xx invalidates partial evidence.
@@ -477,12 +507,13 @@ class Poller:
             budget.failed_fetch(started)
             self.deadline_pending = budget.auth_deadline > time.time()
             status = getattr(getattr(exc, "response", None), "status_code", None)
-            self.feed.failed(now, status)
+            self.feed.failed(now, status, transport=isinstance(exc, (Timeout, ConnectionError)))
             logger.warning("Fast saved-search page failed (%s)", status or type(exc).__name__)
             return
         if url and self.feed.url == url:
             try:
-                self.feed.screen(page, self.queries, self.processing_states, now)
+                self.feed.screen(page, self.queries, self.processing_states, now,
+                                 wall_start=getattr(future, "wall_start", None))
             except Exception as exc:  # noqa: BLE001
                 self.feed.failed(now, None)
                 logger.warning("Fast saved-search screening paused (%s)", type(exc).__name__)
@@ -531,6 +562,8 @@ class Poller:
                     and len(self.queries) > DEFAULT_WORKERS and self.base_fetch is fetch_query
                 )
                 self.feed.configure(self.queries if enabled else {})
+                self.feed.five_seconds = (self.feed.sprint and self.feed.blended
+                                          and enabled and self.target == 5)
                 if enabled and not budget.remaining():
                     self.feed.screen_home(self.queries, self.processing_states, now, time.time())
                 if self.feed_pending and self.feed_pending[2] != self.feed.url:
@@ -557,7 +590,13 @@ class Poller:
         ceiling = self.request_rate
         if budget.auth_rate and not ceiling and len(queries) > DEFAULT_WORKERS:
             ceiling = PACED_LARGE_QUEUE_LIMIT
-        dispatch_rate = budget.dispatch_rate(ceiling, now)
+            if (self.feed and self.feed.sprint and self.feed.url and ceiling == 2
+                    and budget.auth_rate == 1 and self.backoff_target <= 2 * target
+                    and budget.finish_startup(now)):
+                self.backoff_target = 0.0
+                logger.info("Saved-search startup complete after 30s of healthy catalogue reads")
+        five_seconds = bool(self.feed and self.feed.five_seconds)
+        dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
         target_at_rate = len(queries) / dispatch_rate if dispatch_rate else 0
         restricted = budget.recovery_remaining() > 0
         if restricted and not self.was_restricted:
@@ -577,7 +616,8 @@ class Poller:
         # During paced recovery, the shared dispatch clock already accounts
         # for queue length. Freezing that estimate into each job's due date
         # would keep searches idle even after a validated rate increase.
-        target = max(target, self.backoff_target)
+        if not five_seconds:
+            target = max(target, self.backoff_target)
         effective_target = max(target, target_at_rate)
         if not budget.auth_rate:
             target = effective_target
@@ -628,6 +668,8 @@ class Poller:
                         self.shadow.close()
                         self.shadow = None
                 if self.process_page(query_id, search_url, items, now):
+                    if variant_id and self.feed and self.feed.sprint:
+                        self.feed.mark_rises(query_id, search_url, items, wall_start)
                     batch = (
                         [
                             item
@@ -779,7 +821,7 @@ class Poller:
             # Queue or storage waits can outlast a dispatch slot. Pace from
             # this actual start and recheck for refusals received mid-tick.
             now = time.monotonic()
-            dispatch_rate = budget.dispatch_rate(ceiling, now)
+            dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
         # Bring only the next confirmation forward by at most 250ms. Repay
         # the time on the following start. No overlap, catch-up or extra
         # capacity during provider recovery or an owner-configured rate.
@@ -826,14 +868,20 @@ class Poller:
                 recovered_reads = (opportunity and budget.auth_healthy_since is not None
                                    and budget.last_valid_start - budget.auth_healthy_since >= 5
                                    and now - budget.last_valid_start <= 5)
-                if (dispatch_rate >= 1 and (not recovering or recovered_reads)
-                        and self.feed.due(now)):
+                defer_pair = self.feed.paired and (
+                    recovering or dispatch_rate != 2
+                    or any(due <= now - PAIR_DELAY_LIMIT for _, due, _ in eligible)
+                )
+                if (dispatch_rate >= 1 and (not recovering or recovered_reads or five_seconds)
+                        and self.feed.due(now) and not defer_pair):
                     # Share the same worker, authenticated session and dispatch
                     # clock. Never send this page to the ordinary item queue.
                     query, size = self.feed.start(now, dispatch_rate, recovering=recovering)
                     if recovering:
                         self.feed.stats["recovery_pages"] += 1
+                    wall_start = time.time()
                     future = self.executor.submit(self.fetch, query, size)
+                    future.wall_start = wall_start
                     self.feed_pending = (future, now, query[1])
                     self.next_dispatch = now + 1 / dispatch_rate
                     slots = 0
@@ -880,6 +928,10 @@ class Poller:
         if now - self.last_report >= 30:
             if self.feed and self.feed.url:
                 self.feed.report(len(queries), now)
+                if five_seconds:
+                    logger.info("Five-second exact coverage: rules=%s/%s",
+                                sum(q in queries and now - at <= 5
+                                    for q, (at, _, _) in self.recent_reads.items()), len(queries))
             if budget.auth_rate:
                 logger.info(
                     "Saved-search coverage since worker start: %s/%s successful within 20m, "

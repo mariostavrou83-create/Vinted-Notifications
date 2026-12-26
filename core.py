@@ -1,3 +1,4 @@
+import os
 from contextlib import closing
 from time import monotonic, time
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
@@ -326,7 +327,8 @@ def _clear_item_queue(items_queue, new_items_queue):
         from alert_controls import state
 
         observed_at = batch[4] if len(batch) > 4 else None
-        if not state("search").allows(observed_at):
+        control = state("search")
+        if not control.allows(observed_at):
             return True
         import frontier_heartbeats
 
@@ -370,13 +372,33 @@ def _clear_item_queue(items_queue, new_items_queue):
             if variant
             else last_query_timestamp is None or search.get("rebaseline", False)
         )
+        checked_at = time()
         listing_floor = (
-            vinted_keywords.cutoff(variant, [item.id for item in data], time())
+            vinted_keywords.cutoff(variant, [item.id for item in data], checked_at)
             if variant
             else search_settings.listing_cutoff(
-                query_id, [item.id for item in data], time()
+                query_id, [item.id for item in data], checked_at
             )
         )
+        # A resumed keyword's first exact result is normally silent. Allow
+        # only individual IDs independently seen rising on the active feed
+        # after resume. Never exempt siblings, new searches or older IDs.
+        recent = set()
+        recent_floor = listing_floor
+        if (variant and not is_first_run and variant["last_check"]
+                and checked_at - variant["last_check"] > 1200
+                and type(observed_at) in (int, float)
+                and os.environ.get("MSJ_SEARCH_SPRINT") == "1"):
+            for item in data:
+                before = getattr(item, "shared_rise_at", None)
+                if (type(before) in (int, float) and before > 0
+                        and max(control.changed_at, checked_at - 30) <= before <= observed_at <= checked_at):
+                    recent.add(str(item.id))
+            if recent:
+                # Empty input keeps both the committed keyword frontier and
+                # the global twenty-minute cutoff without folding in this page.
+                recent_floor = vinted_keywords.cutoff(variant, [], checked_at)
+                logger.info("Resumed keyword: %s live candidates on a baseline page", len(recent))
         if is_first_run:
             logger.info(
                 f"First run for query {query_id}: baselining {len(data)} item(s) "
@@ -399,9 +421,9 @@ def _clear_item_queue(items_queue, new_items_queue):
         allowlist = db.get_allowlist()
         watermark = last_query_timestamp
         for item in reversed(data):
-
+            floor = recent_floor if str(item.id) in recent else listing_floor
             if not is_first_run and (
-                not str(item.id).isdigit() or int(item.id) <= listing_floor
+                not str(item.id).isdigit() or int(item.id) <= floor
             ):
                 # Price changes, bumps and late matches keep their original ID.
                 # Do not mistake first appearance in this query for a new listing.

@@ -112,6 +112,7 @@ class SavedSearchFeed:
         self.rules = {}
         self.parents = 0
         self.labels = {}
+        self.size_labels = {}
         self.hints = {}
         self.history = deque(maxlen=64)
         self.last_page = None
@@ -122,6 +123,13 @@ class SavedSearchFeed:
         self.fifo_left = 0
         self.fast_confirm = os.environ.get("MSJ_FAST_SAVED_ALERTS") == "1"
         self.opportunity = os.environ.get("MSJ_SEARCH_OPPORTUNITY") == "1"
+        self.sprint = self.opportunity and os.environ.get("MSJ_SEARCH_SPRINT") == "1"
+        self.five_seconds = False
+        self.adaptive = False
+        self.paired = False
+        self.rise_floor = 0
+        self.rise_starts = {}
+        self.rises = deque(maxlen=60)
         self.change_times = {}
         self.batch_ids = set()
         self.needs_exact = True
@@ -159,6 +167,7 @@ class SavedSearchFeed:
             self.rotate = deque(scopes)
             self.url = self.rotate[0] if scopes else None
             self.labels.clear()
+            self.size_labels.clear()
             self.peer_history.clear()
             self.last_signal = None
             self.home = None
@@ -179,6 +188,10 @@ class SavedSearchFeed:
 
     def reset(self):
         self.hints.clear()
+        self.adaptive = self.paired = False
+        self.rise_floor = 0
+        self.rise_starts.clear()
+        self.rises.clear()
         self.change_times.clear()
         self.batch_ids.clear()
         self.fifo_left = 0
@@ -190,11 +203,16 @@ class SavedSearchFeed:
         self.exact_left = 0
 
     def due(self, now):
-        return (bool(self.url) and not self.needs_exact and self.exact_left == 0
+        # Budget for the next dispatch and network latency before the
+        # five-second deadline. Do not wait out a predicted quiet window.
+        previous = self.previous.get(self.url)
+        urgent = self.five_seconds and (not previous or now - previous[0] >= 3.25)
+        return (bool(self.url) and not self.needs_exact and (self.exact_left == 0 or urgent)
                 and now >= max(self.next_page, self.retry_at))
 
     def start(self, now, rate, *, recovering=False):
         # Count actual exact starts between shared pages, never timer credits.
+        self.adaptive = False
         if self.blended:
             if self.opportunity and (recovering or self.stalled):
                 # Keep a probe even when the provider returns identical IDs.
@@ -213,10 +231,15 @@ class SavedSearchFeed:
                     # Two scopes alternate with exact checks. A one-scope
                     # installation needs only one shared read in four.
                     self.exact_left = 1 if len(self.scopes) > 1 else 3
+                    self.adaptive = self.sprint and rate == 2 and len(self.scopes) == 2
             elif len(self.scopes) == 1:
                 self.exact_left = 4
             else:
                 self.exact_left = 1 if self.url == next(iter(self.scopes)) else 2
+            if self.five_seconds and rate < 2:
+                # At one read per second two scopes plus two exact reads
+                # fit in four seconds, even during reduced-rate recovery.
+                self.exact_left = 1
             interval = 0.0
         else:
             interval = 1.9 if self.gaps >= 2 and rate >= 2 else SCREEN_SECONDS
@@ -224,10 +247,17 @@ class SavedSearchFeed:
         self.needs_exact = True
         return (0, self.url), PAGE_SIZE
 
-    def failed(self, now, status):
+    def failed(self, now, status, *, transport=False):
         # Stop unsupported queries. Otherwise leave the budget to exact reads
         # for a while. Requester also enforces the shared provider deadline.
-        self.reset()
+        transient = self.five_seconds and (transport or status in (429, 500, 502, 503, 504))
+        if transient:
+            self.hints.clear()
+            self.rises.clear()
+            self.rise_starts.clear()
+            self.paired = False
+        else:
+            self.reset()
         self.stats["errors"] += 1
         unsupported = status in (400, 404, 405, 410, 414, 422)
         if self.blended and status in (400, 414, 422):
@@ -239,15 +269,26 @@ class SavedSearchFeed:
             self.retry_at = float("inf")
             logger.warning("Combined search unavailable, returning to smaller groups")
             return
-        self.retry_at = float("inf") if unsupported else now + 60
+        self.retry_at = float("inf") if unsupported else now + (0 if transient else 60)
 
-    def screen(self, page, queries, states, now):
+    def screen(self, page, queries, states, now, *, wall_start=None):
         ids = {int(item.id) for item in page}
         previous = self.last_page
         if previous is not None:
             self.intervals.append(now - previous)
             if now - previous > HINT_SECONDS:
-                self.reset()
+                if self.five_seconds and now - previous < 1200:
+                    # The catalogue may move while Retry-After is in effect.
+                    # Preserve same-scope IDs to detect the first new batch,
+                    # without carrying stale promotion or restart evidence.
+                    self.hints.clear()
+                    self.rises.clear()
+                    self.rise_starts.clear()
+                    self.change_times.clear()
+                    self.batch_ids.clear()
+                    self.fifo_left = 0
+                else:
+                    self.reset()
         self.last_page = now
         self.stats["pages"] += 1
         self.stats["cards"] += len(ids)
@@ -269,6 +310,21 @@ class SavedSearchFeed:
         # The initial page and the first after a pause establish a baseline.
         source_url = self.url
         prior = self.previous.get(source_url)
+        if self.sprint and self.blended and wall_start is not None:
+            # After a long pause, the first exact page for each keyword
+            # may still be establishing its own baseline. Remember only
+            # IDs that rose beyond every preceding live scope's high mark.
+            # The timestamp belongs to the *prior* read, before the rise.
+            before = self.rise_starts.get(source_url)
+            if (prior and prior[1] and self.rise_floor and before is not None
+                    and len(self.rise_starts) == len(self.scopes)
+                    and 0 < wall_start - before <= HINT_SECONDS):
+                risen = {i for i in fresh if i > self.rise_floor}
+                if risen:
+                    self.rises.append((source_url, before, risen))
+            if ids:
+                self.rise_floor = max(self.rise_floor, max(ids))
+                self.rise_starts[source_url] = wall_start
         self.previous[source_url] = (now, ids)
         self.rotate.rotate(-1)
         self.url = self.rotate[0]
@@ -290,6 +346,33 @@ class SavedSearchFeed:
         self.stats["changed"] += int(bool(fresh))
         self.stats["brand_ids"] += sum(bool(card.brand_id) for card in cards)
         self._match(cards, queries, states, now, group_url=source_url)
+        if self.adaptive and not self.stalled:
+            # Borrow just one normal slot to see the other scope sooner
+            # when there is no verification waiting. Always follow the pair
+            # with an exact read, even if both pages were unchanged.
+            if not self.hints and not self.paired:
+                self.needs_exact = False
+                self.exact_left = 0
+                self.paired = True
+                self.stats["pairs"] += 1
+            elif self.hints:
+                # Several simultaneous hits can use consecutive slots.
+                # prioritise() still enforces verification and FIFO quotas.
+                fresh_ids = {h.item_id for h in self.hints.values()
+                             if h.evidence and now - h.at <= FRESH_SECONDS}
+                if len(fresh_ids) > 1:
+                    self.exact_left = min(3, len(fresh_ids))
+                    self.stats["bursts"] += 1
+
+    def mark_rises(self, query_id, url, items, wall_start):
+        """Attach recent shared observations only to the exact matching scope."""
+        if not self.rises or not items or self.config.get(query_id, (None, None))[1] != url:
+            return
+        for scope, before, ids in reversed(self.rises):
+            if 0 <= wall_start - before <= 30 and query_id in self.scopes[scope]:
+                for item in items:
+                    if str(item.id).isdigit() and int(item.id) in ids:
+                        item.shared_rise_at = before
 
     def screen_home(self, queries, states, now, wall):
         if not self.url or now < self.home_retry_at:
@@ -353,7 +436,7 @@ class SavedSearchFeed:
             for card in cards:
                 if card.id <= state["max_item_id"]:
                     continue
-                score = rule.score(card, self.labels)
+                score = rule.score(card, self.labels, self.size_labels if self.sprint else None)
                 if score and group_url and q in self.scopes[group_url]:
                     score += 3
                 if not score:
@@ -372,12 +455,19 @@ class SavedSearchFeed:
                     self.hints[q] = best
                     self.stats["hints"] += 1
 
-    @staticmethod
-    def current(hint, state, now):
+    def lifetime(self, hint):
+        # A single catalogue update can expose dozens of hits. Keep its
+        # literal matches behind newer evidence between normal FIFO turns.
+        # These timestamps influence scheduling only, never listing age.
+        if self.sprint and hint.evidence and not hint.peer and not hint.home:
+            return 60
+        return HINT_SECONDS
+
+    def current(self, hint, state, now):
         return (
             state and state["primed"] and state["url"] == hint.url
             and state["revision"] == hint.revision and hint.item_id > state["max_item_id"]
-            and now - hint.at <= HINT_SECONDS
+            and now - hint.at <= self.lifetime(hint)
         )
 
     def prioritise(self, eligible, queries, states, failures, now, *, urgent_only=False, rapid=False):
@@ -429,10 +519,11 @@ class SavedSearchFeed:
         return False
 
     def dispatched(self, group, now):
+        self.paired = False
         hints = [self.hints.pop(q) for q in group if q in self.hints]
         self.needs_exact = False
         self.exact_left = max(0, self.exact_left - 1)
-        return [h for h in hints if now - h.at <= HINT_SECONDS]
+        return [h for h in hints if now - h.at <= self.lifetime(h)]
 
     def observe(self, query_id, url, page, hints, now):
         if hints:
@@ -453,24 +544,44 @@ class SavedSearchFeed:
                     self.stats["peer_confirmed"] += int(hint.peer)
                     self.stats["home_confirmed"] += int(hint.home)
         rule = compile_rule(url) if query_id in self.rules else None
-        if not rule or len(rule.brands) != 1:
+        if not rule:
             return
-        brand = next(iter(rule.brands))
-        if brand in self.labels:
+        brand = next(iter(rule.brands)) if len(rule.brands) == 1 else None
+        sizes = dict(rule.filters).get("attribute_ids[size]", ()) if self.sprint else ()
+        size = next(iter(sizes)) if len(sizes) == 1 else None
+        learn_brand = brand and brand not in self.labels
+        learn_size = size and size not in self.size_labels and self.config[query_id][1] == url
+        if not (learn_brand or learn_size):
             return
-        # Some markets provide a display label but no ID. Learn it only from
-        # consistent examples returned by a single-brand exact query.
+        # Some markets provide display labels but no IDs. Learn each field
+        # independently, only from an exact query constraining it to one ID.
         examples = page
         if len(page) < 2 and getattr(page, "catalogue_page", None) is not None:
             examples = page.catalogue_page.complete()
-        labels = Counter(filter(None, (Card(item).label for item in examples[:12])))
-        if labels:
-            label, count = labels.most_common(1)[0]
-            if count >= 2 and count * 2 > sum(labels.values()):
-                self.labels[brand] = label
+        cards = [Card(item) for item in examples[:12]]
+        if learn_size:
+            sized = [card for card in cards if card.id and card.size_label]
+            if (len({card.id for card in sized}) >= 2
+                    and len({card.size_label for card in sized}) == 1
+                    and all(card.fields.get("attribute_ids[size]", sizes) == sizes for card in sized)):
+                self.size_labels[size] = sized[0].size_label
+        if learn_brand:
+            labels = Counter(card.label for card in cards if card.label)
+            if labels:
+                label, count = labels.most_common(1)[0]
+                if count >= 2 and count * 2 > sum(labels.values()):
+                    self.labels[brand] = label
 
     def report(self, total, now):
         s = self.stats
+        if self.five_seconds:
+            refreshed = set().union(*(self.scopes[url] for url, (t, _) in self.previous.items()
+                                      if now - t <= 5))
+            logger.info(
+                "Five-second shared coverage: rules=%s/%s parents=%s/%s late_cycles=%s/%s",
+                len(refreshed), total, len({self.config[q][0] for q in refreshed}),
+                self.parents, sum(c > 5 for c in self.cycles), len(self.cycles),
+            )
         logger.info(
             "Fast saved searches: rules=%s/%s parents=%s keywords=%s labels=%s "
             "pages=%s changed=%s cards=%s new=%s brand_ids=%s checks=%s "
@@ -478,7 +589,8 @@ class SavedSearchFeed:
             "hints=%s promoted=%s verified=%s confirmed=%s within_5s=%s errors=%s "
             "peer_new=%s peer_confirmed=%s fresh_gap_max=%.2fs last_new=%.2fs groups=%s "
             "cycle_max=%.3fs cycles=%s cycle_mean=%.3fs over_3s=%s within_3s=%s "
-            "home_pages=%s home_new=%s home_confirmed=%s early=%s quiet=%s recovery_pages=%s",
+            "home_pages=%s home_new=%s home_confirmed=%s early=%s quiet=%s recovery_pages=%s "
+            "sprint=%s pairs=%s bursts=%s sizes=%s",
             len(self.rules), total, self.parents, sum(bool(r.words) for r in self.rules.values()),
             len(self.labels), s["pages"], s["changed"], s["cards"], s["new"],
             s["brand_ids"], s["checks"], len(self.intervals),
@@ -491,6 +603,7 @@ class SavedSearchFeed:
             sum(c > 3 for c in self.cycles), s["within3"], s["home_pages"],
             s["home_new"], s["home_confirmed"],
             s["early"], s["quiet"], s["recovery_pages"],
+            int(self.sprint), s["pairs"], s["bursts"], len(self.size_labels),
         )
         self.cycles.clear()
         self.intervals.clear()
