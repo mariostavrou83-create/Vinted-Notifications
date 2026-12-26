@@ -395,7 +395,8 @@ class DeliveryWorker:
             # A failed connect or pool acquisition could not have sent the
             # payload. Give that first failure the next paced slot. Read/write
             # failures can be ambiguous and retain the normal retry schedule.
-            reconnect = (not photo and attempts == 1 and row.get("fast_saved_alert")
+            reconnect = (not photo and attempts == 1
+                         and (row.get("fast_saved_alert") or row.get("fast_home_alert"))
                          and isinstance(exc.__cause__, (httpx.ConnectTimeout,
                                                       httpx.ConnectError, httpx.PoolTimeout)))
             finish(
@@ -583,13 +584,20 @@ class VintedDeliveryWorker(EbayDeliveryWorker):
 
             # A browser receipt must still be edited through its original transport.
             # Only defer media when there is a durable job for the very same card.
-            if (os.environ.get("MSJ_FAST_SAVED_ALERTS") == "1"
-                    and bot is self.bot and row.get("kind") == "listing"
-                    and row.get("photo_status") == "pending" and row.get("query_id")
-                    and row.get("platform") == "vinted" and "home_discovery" not in details
-                    and not (row.get("content") or "").startswith("🏠")):
-                row["fast_saved_alert"] = True
-                details = dict(details, fast_saved_alert=True)
+            if (bot is self.bot and row.get("kind") == "listing"
+                    and row.get("photo_status") == "pending"
+                    and row.get("platform") == "vinted"):
+                home = alert_controls.row_source(row) == "home"
+                flag = None
+                if (home and "home_discovery" in details
+                        and os.environ.get("MSJ_FAST_HOME_ALERTS") == "1"):
+                    flag = "fast_home_alert"
+                elif (not home and row.get("query_id") and "home_discovery" not in details
+                      and os.environ.get("MSJ_FAST_SAVED_ALERTS") == "1"):
+                    flag = "fast_saved_alert"
+                if flag:
+                    row[flag] = True
+                    details = dict(details, **{flag: True})
 
             async def reserve_photo_slot():
                 while delay := self.send_slot_delay():

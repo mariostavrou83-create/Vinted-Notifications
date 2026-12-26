@@ -1,0 +1,64 @@
+# Alert and order reliability — 26 December 2026
+
+The live individual-search scheduler bypassed its shared adaptive budget. With
+40 searches and a one-second target it dispatched up to 40 requests per second,
+then repeatedly entered a 60-second provider cooldown. A malformed order row
+also rolled back discovery for its whole page. Home notifications waited for
+media preparation and, during offer inquiries, for browser startup under the
+authenticated account lock.
+
+## Search scheduling
+
+Individual searches now use the shared adaptive request budget, with at most
+two fetch workers and a two-request-per-second starting ceiling. Lower owner
+settings still apply. All exact searches retain their own request and coverage;
+no missed time can become a catch-up burst. Provider cooldowns and Retry-After
+remain authoritative. Reduced capacity and the remaining wait survive restart.
+This changes the effective 40-search cycle to approximately 20 seconds when
+healthy; it does not promise a one-second revisit or eliminate upstream limits.
+No additional proxies or services are required.
+
+## Home delivery
+
+`MSJ_FAST_HOME_ALERTS=1` enables the existing deferred-media delivery path for
+verified Home photo cards with a durable pending photo job. The initial message
+contains the listing link and purchase controls; the same message receives its
+photos afterwards. Preview/test cards and alternate receipt transports retain
+their existing path. Home freshness, pause, account, route, budget and lease
+checks still apply at the final send. Shared copies retain their photo and group
+purchase controls. Telegram pacing and Retry-After are unchanged; ambiguous
+read/write failures still use the existing retry policy.
+
+## Offer browser
+
+Only a due offer that needs a new conversation prepares one blank disposable
+Chromium before acquiring the account lock. No account cookies, proxy
+credentials or marketplace navigation are supplied during preparation. After
+the lock and current configuration check, the freshly loaded account session
+is passed to a new browser context for one inquiry. A prepared browser expires
+after 30 seconds and is never reused after receiving a session. The worker
+keeps at most one browser and remains compatible with older callers.
+
+Authenticated navigation and inquiry work remain serialized. Purchase priority,
+identity verification, cookie persistence and uncertain-result handling remain
+in force. New timing logs separate startup, navigation and lock holding.
+
+## Order discovery
+
+Invalid identifier/date rows are excluded individually and counted in scan
+evidence. Valid rows on the page commit, and existing pending verification can
+continue. Invalid rows never create message jobs; corrected rows can be
+reconsidered on later scans. The exact target order must still pass strict
+identity/date and conversation checks immediately before sending. Storage
+failures still surface instead of being mistaken for bad source rows.
+
+## Rollout and verification
+
+Deploy the browser commit first, then the main application with the Home flag.
+Keep one replica of each existing service; do not apply unrelated staged
+Railway changes. Check deployment SUCCESS, ordinary live search coverage,
+cooldowns, Home acceptance and photo completion, offer sends and order scans.
+Offline regressions cover final send gates, same-message enrichment, purchase
+priority, stop/payment controls, browser expiry and malformed-row isolation.
+No real purchase is needed for validation. Successful payment latency requires
+a naturally occurring authorized purchase and is not established by these tests.

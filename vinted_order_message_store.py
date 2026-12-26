@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import re
 
 from search_settings import connection
 
@@ -34,23 +35,48 @@ def migrate(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS vinted_message_due ON vinted_message_jobs(account_id,status,due_at)")
 
 
-def discover(account, side, rows):
+def discovery_row(row, side):
+    """Validate one source row without retaining its untrusted payload."""
     from vinted_offers import identifier, timestamp
-    import re
+    if side not in ("buyer", "seller") or not isinstance(row, dict):
+        raise ValueError("Vinted order identifiers or dates could not be verified.")
+    tid = identifier(row.get("transaction_id"))
+    cid = row.get("conversation_id", "")
+    at = timestamp(row.get("date"))
+    if not tid or not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", cid) or not at:
+        raise ValueError("Vinted order identifiers or dates could not be verified.")
+    return {"transaction_id": tid, "conversation_id": cid, "side": side,
+            "created_at": at, "source_status": str(row.get("status", "")),
+            "source_phase": str(row.get("transaction_user_status", ""))}
+
+
+def discover(account, side, rows):
+    """Isolate malformed rows, keeping valid orders on the same page usable.
+
+    Rejected rows never enter discovery or create jobs. Only validation failures
+    are isolated: storage failures still roll back the transaction and surface.
+    The scan persists these aggregate counts, without customer payloads.
+    """
+    if side not in ("buyer", "seller"):
+        raise ValueError("Vinted order side could not be verified.")
+    counts = {"accepted": 0, "rejected": 0}
     with closing(connection()) as conn, conn:
         for row in rows:
-            tid = identifier(row.get("transaction_id"))
-            cid = row.get("conversation_id", "")
-            at = timestamp(row.get("date"))
-            if not tid or not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", cid) or not at:
-                raise ValueError("Vinted order identifiers or dates could not be verified.")
+            try:
+                order = discovery_row(row, side)
+            except ValueError:
+                counts["rejected"] += 1
+                continue
             conn.execute("""INSERT INTO vinted_message_discovery
                 (account_id,transaction_id,conversation_id,side,source_status,source_phase,created_at)
                 VALUES (?,?,?,?,?,?,?) ON CONFLICT(account_id,transaction_id) DO UPDATE SET
                 next_check=CASE WHEN source_status<>excluded.source_status OR source_phase<>excluded.source_phase
                     THEN 0 ELSE next_check END,
                 source_status=excluded.source_status,source_phase=excluded.source_phase""",
-                (account, tid, cid, side, str(row.get("status", "")), str(row.get("transaction_user_status", "")), at))
+                (account, order["transaction_id"], order["conversation_id"], side,
+                 order["source_status"], order["source_phase"], order["created_at"]))
+            counts["accepted"] += 1
+    return counts
 
 
 def pending_order(account, now):

@@ -583,7 +583,7 @@ async def send_initial(bot, chat_id, row, details, before_send, *, require_photo
         row.get("photo_url")
     ):
         details["photos"] = [row["photo_url"]]
-    if details.get("fast_saved_alert") and not require_photo:
+    if (details.get("fast_saved_alert") or details.get("fast_home_alert")) and not require_photo:
         raw = None  # The durable photo worker adds media to the accepted text.
     else:
         raw = await initial_image(row, details, require_photo=require_photo)
@@ -623,7 +623,7 @@ async def send_initial(bot, chat_id, row, details, before_send, *, require_photo
     else:
         from telegram import LinkPreviewOptions
 
-        if details.get("fast_saved_alert") and not row.get("attempts"):
+        if (details.get("fast_saved_alert") or details.get("fast_home_alert")) and not row.get("attempts"):
             # Bound only connection setup. Keep the full read/write timeouts
             # and restore the usual connection budget on the next attempt.
             common.update(connect_timeout=1.25, pool_timeout=1.25)
@@ -664,7 +664,7 @@ async def enrich(bot, chat_id, row, details, before_edit):
     # Keep the card lock free for immediate Autobuy and view controls during
     # a slow download. Recheck the live card before applying this first image.
     prepared = None
-    if (platform == "vinted" and details.get("fast_saved_alert")
+    if (platform == "vinted" and (details.get("fast_saved_alert") or details.get("fast_home_alert"))
             and saved[2]["view"] == "listing" and not has_photo(saved[2], details)
             and (details.get("listing_image_failures", 0) < 3
                  or details.get("listing_image_failure_photos") != details.get("photos", [])[:4])):

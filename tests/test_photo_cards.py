@@ -105,6 +105,96 @@ class PhotoCardTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         if self.worker.photo_task:
             await self.worker.photo_task
 
+    def make_home_card(self):
+        from test_home_feed_delivery import discovery
+
+        self.details["home_discovery"] = discovery()
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("INSERT OR REPLACE INTO parameters VALUES('home_monitor_enabled','1')")
+            conn.execute("UPDATE alert_outbox SET content='🏠 Home find' WHERE item_id='110'")
+            conn.execute("UPDATE vinted_alert_details SET payload=? WHERE item_id='110'",
+                         (json.dumps(self.details),))
+        self.row = outbox(110)
+
+    @patch.dict(os.environ, MSJ_FAST_HOME_ALERTS="1")
+    async def test_home_link_and_autobuy_arrive_before_media_then_same_message_gets_photo(self):
+        self.make_home_card()
+        with patch("vinted_alerts.time.time", return_value=1020):
+            await self.worker.tick(now=1000)
+            self.download.assert_not_awaited()
+            self.bot.send_photo.assert_not_awaited()
+            self.bot.send_message.assert_awaited_once()
+            sent = self.bot.send_message.await_args.kwargs
+            self.assertEqual(sent["reply_markup"].inline_keyboard[1][0].callback_data, "buy:click")
+            self.assertTrue(photo_cards.load("vinted", 42)[1]["fast_home_alert"])
+            self.assertEqual(outbox(110)["photo_status"], "pending")
+            await self.worker.tick(now=1002)
+            await self.worker.photo_task
+        self.bot.edit_message_media.assert_awaited_once()
+        self.assertEqual(self.bot.edit_message_media.await_args.kwargs["message_id"], 42)
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(outbox(110)["photo_status"], "sent")
+
+    @patch.dict(os.environ, MSJ_FAST_HOME_ALERTS="1")
+    async def test_fast_home_still_cancels_expired_alerts_before_sending(self):
+        self.make_home_card()
+        with patch("vinted_alerts.time.time", return_value=1061):
+            await self.worker.tick(now=1000)
+        self.bot.send_message.assert_not_awaited()
+        self.bot.send_photo.assert_not_awaited()
+        self.download.assert_not_awaited()
+        self.assertEqual(outbox(110)["status"], "cancelled")
+
+    @patch.dict(os.environ, MSJ_FAST_HOME_ALERTS="1")
+    async def test_fast_home_still_cancels_paused_alerts_before_sending(self):
+        import alert_controls
+
+        self.make_home_card()
+        alert_controls.set_paused("home", True)
+        with patch("vinted_alerts.time.time", return_value=1020):
+            await self.worker.tick(now=1000)
+        self.bot.send_message.assert_not_awaited()
+        self.bot.send_photo.assert_not_awaited()
+        self.download.assert_not_awaited()
+        self.assertEqual(outbox(110)["status"], "cancelled")
+
+    @patch.dict(os.environ, MSJ_FAST_HOME_ALERTS="1")
+    async def test_fast_home_restart_after_text_receipt_enriches_same_message_once(self):
+        self.make_home_card()
+        with patch("vinted_alerts.time.time", return_value=1020):
+            # Lose the worker after its atomic card/receipt commit but before
+            # finish releases the lease. Recovery must never send a new alert.
+            with patch.object(alert_delivery, "finish", side_effect=RuntimeError("offline crash")):
+                with self.assertRaises(RuntimeError):
+                    await self.worker.tick(now=1000)
+            self.assertEqual(outbox(110)["status"], "sent")
+            self.assertEqual(outbox(110)["telegram_message_id"], 42)
+            self.assertTrue(photo_cards.load("vinted", 42)[1]["fast_home_alert"])
+            self.download.assert_not_awaited()
+            await self.worker.close()
+            self.worker = alert_delivery.VintedDeliveryWorker(self.bot, "123")
+            self.worker.send_slot_delay = lambda: 0
+            self.assertFalse(await self.worker.tick(now=1119))
+            await self.worker.tick(now=1121)
+            await self.worker.photo_task
+        self.bot.send_message.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
+        self.bot.edit_message_media.assert_awaited_once()
+        self.assertEqual(self.bot.edit_message_media.await_args.kwargs["message_id"], 42)
+        self.assertEqual(outbox(110)["photo_status"], "sent")
+
+    @patch.dict(os.environ, MSJ_FAST_HOME_ALERTS="1")
+    async def test_home_without_durable_photo_job_or_original_transport_keeps_photo(self):
+        self.make_home_card()
+        row = dict(self.row, kind="listing")
+        with patch.object(photo_cards, "send_initial", new_callable=AsyncMock) as send:
+            for changed in (dict(kind="preview"), dict(photo_status="none")):
+                await self.worker.send_listing(dict(row, **changed))
+                self.assertNotIn("fast_home_alert", send.await_args.args[3])
+            with patch("home_routing_delivery.native_transport", return_value=bot()):
+                await self.worker.send_listing(row)
+                self.assertNotIn("fast_home_alert", send.await_args.args[3])
+
     @patch.dict(os.environ, MSJ_FAST_SAVED_ALERTS="1")
     async def test_fast_search_delivers_link_and_buy_before_downloading_any_image(self):
         await self.worker.tick(now=1000)

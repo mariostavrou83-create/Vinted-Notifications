@@ -34,10 +34,11 @@ AUTH_RECOVERY_SECONDS = 300
 PACED_LARGE_QUEUE_LIMIT = 2
 AUTH_RESTART_WINDOW = 1800
 AUTH_DEADLINE_KEY = "vinted_catalogue_auth_cooldown_until"
+RATE_STATE_KEY = "vinted_catalogue_rate_recovery"
 RECOVERY_SAMPLE_SECONDS = 300
 RECHECK_LIMIT_SECONDS = 1080  # Leave two minutes before the 20-minute quiet baseline.
 PAIR_DELAY_LIMIT = 600  # Protect the ordinary rotation when a search falls behind.
-INDIVIDUAL_WORKERS = 32
+INDIVIDUAL_WORKERS = 2
 
 
 class CoolingDown(Exception):
@@ -103,8 +104,9 @@ class RequestBudget:
             self.auth_healthy_since = None
             if auth_refused:
                 self.auth_rate = 1
-            if self.auth_rate and self.until > now:
-                self.auth_deadline = time.time() + (self.until - now)
+            # Keep even a zero/expired explicit deadline authoritative across
+            # a restart; it must not become a fresh legacy 60-second fallback.
+            self.auth_deadline = time.time() + max(0, self.until - now)
             if rate_limited:
                 # Concurrent 429s can extend one wait, but halve capacity once.
                 if now >= self.rate_limit_until:
@@ -227,14 +229,44 @@ class RequestBudget:
                     FROM search_health WHERE error IN ('HTTP 401','HTTP 403')
                     UNION ALL SELECT MAX(last_attempt) + 60 FROM vinted_keyword_variants
                     WHERE error IN ('HTTP 401','HTTP 403')
+                    UNION ALL SELECT MAX(last_attempt + MAX(0,COALESCE(duration,0))) + 60
+                    FROM search_health WHERE error='HTTP 429'
+                    AND COALESCE((SELECT CAST(value AS REAL) FROM parameters WHERE key=?),0) < last_attempt
+                    UNION ALL SELECT MAX(last_attempt) + 60 FROM vinted_keyword_variants
+                    WHERE error='HTTP 429'
+                    AND COALESCE((SELECT CAST(value AS REAL) FROM parameters WHERE key=?),0) < last_attempt
                     UNION ALL SELECT CAST(value AS REAL) FROM parameters WHERE key=?
-                )""", (AUTH_DEADLINE_KEY,),
+                )""", (AUTH_DEADLINE_KEY, AUTH_DEADLINE_KEY, AUTH_DEADLINE_KEY),
             ).fetchone()[0]
+            rate_state = conn.execute(
+                "SELECT value FROM parameters WHERE key=?", (RATE_STATE_KEY,)
+            ).fetchone()
+        # Persist the reduced capacity too: restarting must not turn a prior
+        # refusal into permission to retry at the original rate.
+        restored_rate = False
+        if rate_state:
+            try:
+                percent, resume, auth_rate = str(rate_state[0]).split(":")
+                percent, resume = int(percent), float(resume)
+                auth_rate = float(auth_rate)
+                if (10 <= percent <= 100 and math.isfinite(resume)
+                        and math.isfinite(auth_rate) and 0 <= auth_rate <= 60):
+                    self.rate_percent = percent
+                    self.raise_rate_at = time.monotonic() + max(0, resume - time.time())
+                    self.rate_limit_until = time.monotonic() + max(0, (deadline or 0) - time.time())
+                    self.auth_rate = auth_rate
+                    restored_rate = True
+            except (TypeError, ValueError):
+                pass
         now = time.time()
         if deadline is not None and math.isfinite(deadline) and deadline >= now - AUTH_RESTART_WINDOW:
             # Restore the existing deadline exactly. A restart is not another
             # refusal and must not restart the full waiting period.
-            self.start_gradually()
+            # Legacy records did not distinguish authentication from 429.
+            # New snapshots preserve both independently, avoiding a second
+            # unintended rate reduction after an ordinary catalogue restart.
+            if not restored_rate:
+                self.start_gradually()
             if deadline > now:
                 self.pause(deadline - now)
             if os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1":
@@ -264,6 +296,23 @@ def _save_deadline(conn, deadline):
     )
 
 
+def _save_rate_state(conn):
+    with budget.lock:
+        percent = budget.rate_percent
+        resume = (round(time.time() + budget.raise_rate_at - time.monotonic(), 3)
+                  if percent < 100 else 0)
+        # A cautious large-queue startup is not an upstream auth refusal.
+        # Do not make that temporary startup rate survive a restart or a
+        # later switch to an explicitly configured polling mode.
+        auth_rate = budget.auth_rate if budget.auth_deadline else 0
+    conn.execute(
+        "INSERT INTO parameters(key,value) VALUES (?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+        "WHERE parameters.value <> excluded.value",
+        (RATE_STATE_KEY, f"{percent}:{resume}:{auth_rate}"),
+    )
+
+
 def _write_health(health_updates):
     """Commit an advisory batch with a short wait, preserving other callers."""
     _health_purchase_priority()
@@ -279,8 +328,9 @@ def _write_health(health_updates):
                 # Persist the real Retry-After alongside health, without
                 # opening another writer or touching storage from HTTP threads.
                 deadline = budget.auth_deadline
-                if deadline > time.time():
+                if deadline > 0:
                     _save_deadline(conn, deadline)
+                _save_rate_state(conn)
                 for (
                     scheduler_id,
                     parent_id,
@@ -567,13 +617,12 @@ class Poller:
             self.target = max(1.0, float(db.get_parameter("query_refresh_delay") or 15))
             self.count = int(db.get_parameter("items_per_query") or 96)
             self.request_rate = resource_controls.request_rate()
-            self.direct = bool(self.individual and self.queries and not self.request_rate
-                               and 1 <= self.target <= 5)
+            self.direct = bool(self.individual and self.queries)
             if self.queries and not self.restored_backoff:
                 budget.restore_auth_backoff()
-                if self.direct or (not self.request_rate and len(self.queries) > DEFAULT_WORKERS):
+                if not self.direct and not self.request_rate and len(self.queries) > DEFAULT_WORKERS:
                     budget.start_gradually()
-                if budget.auth_rate:
+                if self.direct or budget.auth_rate:
                     self.queries = _resume_order(self.queries, by_success=self.direct)
                     if self.direct:
                         logger.info("Individual saved searches: rules=%s target=%.1fs workers=%s",
@@ -633,13 +682,14 @@ class Poller:
                 self.backoff_target = 0.0
                 logger.info("Saved-search startup complete after 30s of healthy catalogue reads")
         five_seconds = bool(self.feed and self.feed.five_seconds)
-        dispatch_rate = (len(queries) / target if self.direct else
-                         budget.dispatch_rate(ceiling, now, five_seconds=five_seconds))
+        if self.direct:
+            ceiling = resource_controls.individual_rate_ceiling(self.request_rate, len(queries), target)
+        dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
         target_at_rate = len(queries) / dispatch_rate if dispatch_rate else 0
         restricted = budget.recovery_remaining() > 0
         if self.direct:
-            # The provider's shared deadline is authoritative. There is no
-            # extra multi-minute application ramp or stretched query timer.
+            # The shared dispatch clock applies both the safe ceiling and
+            # provider reductions. Per-key timers retain the owner's minimum.
             self.backoff_target = 0
         elif restricted and not self.was_restricted:
             # Do not resume a refused request rate immediately after Retry-After.
@@ -873,12 +923,11 @@ class Poller:
                 query_id, now + index * target / max(1, len(queries))
             )
 
-        if budget.auth_rate:
+        if budget.auth_rate or self.direct:
             # Queue or storage waits can outlast a dispatch slot. Pace from
             # this actual start and recheck for refusals received mid-tick.
             now = time.monotonic()
-            if not self.direct:
-                dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
+            dispatch_rate = budget.dispatch_rate(ceiling, now, five_seconds=five_seconds)
         # Bring only the next confirmation forward by at most 250ms. Repay
         # the time on the following start. No overlap, catch-up or extra
         # capacity during provider recovery or an owner-configured rate.
@@ -920,7 +969,8 @@ class Poller:
             elif budget.auth_rate:
                 # Keep one guest session in flight at initial recovery speed,
                 # even when the first result takes more than one dispatch slot.
-                worker_limit = min(self.workers, RECOVERY_WORKERS, budget.auth_rate)
+                worker_limit = min(self.workers, RECOVERY_WORKERS,
+                                   max(1, math.ceil(budget.auth_rate)))
             elif dispatch_rate or self.backoff_target:
                 worker_limit = min(self.workers, RECOVERY_WORKERS)
             else:
@@ -999,14 +1049,9 @@ class Poller:
                     if budget.until > 0 and self.last_resume != budget.until:
                         self.last_resume = budget.until
                         logger.info("Individual checks restarting %.3fs after hold", now - budget.until)
-                    # Leave a little room for scheduler jitter when behind.
-                    # Each key still has its configured minimum interval.
-                    # Never bank missed slots, including on resume.
-                    slot = 1 / dispatch_rate
-                    if actual_interval is not None and len(eligible) > 1:
-                        slot *= .9
-                    due = self.next_dispatch
-                    self.next_dispatch = (due if 0 <= now - due < slot / 2 else now) + slot
+                    # Always pace from the actual start. Late ticks, slow
+                    # responses and cooldowns never earn catch-up credits.
+                    self.next_dispatch = now + 1 / dispatch_rate
                     break
                 if dispatch_rate:
                     self.next_dispatch = (self.next_dispatch if early else now) + 1 / dispatch_rate
@@ -1160,7 +1205,10 @@ class Poller:
                     if hold and not self.pending:
                         sleep = min(.5, hold)
                     else:
-                        sleep = min(.025, max(.0005, max(self.next_dispatch, self.next_check) - now))
+                        # Two bounded clients do not need a sub-millisecond
+                        # busy loop while waiting for their next network slot.
+                        sleep = min(.025 if self.pending else .25,
+                                    max(.005, max(self.next_dispatch, self.next_check) - now))
                         if hold:
                             sleep = min(.025, hold)
                     time.sleep(sleep)
@@ -1172,6 +1220,7 @@ class Poller:
             self.executor.shutdown(wait=True, cancel_futures=True)
             # An owner pause can discard every pending health row before a
             # final in-flight request reports its wait. Keep the wait only.
-            if budget.auth_deadline > time.time():
+            if budget.auth_deadline > 0:
                 with closing(search_settings.connection()) as conn, conn:
                     _save_deadline(conn, budget.auth_deadline)
+                    _save_rate_state(conn)

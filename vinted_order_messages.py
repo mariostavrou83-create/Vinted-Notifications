@@ -235,12 +235,15 @@ class OrderMessageWorker:
         counts = {}
         for side in ("buyer", "seller"):
             rows, pages = self.listing(client, side)
-            queue.discover(config["account_id"], side, rows)
-            counts[side] = {"recent_orders": len(rows), "total_pages": pages}
+            discovered = queue.discover(config["account_id"], side, rows)
+            counts[side] = {"recent_orders": len(rows), "total_pages": pages,
+                            "accepted_orders": discovered["accepted"],
+                            "rejected_orders": discovered["rejected"]}
             if side == self.history_side and self.clock() >= self.history_after and pages > 1:
                 page = min(self.history[side], pages)
                 rows, _ = self.listing(client, side, page)
-                queue.discover(config["account_id"], side, rows)
+                historical = queue.discover(config["account_id"], side, rows)
+                counts[side]["history"] = {"page": page, **historical}
                 self.history[side] = page + 1 if page < pages else 2
                 self.history_side = "buyer" if side == "seller" else "seller"
                 self.history_after = self.clock() + 30
@@ -249,9 +252,11 @@ class OrderMessageWorker:
                          "retry_at=0,connection_failed_at=NULL WHERE id=1 AND account_id=?",
                          (self.clock(), self.clock() + 15, json.dumps(counts), config["account_id"]))
         health = queue.snapshot(config["account_id"])
-        logger.info("Vinted order messages: mode=%s scan_ok=True purchased=%s sold=%s orders_checked=%s check_errors=%s queue=%s",
+        rejected = sum(row["rejected_orders"] + row.get("history", {}).get("rejected", 0)
+                       for row in counts.values())
+        logger.info("Vinted order messages: mode=%s scan_ok=True purchased=%s sold=%s orders_checked=%s check_errors=%s queue=%s rejected_rows=%s",
                     config["mode"], counts["buyer"]["recent_orders"], counts["seller"]["recent_orders"],
-                    health["observed_orders"], len(health["check_errors"]), health["counts"])
+                    health["observed_orders"], len(health["check_errors"]), health["counts"], rejected)
 
     def fresh_row(self, client, job):
         # Re-read authoritative order status immediately before contacting its
@@ -260,10 +265,11 @@ class OrderMessageWorker:
         for page in range(1, 101):
             rows, pages = self.listing(client, side, page)
             for row in rows:
-                if identifier(row.get("transaction_id")) == job["transaction_id"]:
-                    if row.get("conversation_id") != job["conversation_id"]:
+                if isinstance(row, dict) and identifier(row.get("transaction_id")) == job["transaction_id"]:
+                    verified = queue.discovery_row(row, side)
+                    if verified["conversation_id"] != job["conversation_id"]:
                         raise ValueError("Order conversation changed.")
-                    return {**job, "side": side, "source_status": str(row.get("status", "")), "source_phase": str(row.get("transaction_user_status", ""))}
+                    return {**job, **verified}
             if page >= pages:
                 break
         raise ValueError("Order is no longer available in this account.")

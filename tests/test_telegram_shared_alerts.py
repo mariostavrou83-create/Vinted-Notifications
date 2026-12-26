@@ -1,6 +1,7 @@
 """Offline checks for the private two-person group and shared purchase safety."""
 
 import asyncio
+import json
 import threading
 import time
 import unittest
@@ -166,6 +167,63 @@ class SharedAlertTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["reply_markup"].inline_keyboard[1][0].callback_data, "shared:buy")
         self.bot.send_message.assert_not_awaited()
         self.assertEqual(shared.lookup(group, 101)["telegram_message_id"], 99)
+        self.assertIsNone(shared.claim(group, time.time()))
+
+    async def test_fast_home_keeps_shared_photo_and_shared_purchase_controls(self):
+        from test_home_feed_delivery import discovery
+        group = await self.activate()
+        job = self.accepted_text(group)
+        owner, snapshot, card = photo_cards.load("vinted", 99)
+        snapshot.pop("fast_saved_alert")
+        snapshot["fast_home_alert"] = True
+        snapshot["home_discovery"] = discovery()
+        with closing(connection()) as conn, conn:
+            conn.execute("INSERT OR REPLACE INTO parameters VALUES('home_monitor_enabled','1')")
+            conn.execute("UPDATE alert_outbox SET content='🏠 Home find' WHERE item_id='800'")
+            conn.execute("UPDATE vinted_alert_details SET payload=? WHERE item_id='800'",
+                         (json.dumps(snapshot),))
+            conn.execute("UPDATE telegram_photo_cards SET details=? WHERE message_id=99",
+                         (json.dumps(snapshot),))
+        job["content"] = "🏠 Home find"
+        with patch.object(photo_cards, "initial_image", return_value=b"home-image") as image, \
+             patch("vinted_alerts.time.time", return_value=1020):
+            await shared.send(self.bot, group, job)
+        image.assert_awaited_once()
+        self.bot.send_photo.assert_awaited_once()
+        sent = self.bot.send_photo.await_args.kwargs
+        self.assertEqual(sent["photo"].input_file_content, b"home-image")
+        self.assertEqual(sent["reply_markup"].inline_keyboard[1][0].callback_data, "shared:buy")
+        self.bot.send_message.assert_not_awaited()
+        self.assertEqual(shared.lookup(group, 101)["item_id"], "800")
+
+    async def test_fast_home_paused_during_shared_media_preparation_is_not_sent(self):
+        from test_home_feed_delivery import discovery
+        group = await self.activate()
+        job = self.accepted_text(group)
+        owner, snapshot, card = photo_cards.load("vinted", 99)
+        snapshot.pop("fast_saved_alert")
+        snapshot["fast_home_alert"] = True
+        snapshot["home_discovery"] = discovery()
+        with closing(connection()) as conn, conn:
+            conn.execute("INSERT OR REPLACE INTO parameters VALUES('home_monitor_enabled','1')")
+            conn.execute("UPDATE alert_outbox SET content='🏠 Home find' WHERE item_id='800'")
+            conn.execute("UPDATE vinted_alert_details SET payload=? WHERE item_id='800'",
+                         (json.dumps(snapshot),))
+            conn.execute("UPDATE telegram_photo_cards SET details=? WHERE message_id=99",
+                         (json.dumps(snapshot),))
+        job["content"] = "🏠 Home find"
+
+        async def render(*args):
+            alert_controls.set_paused("home", True)
+            return b"home-image"
+
+        with patch.object(photo_cards, "initial_image", side_effect=render) as image, \
+             patch("vinted_alerts.time.time", return_value=1020):
+            await shared.send(self.bot, group, job)
+        image.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
+        self.assertIsNone(shared.lookup(group, 101))
         self.assertIsNone(shared.claim(group, time.time()))
 
     async def test_fast_alert_reuses_enriched_comparison_even_after_owner_switches_views(self):

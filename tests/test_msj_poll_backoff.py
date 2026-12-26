@@ -174,3 +174,23 @@ class RefusalBackoffTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.budget.remaining(), 0)
         self.assertEqual(self.rate(), 0)
         self.assertEqual(self.rate(3), 3)
+
+    def test_persisted_auth_rate_keeps_worker_slots_integral_after_restart(self):
+        self.budget.pause_auth_refusal(60)
+        polling._write_health([(1, 1, None, polling.time.time(), .2, None, "HTTP 403")])
+        self.now += 61
+        restarted = polling.RequestBudget()
+        restarted.restore_auth_backoff()
+        self.enterContext(patch.object(polling, "budget", restarted))
+        poller = polling.Poller(Queue())
+        poller.tick()
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(restarted.auth_rate, 1)
+
+    def test_local_startup_ceiling_does_not_become_persisted_auth_refusal(self):
+        self.budget.start_gradually()
+        polling._write_health([(1, 1, None, polling.time.time(), .2, None, "")])
+        restarted = polling.RequestBudget()
+        restarted.restore_auth_backoff()
+        self.assertEqual(restarted.auth_rate, 0)
+        self.assertEqual(restarted.dispatch_rate(10, self.now), 10)

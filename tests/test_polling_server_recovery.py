@@ -137,7 +137,8 @@ class ValidatedFetchRecoveryTests(DatabaseFixture, unittest.TestCase):
     def test_only_successfully_parsed_post_error_catalogue_fetches_count(self):
         budget = polling.RequestBudget()
         clock = [100.0]
-        requester = SimpleNamespace(request_deadline=None)
+        requester = SimpleNamespace(request_deadline=None,
+                                    session=SimpleNamespace(cookies={"access_token_web": "fixture"}))
         catalogue = SimpleNamespace(requester=requester, search=Mock(return_value=[]))
         local = SimpleNamespace(clients={"www.vinted.co.uk": catalogue})
         with patch.object(polling, "_local", local), patch.object(

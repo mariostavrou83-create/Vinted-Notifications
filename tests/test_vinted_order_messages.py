@@ -364,6 +364,120 @@ class DurableMessageTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(len(self.jobs()), 1)
         self.assertEqual(self.jobs()[0]["due_at"], NOW + 180)
 
+    def test_discovery_isolates_bad_rows_without_rolling_back_valid_neighbors(self):
+        valid = self.order()
+        malformed = [None, [], "not an order", {},
+                     dict(valid, transaction_id=True), dict(valid, transaction_id="../123"),
+                     dict(valid, conversation_id="not-a-uuid"), dict(valid, conversation_id=[]),
+                     dict(valid, date=None), dict(valid, date="not-a-date"),
+                     dict(valid, date="2026-01-01T12:00:00"), dict(valid, date=float("nan"))]
+        after = dict(valid, transaction_id=124)
+        counts = queue.discover("111", "seller", [valid, *malformed, after])
+        self.assertEqual(counts, {"accepted": 2, "rejected": len(malformed)})
+        with closing(connection()) as conn:
+            rows = list(conn.execute("SELECT account_id,transaction_id FROM vinted_message_discovery ORDER BY transaction_id"))
+        self.assertEqual([tuple(row) for row in rows], [("111", "123"), ("111", "124")])
+        self.assertIsNone(queue.pending_order("222", self.now))
+        self.assertFalse(self.jobs())
+        self.assertFalse(self.account.posts)
+
+    def test_malformed_pages_do_not_block_other_side_or_pending_verification(self):
+        valid = self.order()
+        queue.discover("111", "seller", [valid])
+        # An already-discovered order still needs its transaction verified even
+        # when this scan contains only malformed rows on both order-list sides.
+        self.account.rows["purchased"] = [None, {"private_customer_data": "never persist me"}]
+        self.account.rows["sold"] = [dict(valid, transaction_id=124, date="invalid")]
+        self.worker.tick()
+        state = messages.state()
+        self.assertEqual(state["error"], "")
+        self.assertEqual(state["retry_at"], 0)
+        self.assertEqual(state["last_scan"], self.now)
+        self.assertEqual(state["evidence"]["buyer"]["rejected_orders"], 2)
+        self.assertEqual(state["evidence"]["seller"]["rejected_orders"], 1)
+        self.assertNotIn("never persist me", str(state["evidence"]))
+        self.assertEqual(state["observed_orders"], 1)
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.jobs()[0]["due_at"], NOW + 180)
+        self.assertFalse(self.account.posts)
+
+    def test_mixed_page_still_discovers_and_verifies_valid_order_in_same_tick(self):
+        valid = self.order()
+        self.account.rows["purchased"] = [None]
+        self.account.rows["sold"] = [None, valid, dict(valid, transaction_id=124, date="invalid")]
+        self.worker.tick()
+        state = messages.state()
+        self.assertEqual(state["evidence"]["seller"]["accepted_orders"], 1)
+        self.assertEqual(state["evidence"]["seller"]["rejected_orders"], 2)
+        self.assertEqual(state["observed_orders"], 1)
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertFalse(self.account.posts)
+        # Repeated partial scans cannot duplicate a job or restart its timer.
+        self.now += 15
+        self.worker.tick()
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.jobs()[0]["due_at"], NOW + 180)
+
+    def test_malformed_unrelated_rows_do_not_block_presend_lookup(self):
+        valid = self.order()
+        self.worker.tick()
+        self.account.rows["sold"] = [None, {"transaction_id": "invalid"}, valid]
+        self.now += 180
+        self.worker.tick()
+        self.assertEqual(len(self.account.posts), 1)
+        self.assertEqual(self.jobs()[0]["status"], "sent")
+
+    def test_malformed_target_date_cannot_use_stale_discovery_to_send(self):
+        valid = self.order()
+        self.worker.tick()
+        valid["date"] = "invalid"
+        self.now += 180
+        self.worker.tick()
+        self.assertFalse(self.account.posts)
+        self.assertEqual(self.jobs()[0]["status"], "skipped")
+        self.assertIn("identifiers or dates", self.jobs()[0]["reason"])
+
+    def test_corrected_row_is_reconsidered_without_backdating_messages(self):
+        valid = self.order(paid_at=NOW - 1000)
+        valid["date"] = "invalid"
+        self.worker.tick()
+        self.assertEqual(messages.state()["evidence"]["seller"]["rejected_orders"], 1)
+        self.assertEqual(messages.state()["observed_orders"], 0)
+        valid["date"] = iso(NOW - 1000)
+        self.now += 15
+        self.worker.tick()
+        self.assertEqual(messages.state()["observed_orders"], 1)
+        self.assertEqual(messages.state()["evidence"]["seller"]["rejected_orders"], 0)
+        self.assertFalse(self.jobs())
+        self.assertFalse(self.account.posts)
+
+    def test_historical_malformed_page_does_not_stall_scan_cursor(self):
+        valid = self.order()
+        real_listing = self.worker.listing
+        def listing(client, side, page=1):
+            if side == "seller":
+                return ([valid] if page == 1 else [None]), 3
+            return real_listing(client, side, page)
+        with patch.object(self.worker, "listing", side_effect=listing):
+            self.worker.tick()
+        state = messages.state()
+        self.assertEqual(state["evidence"]["seller"]["history"],
+                         {"page": 2, "accepted": 0, "rejected": 1})
+        self.assertEqual(self.worker.history["seller"], 3)
+        self.assertEqual(state["observed_orders"], 1)
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertFalse(self.account.posts)
+
+    def test_discovery_storage_failure_is_not_treated_as_invalid_source_row(self):
+        import sqlite3
+        valid = self.order()
+        with closing(connection()) as conn, conn:
+            conn.execute("CREATE TRIGGER discovery_offline_failure BEFORE INSERT ON vinted_message_discovery "
+                         "WHEN NEW.transaction_id='124' BEGIN SELECT RAISE(ABORT, 'offline storage failure'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            queue.discover("111", "seller", [valid, dict(valid, transaction_id=124)])
+        self.assertIsNone(queue.pending_order("111", self.now))
+
     def test_return_in_progress_never_requests_review(self):
         self.order(paid_at=NOW - 1000, delivered_at=NOW, status="Return started")
         self.worker.tick()

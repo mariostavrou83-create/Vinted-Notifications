@@ -560,16 +560,21 @@ def markup(row, state=None, stop=None, *, progress=None):
 
 
 async def _saved_photo(row, details):
-    """Mirror a text-first saved alert without waiting for the owner's Telegram edit."""
-    if (not details.get("photo_card") or "home_discovery" in details
-            or alert_controls.row_source(row) != "search"):
+    """Mirror a deferred image without waiting for the owner's Telegram edit."""
+    source = alert_controls.row_source(row)
+    home = source == "home" and "home_discovery" in details
+    if (not details.get("photo_card") or source not in ("home", "search")
+            or (source == "home") != home
+            or (source == "search" and "home_discovery" in details)):
         return None
     saved = photo_cards.load("vinted", row["owner_message_id"])
     if not saved:
         return None
     owner, snapshot, card = saved
-    if (owner["item_id"] != row["item_id"] or snapshot.get("fast_saved_alert") is not True
-            or "home_discovery" in snapshot or alert_controls.row_source(owner) != "search"):
+    flag = "fast_home_alert" if home else "fast_saved_alert"
+    if (owner["item_id"] != row["item_id"] or snapshot.get(flag) is not True
+            or ("home_discovery" in snapshot) != home
+            or alert_controls.row_source(owner) != source):
         return None
 
     # Never mirror the owner's current view, which may show a private reference page.

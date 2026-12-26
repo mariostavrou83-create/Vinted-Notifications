@@ -11,6 +11,19 @@ import search_settings
 
 DEFAULT_REQUESTS_PER_SECOND = 10
 MAX_REQUESTS_PER_SECOND = 60
+INDIVIDUAL_REQUESTS_PER_SECOND = 2.0
+
+
+def individual_rate_ceiling(configured, checks, target):
+    """Bound anonymous exact searches independently of the requested revisit time.
+
+    Fast mode is a latency preference, not permission to send an unbounded
+    burst. A lower owner ceiling or a small/slow search set still wins.
+    Provider reductions are applied by RequestBudget after this ceiling.
+    """
+    return min(INDIVIDUAL_REQUESTS_PER_SECOND,
+               configured or INDIVIDUAL_REQUESTS_PER_SECOND,
+               checks / target if checks else INDIVIDUAL_REQUESTS_PER_SECOND)
 
 
 def apply_deployment_targets():
@@ -92,17 +105,20 @@ def summary():
     checks = len(queries)
     rate = request_rate()
     target = max(1, float(db.get_parameter("query_refresh_delay") or 15))
+    individual = os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1"
+    effective_rate = individual_rate_ceiling(rate, checks, target) if individual else rate
     options = [
         {
             "rate": value,
             "name": name,
             "cycle": round(
-                max(target, checks / value if value else 0), 1
+                max(target, checks / individual_rate_ceiling(value, checks, target)
+                    if individual else checks / value if value else 0), 1
             ),
         }
         for value, name in ((0, "Fast"), (10, "Balanced"), (5, "Budget"))
     ]
-    cycle = round(max(target, checks / rate if rate else 0), 1)
+    cycle = round(max(target, checks / effective_rate if effective_rate else 0), 1)
     fresh_after = time.time() - max(120, cycle * 3)
     measured = []
     # Include each independent keyword, not just the last variant which wrote
@@ -131,6 +147,7 @@ def summary():
         "active": active,
         "checks": checks,
         "rate": rate,
+        "effective_rate_ceiling": effective_rate,
         "cycle": cycle,
         "target": target,
         "measured_checks": len(measured),
