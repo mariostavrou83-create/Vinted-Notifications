@@ -90,7 +90,11 @@ class RequestBudget:
             if auth_refused:
                 # Count one refusal per window, not one per in-flight worker.
                 # A longer upstream Retry-After always wins.
-                if now >= self.until or not self.refusal_delay:
+                if os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1":
+                    # Only a single session probe can run when the hold ends.
+                    # Keep the auth floor without stacking 2/4/5 minute waits.
+                    self.refusal_delay = 60
+                elif now >= self.until or not self.refusal_delay:
                     self.refusal_delay = min(300, max(60, 2 * self.refusal_delay))
                 seconds = max(seconds, self.refusal_delay)
             deadline = now + seconds
@@ -233,7 +237,10 @@ class RequestBudget:
             self.start_gradually()
             if deadline > now:
                 self.pause(deadline - now)
-            logger.info("Resuming gradual catalogue recovery: cooldown %.1fs", self.remaining())
+            if os.environ.get("MSJ_INDIVIDUAL_SEARCHES") == "1":
+                logger.info("Individual searches: restored hold %.2fs", self.remaining())
+            else:
+                logger.info("Resuming gradual catalogue recovery: cooldown %.1fs", self.remaining())
 
 
 budget = RequestBudget()
@@ -1005,15 +1012,21 @@ class Poller:
                     self.next_dispatch = (self.next_dispatch if early else now) + 1 / dispatch_rate
                     break
         if self.direct and now - self.last_exact_report >= 5:
+            # Count distinct validated reads, including the time lost to
+            # holds. A partial rotation never reports a full coverage time.
+            stamps = [read[0] for k, read in self.recent_reads.items() if k in queries]
+            coverage = (f"{now - min(stamps):.2f}s"
+                        if stamps and len(stamps) == len(queries) else "incomplete")
             logger.info(
                 "Individual search results: active=%s starts=%s last_5s_started=%s "
-                "last_5s_successful=%s last_5s_parents=%s inflight=%s hold=%.2fs",
+                "last_5s_successful=%s last_5s_parents=%s inflight=%s hold=%.2fs "
+                "distinct_successes=%s oldest_success_age=%s",
                 len(queries), self.individual_starts,
                 sum(now - start <= 5 for start in self.previous_start.values()),
-                sum(now - read[0] <= 5 for read in self.recent_reads.values()),
+                sum(now - stamp <= 5 for stamp in stamps),
                 len({queries[k][0] for k, read in self.recent_reads.items()
                      if k in queries and now - read[0] <= 5}),
-                len(self.pending), budget.remaining(),
+                len(self.pending), budget.remaining(), len(stamps), coverage,
             )
             self.last_exact_report = now
             self.individual_starts = 0

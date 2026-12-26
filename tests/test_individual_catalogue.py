@@ -95,6 +95,30 @@ class IndividualCatalogueTests(unittest.TestCase):
         self.assertFalse(self.catalogue.markets)
         self.assertGreater(self.budget.remaining(), 99)
 
+    def test_repeated_session_refusals_keep_one_minute_fallback_and_longer_headers(self):
+        client = self.client()
+        client.session.head.side_effect = [
+            response(307), response(403), response(403, "195"), response(403), response(403),
+        ]
+        with patch.object(polling.time, "monotonic", return_value=100) as clock:
+            for i, delay in enumerate((60, 60, 195, 60, 60)):
+                with self.assertRaises((requests.HTTPError, transport.CatalogueSessionUnavailable)):
+                    client.get("https://example.invalid/search")
+                self.assertEqual(self.budget.remaining(), delay)
+                clock.return_value += delay - 0.001
+                with self.assertRaises(polling.CoolingDown):
+                    client.get("https://example.invalid/search")
+                self.assertEqual(client.session.head.call_count, i + 1)
+                clock.return_value = self.budget.until
+        client.session.get.assert_not_called()
+        with patch.dict(os.environ, MSJ_INDIVIDUAL_SEARCHES="0"):
+            normal = polling.RequestBudget()
+            with patch.object(polling.time, "monotonic", return_value=100) as clock:
+                normal.pause_auth_refusal()
+                clock.return_value = normal.until
+                normal.pause_auth_refusal()
+                self.assertEqual(normal.remaining(), 120)
+
     def test_short_retry_after_is_exact_and_only_missing_values_use_fallback(self):
         first, second = self.client(), self.client()
         first.session.get.side_effect = [response(429, "7")]
