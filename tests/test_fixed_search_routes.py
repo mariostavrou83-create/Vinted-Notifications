@@ -11,8 +11,10 @@ from queue import Queue
 from unittest.mock import Mock, patch
 
 import requests
+import httpx
 
 import polling
+import fixed_catalogue_requester as fixed
 import resource_controls
 import search_proxy_routes as routes
 import search_settings
@@ -378,6 +380,51 @@ class FiveFixedSchedulerTests(FixedSchedulerFixture, unittest.TestCase):
         restarted.validate_active(dict.fromkeys(range(-100, 0)))
         self.assertAlmostEqual(restarted.until[2] - self.now, 113)
         self.assertTrue(all(restarted.until[i] <= self.now for i in (0, 1, 3, 4)))
+
+    def _exercise_transport_outage(self, errors):
+        began = self.now
+        assignments = dict(self.manager.assignments)
+        requests_seen = []
+        for index, error in enumerate(errors):
+            def fail(request, error=error, index=index):
+                requests_seen.append(index)
+                raise error("private fixed route details")
+
+            def client_factory(**kwargs):
+                kwargs.pop("proxy")
+                return httpx.Client(transport=httpx.MockTransport(fail), **kwargs)
+
+            requester = fixed.FixedGuestRequester("http://mock.invalid:8080", client_factory=client_factory)
+            self.addCleanup(requester.close)
+            requester.session.cookies.set("access_token_web", "guest")
+            with patch.object(fixed, "budget", self.budget), self.assertRaises(routes.SearchProxyUnavailable):
+                self.manager._run(index, lambda *_: requester.get(fixed.CATALOGUE), (), 96)
+            self.assertEqual(self.manager.until[index], began + 60)
+        self.assertEqual(requests_seen, list(range(len(errors))))
+        self.assertEqual(self.budget.remaining(), 0)
+        self.assertEqual(self.budget.rate_percent, 100)
+        self.tick(self.now)
+        self.advance(24)
+        affected = {q for q, index in assignments.items() if index < len(errors)}
+        self.assertEqual({q for _, q, _ in self.starts}, set(range(-100, 0)) - affected)
+        self.assertEqual(len({q for _, q, _ in self.starts}), 100 - 20 * len(errors))
+        self.assertEqual(self.manager.assignments, assignments)
+        self.assertEqual(self.budget.remaining(), 0)
+        self.assertTrue(all(index >= len(errors) for _, _, index in self.starts))
+        self.advance(40)
+        self.assertTrue(all(assignments[q] == index for _, q, index in self.starts))
+        self.assertTrue(any(q in affected for _, q, _ in self.starts))
+        self.assertTrue(all(at >= began + 60 for at, q, _ in self.starts if q in affected))
+        for index in range(5):
+            stamps = [at for at, _, route in self.starts if route == index]
+            self.assertTrue(all(b - a >= .5 - 1e-8 for a, b in zip(stamps, stamps[1:])))
+        self.assertTrue(all(b[0] - a[0] >= .1 - 1e-8 for a, b in zip(self.starts, self.starts[1:])))
+
+    def test_one_real_transport_timeout_holds_twenty_while_other_eighty_continue(self):
+        self._exercise_transport_outage([httpx.ReadTimeout])
+
+    def test_two_real_transport_failures_hold_forty_while_other_sixty_continue(self):
+        self._exercise_transport_outage([httpx.ReadTimeout, httpx.ConnectError])
 
     def test_provider_retry_after_still_stops_all_five_routes_and_halves_total_rate(self):
         self.tick(self.now)

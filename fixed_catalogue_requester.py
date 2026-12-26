@@ -137,13 +137,16 @@ class FixedGuestRequester:
                 if restricted_body(response.content):
                     self._refuse(response, "explicit_restriction")
                 return response
-        except httpx.ProxyError:
+        except httpx.ProxyError as exc:
+            logger.warning("Fixed catalogue transport failure: kind=%s", type(exc).__name__)
             raise ProxyError("Assigned fixed proxy connection failed") from None
-        except httpx.TimeoutException:
-            budget.pause(60)
+        except httpx.TimeoutException as exc:
+            logger.warning("Fixed catalogue transport failure: kind=%s", type(exc).__name__)
+            # The fixed-route owner applies its local wait. Transport failures
+            # are not a provider instruction to stop unrelated routes.
             raise Timeout("Fixed catalogue request timed out") from None
-        except httpx.HTTPError:
-            budget.pause(60)
+        except httpx.HTTPError as exc:
+            logger.warning("Fixed catalogue transport failure: kind=%s", type(exc).__name__)
             raise ConnectionError("Fixed catalogue transport failed") from None
 
     def get(self, url, params=None):

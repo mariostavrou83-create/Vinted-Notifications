@@ -179,22 +179,49 @@ class FixedCatalogueTests(unittest.TestCase):
         self.assertEqual(self.budget.remaining(), 0)
 
     def test_transport_errors_are_sanitized_without_replay(self):
-        for error, expected, held in ((httpx.ProxyError, requests.exceptions.ProxyError, False),
-                                      (httpx.ConnectError, requests.ConnectionError, True),
-                                      (httpx.ReadTimeout, requests.Timeout, True)):
+        for error, expected in ((httpx.ProxyError, requests.exceptions.ProxyError),
+                                (httpx.ConnectError, requests.ConnectionError),
+                                (httpx.RemoteProtocolError, requests.ConnectionError),
+                                (httpx.ReadError, requests.ConnectionError),
+                                (httpx.ConnectTimeout, requests.Timeout),
+                                (httpx.ReadTimeout, requests.Timeout),
+                                (httpx.WriteTimeout, requests.Timeout),
+                                (httpx.PoolTimeout, requests.Timeout)):
             with self.subTest(error=error):
                 budget = polling.RequestBudget()
                 with patch.object(fixed, "budget", budget):
                     requester = self.requester()
-                    with patch.object(requester.session, "stream", side_effect=error("user:secret@proxy")) as stream:
+                    with patch.object(requester.session, "stream", side_effect=error("user:secret@proxy")) as stream, self.assertLogs(
+                            fixed.logger, level="WARNING") as logs:
                         with self.assertRaises(expected) as caught:
                             requester.get(fixed.CATALOGUE)
                     self.assertNotIn("secret", str(caught.exception))
+                    self.assertIn(f"kind={error.__name__}", " ".join(logs.output))
+                    self.assertNotIn("secret", " ".join(logs.output))
                     self.assertEqual(stream.call_count, 1)
-                    self.assertEqual(budget.remaining() > 0, held)
+                    self.assertEqual(budget.remaining(), 0)
+
+    def test_mid_body_timeout_or_disconnect_does_not_turn_success_headers_into_shared_hold(self):
+        for error, expected in ((httpx.ReadTimeout, requests.Timeout),
+                                (httpx.ReadError, requests.ConnectionError)):
+            class InterruptedBody(httpx.SyncByteStream):
+                def __iter__(self):
+                    yield b'{"items":['
+                    raise error("private transport details")
+
+            with self.subTest(error=error), patch.object(
+                    self, "handler", return_value=httpx.Response(200, stream=InterruptedBody())):
+                requester = self.requester()
+                requester.session.cookies.set("access_token_web", "guest")
+                with self.assertRaises(expected) as caught:
+                    requester.get(fixed.CATALOGUE)
+                self.assertNotIn("private", str(caught.exception))
+                self.handler.assert_called_once()
+                self.assertEqual(self.budget.remaining(), 0)
+                self.assertEqual(self.budget.rate_percent, 100)
 
     def test_late_refusal_headers_keep_provider_wait_and_late_success_does_not_start_get(self):
-        for status in (403, 200):
+        for status in (401, 403, 429, 500, 503, 200):
             with self.subTest(status=status):
                 now = [100]
                 budget = polling.RequestBudget()
@@ -207,9 +234,9 @@ class FixedCatalogueTests(unittest.TestCase):
                 with patch.object(fixed, "budget", budget), patch.object(
                         fixed.time, "monotonic", side_effect=lambda: now[0]), patch.object(self, "handler", late):
                     self.requests.clear()
-                    with self.assertRaises(requests.HTTPError if status == 403 else requests.Timeout):
+                    with self.assertRaises(requests.HTTPError if status != 200 else requests.Timeout):
                         self.requester().get(fixed.CATALOGUE)
-                    self.assertEqual(budget.remaining(), 123 if status == 403 else 60)
+                    self.assertEqual(budget.remaining(), 123 if status != 200 else 0)
                     self.assertEqual([r.method for r in self.requests], ["HEAD"])
 
     def test_fixed_route_cannot_receive_account_or_other_market_requests(self):
