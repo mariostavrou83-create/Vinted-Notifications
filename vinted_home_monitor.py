@@ -777,7 +777,7 @@ class Monitor:
             return  # At most one account page per tick; release before any wait.
 
     def keep_home_handoff(self, role):
-        """Only an imminent, never-checked garment may retain the parse handoff."""
+        """An imminent unchecked card, except known exclusions, retains the handoff."""
         remaining = self.home_handoff.remaining()
         now = self.clock()
         pending = self.pending[role]
@@ -788,7 +788,7 @@ class Monitor:
         card = pending[0]
         identifier = str(card["id"])
         if (identifier in self.examined or identifier in self.recheck_until
-                or detail_priority(card) > 1):
+                or detail_priority(card) > 2):
             return False
         due = max(now, self.next_detail_at[role])
         if len(self.detail_reads[role]) >= MAX_DETAILS:
@@ -807,14 +807,15 @@ class Monitor:
         share = home_due and self.can_share_home_slots(role)
         if share and self.fast_home and self.target == 1 and pending:
             # Keep the ordinary six detail reads per minute. Spend an extra
-            # due Home slot on a never-checked likely garment while its original
-            # freshness deadline remains valid. The three-second window ranks
-            # new cards first; it must not strand an unchecked card after local
-            # contention or a short burst. This replaces, rather than adds, a GET.
+            # due Home slot on a never-checked card, except known exclusions,
+            # while its original freshness deadline remains valid. The
+            # three-second window ranks new cards first; it must not strand an
+            # unchecked card after local contention or a short burst. This
+            # replaces, rather than adds, a GET.
             card = pending[0]
             share = (str(card["id"]) not in self.recheck_until
                      and 0 <= now - card["_home_first_seen_at"] < MAX_AGE
-                     and detail_priority(card) <= 1)
+                     and detail_priority(card) <= 2)
         detail_slot = len(self.detail_reads[role]) < MAX_DETAILS or share
         listing_due = (
             pending and detail_slot

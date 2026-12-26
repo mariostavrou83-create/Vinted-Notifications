@@ -29,10 +29,12 @@ checks still apply at the final send. Shared copies retain their photo and group
 purchase controls. Telegram pacing and Retry-After are unchanged; ambiguous
 read/write failures still use the existing retry policy.
 
-Unchecked likely garments retain eligibility to use a due Home refresh slot
-after their first three seconds. Previously, local account contention or a
-short burst could strand them until the next ordinary detail allowance. New
-cards retain sorting priority, the original verification deadline is unchanged,
+Unchecked cards without a known exclusion retain eligibility to use a due Home
+refresh slot after their first three seconds. This includes cards whose category
+or garment description is incomplete; those still require full listing
+verification. Previously, local account contention, a short burst or an
+unrecognized garment clue could strand them until the next ordinary detail
+allowance. New cards retain sorting priority, the original verification deadline is unchanged,
 and a substituted detail request replaces a Home request. Expired cards and
 rechecks cannot use this allowance; provider backoffs and purchase priority
 continue to apply.

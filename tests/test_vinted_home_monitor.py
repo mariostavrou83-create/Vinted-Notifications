@@ -405,7 +405,8 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
 
         self.fetch.side_effect = fetch
         home.parse_listing.side_effect = details
-        old = [dict(self.item, id=str(i), url=f"{home.buyer.BASE}/items/{i}-jacket")
+        old = [dict(self.item, id=str(i), title="Vintage piece", category_ids=[],
+                    url=f"{home.buyer.BASE}/items/{i}-vintage-piece")
                for i in range(700, 724)]
         other = dict(self.item, id="999", category_ids=[], title="Trainers",
                      url=f"{home.buyer.BASE}/items/999-trainers")
@@ -749,25 +750,110 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.fetch.call_count, calls)
 
     @patch.dict(os.environ, MSJ_HOME_FAST="1")
-    def test_delayed_extra_detail_slot_does_not_admit_expired_cards_or_rechecks(self):
+    def test_unknown_card_at_thirteen_seconds_borrows_home_slot_and_keeps_bounded_handoff(self):
+        import vinted_home_handoff as handoff
         home.controls.save_target("1")
         self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.home_handoff = handoff.HomeHandoff(clock=lambda: self.now)
+        self.addCleanup(self.worker.home_handoff.close)
+        self.worker.verified_ids["seller"] = "111"
+        unknown = dict(self.item, title="Vintage adidas zip up", category_ids=[],
+                       url=f"{home.buyer.BASE}/items/500-vintage-adidas-zip-up")
+        self.assertEqual(home.detail_priority(unknown), 2)
+        home.parse_home.return_value["items"] = [unknown]
+        self.worker.tick()
+        self.worker.detail_reads["seller"].extend([999] * home.MAX_DETAILS)
+        original = dict(self.worker.pending["seller"][0])
+        self.assertTrue(self.worker.keep_home_handoff("seller"))
+        self.assertTrue(handoff.active("111"))
+        self.assertEqual(self.worker.home_handoff.until, 1003)
+
+        # The ordinary six-detail allowance stays full until 1059. An unknown
+        # card must use the next due Home slot rather than wait for that minute.
+        self.now = 1013
+        self.age["checked_at"] = self.now
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        self.worker.tick()
+        self.assertEqual([call.args[1] for call in self.fetch.call_args_list],
+                         [home.buyer.BASE + "/", unknown["url"]])
+        self.assertEqual(list(self.worker.page_reads["seller"]), [1000, 1013])
+        self.assertEqual(len(self.worker.detail_reads["seller"]), home.MAX_DETAILS + 1)
+        self.assertEqual(self.worker.next_home["seller"], 1014)
+        self.assertEqual(original["_home_first_seen_at"], 1000)
+        self.assertEqual(original["_home_verify_until"], 1180)
+        self.assertFalse(handoff.active("111"))
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+        self.now = 1013.5
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 2)
+        self.now = 1014
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_args.args, ("seller", home.buyer.BASE + "/"))
+        self.assertEqual(self.fetch.call_count, 3)
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_unknown_shared_card_still_needs_verified_category_size_and_fresh_age(self):
+        home.controls.save_target("1")
+        unknown = dict(self.item, title="Vintage adidas zip up", category_ids=[],
+                       url=f"{home.buyer.BASE}/items/500-vintage-adidas-zip-up")
+        cases = (
+            ("other category", dict(self.item, category_ids=["5"]), self.age),
+            ("excluded size", dict(self.item, size_title="XXL"), self.age),
+            ("unverified age", self.item, {"verified": False}),
+            ("expired age", self.item, dict(self.age, max_age_seconds=181)),
+        )
+        for reason, item, age in cases:
+            with self.subTest(reason=reason):
+                self.now = 1000
+                self.fetch.reset_mock()
+                self.fetch.side_effect = lambda role, url: ("page", self.now)
+                home.parse_home.return_value["items"] = [unknown]
+                self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+                self.worker.tick()
+                self.worker.detail_reads["seller"].extend([999] * home.MAX_DETAILS)
+                self.now = 1013
+                with patch.object(home, "parse_listing", return_value={"item": item, "age": age}):
+                    self.worker.tick()
+                self.assertEqual(self.fetch.call_args.args, ("seller", unknown["url"]))
+                self.assertFalse(self.rows())
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_delayed_extra_detail_slot_does_not_admit_expired_cards_or_rechecks(self):
+        import vinted_home_handoff as handoff
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.home_handoff = handoff.HomeHandoff(clock=lambda: self.now)
+        self.addCleanup(self.worker.home_handoff.close)
+        self.worker.verified_ids["seller"] = "111"
+        home.parse_home.return_value["items"] = [dict(
+            self.item, title="Vintage adidas zip up", category_ids=[],
+            url=f"{home.buyer.BASE}/items/500-vintage-adidas-zip-up")]
         self.worker.tick()
         self.worker.detail_reads["seller"].extend([999] * home.MAX_DETAILS)
         card = self.worker.pending["seller"][0]
         self.now = 1010
+        self.worker.home_handoff.begin("111")
         self.assertEqual(self.worker.fast_stage("seller", self.now), "listing")
+        self.assertTrue(self.worker.keep_home_handoff("seller"))
+        card["title"] = "Trainers"
+        self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
+        self.assertFalse(self.worker.keep_home_handoff("seller"))
+        card["title"] = "Vintage adidas zip up"
         self.worker.recheck_until[card["id"]] = 1180
         self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
+        self.assertFalse(self.worker.keep_home_handoff("seller"))
         self.worker.recheck_until.clear()
         self.worker.detail_retry_at["seller"] = 1020
         self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
+        self.assertFalse(self.worker.keep_home_handoff("seller"))
         self.worker.detail_retry_at["seller"] = 0
         self.worker.rate_limit_level["seller"] = 1
         self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
+        self.assertFalse(self.worker.keep_home_handoff("seller"))
         self.worker.rate_limit_level["seller"] = 0
         card["_home_verify_until"] = 1011
         self.now = 1011
+        self.assertFalse(self.worker.keep_home_handoff("seller"))
         self.assertEqual(self.worker.fast_stage("seller", self.now), "home")
         self.assertFalse(self.worker.pending["seller"])
         self.assertFalse(self.rows())
