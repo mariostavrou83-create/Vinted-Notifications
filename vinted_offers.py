@@ -907,17 +907,35 @@ def _continue_inquiries():
     return os.getenv("MSJ_OFFERS_CONTINUE") == "1"
 
 
-def _next_inquiry(conn, account_id, at):
-    # A rejected chat is not a successful offer. Still space out attempts
-    # across restarts and slow down if several different buyers are blocked.
-    count = conn.execute(
-        """SELECT COUNT(*) FROM vinted_offer_jobs WHERE account_id=?
-        AND status='skipped' AND reason='inquiry_review' AND checked_at>MAX(?,
-        COALESCE((SELECT MAX(sent_at) FROM vinted_offer_jobs
-        WHERE account_id=? AND status='sent'),0))""",
-        (account_id, at - 3600, account_id),
-    ).fetchone()[0]
-    return at + min(900, SEND_GAP * 2 ** min(3, max(0, count - 1)))
+def _restore_offer_spacing(conn, config, now):
+    """Remove only a previous worker's cumulative declined-chat timer."""
+    if (not _continue_inquiries() or config["mode"] != "live" or config["pause_reason"]
+            or config["next_send"] <= now or retry_deadline(config) > now):
+        return
+    # An exact match to the generated timer AND its last recorded action
+    # is required. Keep rate limits, manual holds, send leases and any other
+    # reservation intact, including longer waits made during this read.
+    row = conn.execute(
+        """SELECT j.checked_at,j.id FROM vinted_offer_jobs j JOIN vinted_offer_events e
+        ON j.id=e.job_id WHERE e.id=(SELECT MAX(id) FROM vinted_offer_events)
+        AND e.action='skipped' AND e.reason='inquiry_review' AND e.happened=j.checked_at
+        AND j.account_id=? AND j.status='skipped' AND j.reason='inquiry_review'
+        AND j.conversation_id IS NULL AND j.transaction_id IS NULL AND j.offer_id IS NULL
+        AND j.sent_at IS NULL AND j.checked_at<=? AND j.checked_at>COALESCE(?,0)
+        AND NOT EXISTS (SELECT 1 FROM vinted_offer_jobs WHERE account_id=?
+                        AND status IN ('sending','uncertain'))""",
+        (config["account_id"], now, config["last_sent"], config["account_id"]),
+    ).fetchone()
+    if not row or config["next_send"] not in (row[0]+360, row[0]+720, row[0]+900):
+        return
+    if conn.execute(
+        """UPDATE vinted_offer_settings SET next_send=?
+        WHERE id=1 AND mode='live' AND revision=? AND next_send=? AND pause_reason=''
+        AND cooldown_until<=? AND renewal_retry_until<=? AND account_id=?""",
+        (row[0]+SEND_GAP, config["revision"], config["next_send"], now, now, config["account_id"]),
+    ).rowcount:
+        event(conn, "spacing_restored", "inquiry_review", row[1], now)
+        logger.info("Vinted offers restored normal spacing after skipped chat")
 
 
 def _hold_declined_inquiry(job, config, now):
@@ -937,7 +955,7 @@ def _hold_declined_inquiry(job, config, now):
             if _continue_inquiries():
                 # Only this precise pre-offer rejection takes this path.
                 # Account errors, challenges and server waits are separate.
-                next_attempt = _next_inquiry(conn, config["account_id"], now)
+                next_attempt = now + SEND_GAP
                 conn.execute(
                     """UPDATE vinted_offer_settings SET next_send=MAX(next_send,?)
                     WHERE id=1 AND account_id=?""", (next_attempt, config["account_id"]),
@@ -1099,7 +1117,7 @@ def _recover_auth(conn, now):
         if chat_only:
             # Normal session verification must still succeed for this seller
             # before the live worker may claim the next eligible job.
-            next_attempt = _next_inquiry(conn, config["account_id"], control["happened"])
+            next_attempt = control["happened"] + SEND_GAP
             conn.execute(
                 """UPDATE vinted_offer_settings SET next_send=MAX(next_send,?),
                 next_scan=0,scan_page=1,scan_latest=0 WHERE id=1""", (next_attempt,),
@@ -1136,6 +1154,7 @@ def _recover(now):
         config = conn.execute(
             "SELECT * FROM vinted_offer_settings WHERE id=1"
         ).fetchone()
+        _restore_offer_spacing(conn, config, now)
         if config["cooldown_recovery_version"] < 1:
             # Upgrade only an automatic legacy cooldown with a recorded active
             # mode. A manual pause, account change or uncertain write stays put.

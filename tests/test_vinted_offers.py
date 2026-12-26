@@ -1076,7 +1076,7 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
             if path == "/messaging/main/inquiries":
                 raise buyer.BuyerError("no", 403, reason="forbidden", stage="inquiry_post")
         self.client.fail = reject
-        for delay in (offers.SEND_GAP, 2 * offers.SEND_GAP):
+        for delay in (offers.SEND_GAP, offers.SEND_GAP):
             self.worker.tick()
             self.assertEqual(offers.state()["mode"], "live")
             self.assertEqual(offers.state()["next_send"], self.now + delay)
@@ -1091,6 +1091,27 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(len(self.client.writes()), 1)
         self.assertEqual([body["receiver_id"] for _, path, body in self.client.calls
                           if path == "/messaging/main/inquiries"], ["222", "223", "224"])
+
+    @patch.dict("os.environ", MSJ_OFFERS_CONTINUE="1")
+    def test_only_cumulative_chat_spacing_can_return_to_one_normal_slot(self):
+        self.enable()
+        self.add()
+        job = self.worker.claim(offers.state())
+        offers._hold_declined_inquiry(job, offers.state(), self.now)
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_offer_settings SET next_send=?,cooldown_until=?",
+                         (NOW+720, NOW+450))
+        offers._recover(NOW+10)
+        self.assertEqual(offers.state()["next_send"], NOW+720)
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_offer_settings SET next_send=?,cooldown_until=0", (NOW+725,))
+        offers._recover(NOW+20)
+        self.assertEqual(offers.state()["next_send"], NOW+725)
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("UPDATE vinted_offer_settings SET next_send=?", (NOW+720,))
+        offers._recover(NOW+30)
+        self.assertEqual(offers.state()["next_send"], NOW+offers.SEND_GAP)
+        self.assertEqual(self.jobs()[0]["status"], "skipped")
 
     def test_continuation_upgrades_only_recorded_declined_chat(self):
         self.declined_chat()
