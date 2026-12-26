@@ -46,6 +46,7 @@ def _card(row, since, now):
         return None
     card = Card({"id": match[1], "title": title, "brand_title": brand,
                  "price": {"amount": price, "currency_code": "GBP"}})
+    card.first_seen_at = seen
     return card if card.price and card.words else None
 
 

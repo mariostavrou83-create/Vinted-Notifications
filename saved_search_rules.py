@@ -51,8 +51,12 @@ class Card:
         self.brand_id = _id(getattr(item, "brand_id", raw.get("brand_id")))
         self.label = " ".join(_tokens(getattr(item, "brand_title", raw.get("brand_title"))))
         brand = frozenset(self.label.split())
-        self.title = brand.union(_tokens(getattr(item, "title", raw.get("title"))))
-        self.description = brand.union(_tokens(raw.get("description")))
+        title = _tokens(getattr(item, "title", raw.get("title")))
+        description = _tokens(raw.get("description"))
+        self.seller_title = " " + " ".join(title) + " "
+        self.seller_description = " " + " ".join(description) + " "
+        self.title = brand.union(title)
+        self.description = brand.union(description)
         self.words = self.title | self.description
         price = raw.get("price")
         if not isinstance(price, dict):
@@ -82,6 +86,17 @@ class _Rule:
     minimum: int
     maximum: int
     filters: tuple
+    phrase: str
+
+    def evidence(self, card):
+        """Literal matches use the same word boundaries as the seller-text check."""
+        if not self.phrase:
+            return 0
+        if self.phrase in card.seller_title:
+            return 2
+        if self.phrase in card.seller_description:
+            return 1
+        return 0
 
     def score(self, card, labels):
         """Missing card fields never establish a match. Exact checks decide."""
@@ -153,5 +168,6 @@ def _compile(url):
     brands = _ids(params.get("attribute_ids[brand]"))
     if not all(filters.values()) or ("attribute_ids[brand]" in params and not brands):
         return None
-    words = frozenset(_tokens(params.get("search_text")))
-    return _Rule(parts.netloc, brands, words, low, high, tuple(filters.items()))
+    sequence = _tokens(params.get("search_text"))
+    phrase = " " + " ".join(sequence) + " " if sequence else ""
+    return _Rule(parts.netloc, brands, frozenset(sequence), low, high, tuple(filters.items()), phrase)

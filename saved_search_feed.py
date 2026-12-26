@@ -8,6 +8,7 @@ return the listing and pass the usual filtering and freshness checks.
 import os
 from collections import Counter, deque
 from dataclasses import dataclass
+from itertools import pairwise
 from urllib.parse import urlencode
 
 from logger import get_logger
@@ -18,6 +19,8 @@ logger = get_logger(__name__)
 PAGE_SIZE = 96
 SCREEN_SECONDS = 3.35  # Seven paced slots at two per second, four on warm-up.
 HINT_SECONDS = 12
+# Reserve time for the confirming catalogue response and the Telegram write.
+FRESH_SECONDS = 2.25
 
 
 def common_page(host, rules, *, wide=False):
@@ -94,6 +97,10 @@ class Hint:
     revision: int
     peer: bool = False
     home: bool = False
+    evidence: int = 0
+
+    def rank(self, now):
+        return (now - self.at <= FRESH_SECONDS, self.evidence, self.score, self.at, self.item_id)
 
 
 class SavedSearchFeed:
@@ -111,8 +118,11 @@ class SavedSearchFeed:
         self.next_page = 0.0
         self.retry_at = 0.0
         self.last_change = None
+        self.stalled = False
         self.fifo_left = 0
         self.fast_confirm = os.environ.get("MSJ_FAST_SAVED_ALERTS") == "1"
+        self.opportunity = os.environ.get("MSJ_SEARCH_OPPORTUNITY") == "1"
+        self.change_times = {}
         self.batch_ids = set()
         self.needs_exact = True
         self.stats = Counter()
@@ -169,9 +179,13 @@ class SavedSearchFeed:
 
     def reset(self):
         self.hints.clear()
+        self.change_times.clear()
+        self.batch_ids.clear()
+        self.fifo_left = 0
         self.history.clear()
         self.previous.clear()
         self.last_page = self.last_change = None
+        self.stalled = False
         self.gaps = 0
         self.exact_left = 0
 
@@ -179,14 +193,27 @@ class SavedSearchFeed:
         return (bool(self.url) and not self.needs_exact and self.exact_left == 0
                 and now >= max(self.next_page, self.retry_at))
 
-    def start(self, now, rate):
-        # When consecutive pages repeatedly fail to overlap, sample more
-        # frequently within the same budget. Leave at least three exact slots.
+    def start(self, now, rate, *, recovering=False):
+        # Count actual exact starts between shared pages, never timer credits.
         if self.blended:
-            # Five starts cover both pages and three ordinary searches. Use
-            # actual dispatched slots rather than timer credits after delays.
-            # A single page needs only one of those five slots.
-            if len(self.scopes) == 1:
+            if self.opportunity and (recovering or self.stalled):
+                # Keep a probe even when the provider returns identical IDs.
+                self.exact_left = 3
+            elif self.opportunity and rate >= 2:
+                times = self.change_times.get(self.url, ())
+                # Only predict a quiet interval after two consistent updates
+                # on this same page. Keep sampling so a shift is reversible.
+                periodic = len(times) == 3 and all(
+                    105 <= b - a <= 135 for a, b in pairwise(times)
+                )
+                if periodic and now - times[-1] < 90:
+                    self.exact_left = 3
+                    self.stats["quiet"] += 1
+                else:
+                    # Two scopes alternate with exact checks. A one-scope
+                    # installation needs only one shared read in four.
+                    self.exact_left = 1 if len(self.scopes) > 1 else 3
+            elif len(self.scopes) == 1:
                 self.exact_left = 4
             else:
                 self.exact_left = 1 if self.url == next(iter(self.scopes)) else 2
@@ -227,12 +254,17 @@ class SavedSearchFeed:
         fresh = ids.difference(*self.history)
         if fresh or self.last_change is None:
             self.last_change = now
+            self.stalled = False
         elif now - self.last_change >= 150:
-            # An empty or frozen feed is wasting checks. Probe again later.
-            self.retry_at = now + 120
-            self.stats["stalls"] += 1
-            self.reset()
-            return
+            if not self.stalled:
+                self.stats["stalls"] += 1
+            if self.opportunity and self.blended:
+                # Do not discard the next fresh batch as a new baseline.
+                self.stalled = True
+            else:
+                self.retry_at = now + 120
+                self.reset()
+                return
 
         # The initial page and the first after a pause establish a baseline.
         source_url = self.url
@@ -250,6 +282,8 @@ class SavedSearchFeed:
         self.history.append(ids)
         if prior is None:
             return
+        if self.opportunity and ids - prior[1]:
+            self.change_times.setdefault(source_url, deque(maxlen=3)).append(now)
         unscreened = fresh.difference(*self.peer_history)
         cards = [Card(item) for item in page if int(item.id) in unscreened]
         self.stats["new"] += len(fresh)
@@ -269,7 +303,7 @@ class SavedSearchFeed:
             self.stats["home_pages"] += int(self.home.last_page != page)
             if cards:
                 self.stats["home_new"] += len(cards)
-                self._match(cards, queries, states, now, home=True)
+                self._match(cards, queries, states, now, home=True, wall=wall)
         except Exception as exc:  # noqa: BLE001
             self.home_retry_at = now + 60
             self.home = None
@@ -294,7 +328,7 @@ class SavedSearchFeed:
         self.stats["peer_new"] += len(fresh)
         self._match(cards, queries, states, now, source_url=url)
 
-    def _match(self, cards, queries, states, now, source_url=None, group_url=None, home=False):
+    def _match(self, cards, queries, states, now, source_url=None, group_url=None, home=False, wall=None):
         origin = compile_rule(group_url or source_url)
         if cards:
             if self.last_signal is not None:
@@ -322,9 +356,19 @@ class SavedSearchFeed:
                 score = rule.score(card, self.labels)
                 if score and group_url and q in self.scopes[group_url]:
                     score += 3
-                if score and (not best or (score, card.id) > (best.score, best.item_id)):
-                    best = Hint(now, score, card.id, state["url"], state["revision"],
-                                peer=bool(source_url), home=home)
+                if not score:
+                    continue
+                at = now
+                if self.opportunity and wall is not None:
+                    at -= max(0.0, wall - getattr(card, "first_seen_at", wall))
+                hint = Hint(at, score, card.id, state["url"], state["revision"],
+                            peer=bool(source_url), home=home,
+                            evidence=rule.evidence(card) if self.opportunity else 0)
+                if best and best.item_id == hint.item_id:
+                    continue  # Never reset the clock for a second sighting.
+                if not best or (hint.rank(now) > best.rank(now) if self.opportunity
+                                else (score, card.id) > (best.score, best.item_id)):
+                    best = hint
                     self.hints[q] = best
                     self.stats["hints"] += 1
 
@@ -336,20 +380,21 @@ class SavedSearchFeed:
             and now - hint.at <= HINT_SECONDS
         )
 
-    def prioritise(self, eligible, queries, states, failures, now):
+    def prioritise(self, eligible, queries, states, failures, now, *, urgent_only=False, rapid=False):
         # A provider update often contains multiple new listings at once.
         # Up to three different strong candidates may take consecutive *existing*
-        # slots, then repay two ordinary reads per promotion before starting
-        # another batch. Never change the network clock or retry a failed query.
+        # slots, then repay one ordinary read for a literal match at full speed,
+        # two otherwise. This function never sends or retries a request.
         if not self.fifo_left:
             self.batch_ids.clear()
         if self.fifo_left and (
             not self.fast_confirm or len(self.batch_ids) >= 3 or not self.hints
         ):
-            self.fifo_left -= 1
-            return
+            if not urgent_only:
+                self.fifo_left -= 1
+            return False
         if not self.hints:
-            return
+            return False
         candidates = []
         for index, (_, _, q) in enumerate(eligible):
             hint = self.hints.get(q)
@@ -359,19 +404,29 @@ class SavedSearchFeed:
                     or not self.current(hint, states.get(q), now)):
                 del self.hints[q]
                 continue
-            if self.fifo_left and (hint.score < STRONG_HINT or hint.item_id in self.batch_ids
-                                   or now - hint.at > 2.5):
+            if urgent_only and (not hint.evidence or now - hint.at > FRESH_SECONDS):
                 continue
-            candidates.append((-hint.score, hint.at, index))
+            if self.fifo_left and ((hint.score < STRONG_HINT and not hint.evidence)
+                                   or hint.item_id in self.batch_ids or now - hint.at > 2.5):
+                continue
+            key = (tuple(-x for x in hint.rank(now)) if self.opportunity
+                   else (-hint.score, hint.at))
+            candidates.append((key, index))
         if candidates:
-            index = min(candidates)[2]
+            index = min(candidates)[1]
             if index:
                 eligible.insert(0, eligible.pop(index))
-                self.batch_ids.add(self.hints[eligible[0][2]].item_id)
-                self.fifo_left += 2
+                winner = self.hints[eligible[0][2]]
+                self.batch_ids.add(winner.item_id)
+                self.fifo_left += 1 if rapid and winner.evidence else 2
                 self.stats["promoted"] += 1
-                return
-        self.fifo_left = max(0, self.fifo_left - 1)
+                return True
+            if self.fifo_left:
+                self.fifo_left -= 1
+            return True
+        if not urgent_only:
+            self.fifo_left = max(0, self.fifo_left - 1)
+        return False
 
     def dispatched(self, group, now):
         hints = [self.hints.pop(q) for q in group if q in self.hints]
@@ -423,7 +478,7 @@ class SavedSearchFeed:
             "hints=%s promoted=%s verified=%s confirmed=%s within_5s=%s errors=%s "
             "peer_new=%s peer_confirmed=%s fresh_gap_max=%.2fs last_new=%.2fs groups=%s "
             "cycle_max=%.3fs cycles=%s cycle_mean=%.3fs over_3s=%s within_3s=%s "
-            "home_pages=%s home_new=%s home_confirmed=%s",
+            "home_pages=%s home_new=%s home_confirmed=%s early=%s quiet=%s recovery_pages=%s",
             len(self.rules), total, self.parents, sum(bool(r.words) for r in self.rules.values()),
             len(self.labels), s["pages"], s["changed"], s["cards"], s["new"],
             s["brand_ids"], s["checks"], len(self.intervals),
@@ -435,6 +490,7 @@ class SavedSearchFeed:
             s["cycle_max"], len(self.cycles), sum(self.cycles) / max(1, len(self.cycles)),
             sum(c > 3 for c in self.cycles), s["within3"], s["home_pages"],
             s["home_new"], s["home_confirmed"],
+            s["early"], s["quiet"], s["recovery_pages"],
         )
         self.cycles.clear()
         self.intervals.clear()

@@ -780,8 +780,21 @@ class Poller:
             # this actual start and recheck for refusals received mid-tick.
             now = time.monotonic()
             dispatch_rate = budget.dispatch_rate(ceiling, now)
+        # Bring only the next confirmation forward by at most 250ms. Repay
+        # the time on the following start. No overlap, catch-up or extra
+        # capacity during provider recovery or an owner-configured rate.
+        opportunity = bool(self.feed and self.feed.url and self.feed.opportunity)
+        early = bool(
+            opportunity and not self.request_rate and dispatch_rate == 2
+            and budget.rate_percent == 100 and not self.backoff_target
+            and budget.last_valid_start >= budget.until
+            and self.next_dispatch - 0.25 <= now < self.next_dispatch
+            and not self.pending and not self.feed_pending and self.feed.hints
+            and self.feed.last_page is not None and 0 <= now - self.feed.last_page <= 0.25
+            and not self.feed.due(now)
+        )
         if not budget.remaining() and (
-            not dispatch_rate or now >= self.next_dispatch
+            not dispatch_rate or now >= self.next_dispatch or early
         ):
             # Eligible retries retain their original deadline priority. An
             # isolated slow response must not go behind a whole extra cycle.
@@ -806,19 +819,33 @@ class Poller:
                 slots and self.feed and self.feed.url and dispatch_rate
                 and budget.last_valid_start >= budget.until
             ):
-                if (dispatch_rate >= 1 and budget.rate_percent == 100
-                        and not self.backoff_target and self.feed.due(now)):
+                recovering = bool(budget.rate_percent < 100 or self.backoff_target)
+                # Only after the server's wait has expired and a healthy
+                # sequence of exact reads. Share the reduced capacity instead
+                # of suspending discovery for the entire rate restoration.
+                recovered_reads = (opportunity and budget.auth_healthy_since is not None
+                                   and budget.last_valid_start - budget.auth_healthy_since >= 5
+                                   and now - budget.last_valid_start <= 5)
+                if (dispatch_rate >= 1 and (not recovering or recovered_reads)
+                        and self.feed.due(now)):
                     # Share the same worker, authenticated session and dispatch
                     # clock. Never send this page to the ordinary item queue.
-                    query, size = self.feed.start(now, dispatch_rate)
+                    query, size = self.feed.start(now, dispatch_rate, recovering=recovering)
+                    if recovering:
+                        self.feed.stats["recovery_pages"] += 1
                     future = self.executor.submit(self.fetch, query, size)
                     self.feed_pending = (future, now, query[1])
                     self.next_dispatch = now + 1 / dispatch_rate
                     slots = 0
                 elif eligible:
-                    self.feed.prioritise(
-                        eligible, queries, self.processing_states, self.failures, now
+                    selected = self.feed.prioritise(
+                        eligible, queries, self.processing_states, self.failures, now,
+                        urgent_only=early, rapid=opportunity and not recovering and dispatch_rate == 2,
                     )
+                    if early and not selected:
+                        slots = 0
+                    elif early:
+                        self.feed.stats["early"] += 1
             if slots and eligible and budget.auth_rate:
                 self._select_recheck(eligible, now)
             for _, _, query_id in eligible[:slots]:
@@ -848,7 +875,7 @@ class Poller:
                 self.rotation_slots = min(3, self.rotation_slots + 1)
                 # One global slot, with no burst credits after idle time or errors.
                 if dispatch_rate:
-                    self.next_dispatch = now + 1 / dispatch_rate
+                    self.next_dispatch = (self.next_dispatch if early else now) + 1 / dispatch_rate
                     break
         if now - self.last_report >= 30:
             if self.feed and self.feed.url:
