@@ -603,6 +603,82 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(list(self.worker.page_reads["seller"]), [1005])
         self.assertEqual(self.status()["code"], "checked")
 
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_one_second_local_lock_retry_is_bounded_and_reports_at_most_once_per_second(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        home.parse_home.return_value["items"] = []
+        self.fetch.side_effect = home.buyer.BuyerError("Local account lock", reason="busy")
+        with patch.object(home.logger, "info") as log:
+            for i in range(14):
+                self.worker.tick()
+                self.assertFalse(self.worker.page_reads["seller"])
+                delay = 0.15 if i < 12 else 1
+                self.assertAlmostEqual(self.worker.wait_seconds(), delay)
+                if i == 5:
+                    self.assertEqual(self.status()["checked_at"], 1000)
+                self.now += delay / 2
+                self.worker.tick()
+                self.assertEqual(self.fetch.call_count, i + 1)
+                self.now = self.worker.retry_at["seller"]
+            self.assertEqual(sum(call.args[0] == home.STATUS_LOG for call in log.call_args_list), 3)
+        self.fetch.side_effect = lambda role, url: ("page", self.now)
+        self.worker.tick()
+        first = self.now
+        self.assertEqual(list(self.worker.page_reads["seller"]), [first])
+        self.assertAlmostEqual(self.worker.wait_seconds(), 1)
+        self.now += 0.9
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 15)
+        self.now = first + 1
+        self.fetch.side_effect = home.buyer.BuyerError("Owner purchase waiting", reason="busy")
+        self.worker.tick()
+        self.assertAlmostEqual(self.worker.wait_seconds(), 0.15)
+        self.assertEqual(list(self.worker.page_reads["seller"]), [first])
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_local_lock_releases_borrowed_detail_slot_then_rechecks_the_same_card_once(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.tick()
+        self.worker.detail_reads["seller"].extend([999] * home.MAX_DETAILS)
+        self.now = 1001
+        self.fetch.side_effect = [home.buyer.BuyerError("Purchase waiting", reason="busy"),
+                                  ("page", 1001.15)]
+        self.worker.tick()
+        self.assertAlmostEqual(self.worker.wait_seconds(), 0.15)
+        self.assertEqual(len(self.worker.detail_reads["seller"]), home.MAX_DETAILS)
+        self.assertEqual(list(self.worker.page_reads["seller"]), [1000])
+        self.now = self.worker.retry_at["seller"]
+        self.worker.tick()
+        self.assertEqual([call.args[1] for call in self.fetch.call_args_list[1:]], [self.item["url"]] * 2)
+        self.assertAlmostEqual(self.worker.next_home["seller"], self.now + 1)
+        self.assertEqual(len(self.worker.detail_reads["seller"]), home.MAX_DETAILS + 1)
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+
+    @patch.dict(os.environ, MSJ_HOME_FAST="1")
+    def test_busy_with_http_wait_uses_provider_deadline_not_local_retries(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.fetch.side_effect = home.buyer.BuyerError("Provider", status=429, reason="busy", retry_after=130)
+        self.worker.tick()
+        self.assertEqual(self.status()["retry_at"], 1130)
+        self.assertEqual(self.status()["code"], "rate_limited")
+        self.assertEqual(list(self.worker.page_reads["seller"]), [1000])
+        self.now = 1129
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 1)
+
+    def test_short_local_retry_requires_both_opt_in_and_one_second_target(self):
+        for flag, target in (("0", "1"), ("1", "3")):
+            home.controls.save_target(target)
+            with patch.dict(os.environ, MSJ_HOME_FAST=flag):
+                self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+            self.fetch.side_effect = home.buyer.BuyerError("Local account lock", reason="busy")
+            self.worker.tick()
+            self.assertEqual(self.worker.retry_at["seller"], self.now + 1)
+            self.now += 1
+
     def test_provider_cooldown_survives_worker_restart(self):
         self.fetch.side_effect = home.buyer.BuyerError(
             "private challenge", reason="rate_limited", status=429, retry_after=1800

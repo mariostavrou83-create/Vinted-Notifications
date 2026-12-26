@@ -1038,6 +1038,36 @@ class OfferTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(len(self.client.writes()), 1)
 
     @patch.dict("os.environ", MSJ_OFFERS_CONTINUE="1")
+    def test_dedicated_seller_waits_briefly_for_home_and_honours_racing_pause(self):
+        from contextlib import contextmanager
+        self.enable()
+        self.add()
+        waits = []
+        @contextmanager
+        def local_lock(*, wait_seconds):
+            waits.append(wait_seconds)
+            offers.pause("")
+            yield
+        with patch.object(offers, "seller_role", return_value="seller"), patch.object(
+                offers.buyer, "exclusive", local_lock):
+            self.worker.tick()
+        self.assertEqual(waits, [1.0])
+        self.factory.assert_not_called()
+        self.assertEqual(offers.state()["mode"], "paused")
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+
+    @patch.dict("os.environ", MSJ_OFFERS_CONTINUE="1")
+    def test_shared_buyer_never_gets_offer_lock_priority(self):
+        from contextlib import nullcontext
+        self.enable()
+        self.add()
+        with patch.object(offers, "seller_role", return_value="buyer"), patch.object(
+                offers.buyer, "exclusive", return_value=nullcontext()) as lock:
+            self.worker.tick()
+        lock.assert_called_once_with(wait_seconds=0)
+        self.assertEqual(self.jobs()[0]["status"], "sent")
+
+    @patch.dict("os.environ", MSJ_OFFERS_CONTINUE="1")
     def test_held_inquiries_leave_live_queue_paced_and_never_repeat(self):
         self.enable(history="three_months")
         for n in range(3):

@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 import vinted_seller as buyer
 from search_settings import connection
-from vinted_accounts import seller_table as account_table, seller_verified_after
+from vinted_accounts import seller_role, seller_table as account_table, seller_verified_after
 from vinted_buyer_priority import yield_to_purchase
 from vinted_offer_inquiries import checked_inquiry, conversation_id
 
@@ -1957,8 +1957,16 @@ class OfferWorker:
                         return
         client = None
         try:
-            with buyer.exclusive():
+            # On a dedicated seller connection a Home read can coincide
+            # with every five-second poll. Wait briefly for the local lock
+            # instead of losing the whole turn. A shared buyer connection
+            # must never register an offer as a waiting purchase.
+            wait = 1.0 if (_continue_inquiries() and config["mode"] == "live"
+                           and seller_role() == "seller") else 0
+            with buyer.exclusive(wait_seconds=wait):
                 yield_to_purchase()
+                if wait and state()["revision"] != config["revision"]:
+                    return
                 client = self.client_factory()
                 yield_to_purchase()
                 if (

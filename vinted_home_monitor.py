@@ -43,6 +43,8 @@ FAST_STEP_SECONDS = 90
 FAST_STEP_CHECKS = 6
 FAST_STATUS_SECONDS = 5
 PRIORITY_SECONDS = 3
+LOCAL_RETRY_SECONDS = 0.15
+LOCAL_RETRY_LIMIT = 12
 RATE_RECOVERY_SECONDS = 600
 MAX_RATE_LIMIT_LEVEL = 4
 WORKER_STALL_SECONDS = 180
@@ -361,6 +363,8 @@ class Monitor:
         self.speedup_at = self.clock() + FAST_STEP_SECONDS
         self.fast_checks = 0
         self.last_status = dict.fromkeys(self.roles, None)
+        self.busy_count = dict.fromkeys(self.roles, 0)
+        self.busy_logged_at = dict.fromkeys(self.roles, float("-inf"))
         self.unwritten_status = {}
         self.next_status_write = dict.fromkeys(self.roles, 0)
         self.read_delays = {role: {"home": 0, "listing": 0} for role in self.roles}
@@ -498,6 +502,12 @@ class Monitor:
 
     def status(self, role, code, stage, http_status=None, *, detail_code=""):
         now = self.clock()
+        if code != "busy":
+            self.busy_count[role] = 0
+        elif self.fast_home and self.target == 1:
+            if 0 <= now - self.busy_logged_at[role] < 1:
+                return
+            self.busy_logged_at[role] = now
         if code == "checked" and http_status == 200:
             self.read_delays[role][stage] = 0
             if stage == "listing":
@@ -640,6 +650,7 @@ class Monitor:
                     continue
                 if len(reads) >= PAGE_BUDGET:
                     continue
+            previous_stage, previous_home = self.last_stage[role], self.next_home[role]
             try:
                 previous_id = self.verified_ids.get(role)
                 reason = _account_ready(role, verified_ids=self.verified_ids)
@@ -679,7 +690,10 @@ class Monitor:
                     self.listing(role, searches, now)
             except buyer.BuyerError as exc:
                 code = exc.reason if exc.reason in ERROR_CODES else "error"
-                # A busy account is a local scheduling event, not an auth fault.
+                # The account lock and purchase-priority checks raise "busy"
+                # before the GET. A response or provider wait always wins.
+                if code == "busy" and (exc.status is not None or exc.retry_after or exc.stage != "request"):
+                    code = "rate_limited" if exc.status == 429 else "error"
                 if code != "busy":
                     rate_limited = code == "rate_limited" and exc.status == 429
                     temporary_read = exc.stage in {"request", "listing_page"} and temporary_read_error(exc)
@@ -721,7 +735,16 @@ class Monitor:
                         reads.pop()
                     if stage == "listing" and detail_reads and detail_reads[-1] == now:
                         detail_reads.pop()
-                    self.retry_at[role] = self.clock() + (1 if self.target else 5)
+                    delay = 1 if self.target else 5
+                    if self.fast_home and self.target == 1 and stage in {"home", "listing"}:
+                        # A blocked listing may have reserved a due Home
+                        # slot. Undo that reservation along with the read.
+                        self.last_stage[role] = previous_stage
+                        self.next_home[role] = previous_home
+                        if self.busy_count[role] < LOCAL_RETRY_LIMIT:
+                            self.busy_count[role] += 1
+                            delay = LOCAL_RETRY_SECONDS
+                    self.retry_at[role] = self.clock() + delay
                     if stage == "home":
                         self.next_home[role] = self.retry_at[role]
                     else:
