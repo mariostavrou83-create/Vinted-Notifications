@@ -1,5 +1,6 @@
 """Focused offline stage control, pacing and observation tests."""
 import asyncio
+import argparse
 from dataclasses import replace
 from pathlib import Path
 import socket
@@ -68,6 +69,13 @@ class SimulatedSweep(sweep.SpeedSweep):
 
 
 class AssessmentTests(unittest.TestCase):
+    def test_confirmation_cli_interval_bounds(self):
+        self.assertEqual(sweep.confirmation_interval("5"),5)
+        self.assertEqual(sweep.confirmation_interval("60"),60)
+        for value in ("4","61","abc","19.5"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                sweep.confirmation_interval(value)
+
     def test_requires_repeated_full_coverage_duration_and_cadence(self):
         stage = clean_stage(1,5,120,100)
         self.assertEqual(stage.assessment(),(True,"clean"))
@@ -111,6 +119,27 @@ class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.guard.stop()
+
+    async def test_single_clean_confirmation_does_not_run_adaptive_stages(self):
+        runner=SimulatedSweep(maximum=600)
+        runner.confirm_interval=19
+        await runner._confirm_once()
+        self.assertEqual(runner.calls,[(19,300,"confirmation")])
+        self.assertEqual(runner.confirmed_interval,19)
+        self.assertEqual(runner.stop_reason,"single_confirmation_complete")
+        report=runner.report()
+        self.assertEqual(report["mode"],"single_interval_confirmation")
+        self.assertEqual(report["requested_interval_seconds"],19)
+        self.assertNotIn("fastest",report["conclusion"])
+
+    async def test_single_failed_confirmation_does_not_retry_or_fallback(self):
+        runner=SimulatedSweep({(19,"confirmation"):"rate_limited"},maximum=600)
+        runner.confirm_interval=19
+        await runner._confirm_once()
+        self.assertEqual(runner.calls,[(19,300,"confirmation")])
+        self.assertIsNone(runner.confirmed_interval)
+        self.assertEqual(runner.report()["result"],"inconclusive")
+        self.assertEqual(runner.failed_confirmations,{19})
 
     async def test_clean_coarse_sweep_finishes_with_five_minute_confirmation(self):
         runner=SimulatedSweep()

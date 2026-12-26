@@ -27,3 +27,13 @@ Offline verification:
 ```bash
 python -m unittest discover -s tests -p test_two_proxy_speed_sweep.py -v
 ```
+
+## Confirm one interval without another sweep
+
+To run only one 300-second confirmation, retain the same two fixed routes and startup checks, set `duration_seconds` to 600, and use:
+
+```bash
+python two_proxy_speed_sweep.py --confirm-interval 19 --output /tmp/proxy-19-second-confirmation.json
+```
+
+The option accepts whole seconds from 5 through 60. This mode performs no baseline, refinement, extra probes, retry stage or slower fallback. It uses the existing confirmation-only resource check, coverage/cadence criteria and stop rules. The report mode is `single_interval_confirmation`; a failed or incomplete run leaves the recommendation null. Its conclusion describes only the requested interval and makes no claim to have compared speeds in this run.

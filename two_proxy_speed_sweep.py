@@ -28,6 +28,16 @@ SWEEP_BYTE_CAP = 512 * 1024 * 1024
 CURRENT_STAGE = ContextVar("proxy_speed_stage", default=None)
 
 
+def confirmation_interval(value):
+    try:
+        interval = int(value)
+        if not 5 <= interval <= 60:
+            raise ValueError
+        return interval
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("Choose a whole-second interval from 5 to 60.") from None
+
+
 def parse_configuration(raw):
     try:
         source = json.loads(raw) if isinstance(raw, str) else dict(raw)
@@ -137,8 +147,11 @@ class Stage:
 
 
 class SpeedSweep(base.Diagnostic):
-    def __init__(self, config, *, emit=None, **kwargs):
+    def __init__(self, config, *, emit=None, confirm_interval=None, **kwargs):
+        if confirm_interval is not None and (type(confirm_interval) is not int or not 5 <= confirm_interval <= 60):
+            raise base.ConfigurationError("Confirmation interval must be an integer from 5 to 60")
         super().__init__(config, **kwargs)
+        self.confirm_interval = confirm_interval
         self.emit = emit or (lambda value: print(json.dumps(value, separators=(",", ":")), flush=True))
         self.stages = []
         self.active_stage = None
@@ -396,6 +409,24 @@ class SpeedSweep(base.Diagnostic):
                 return
         self.stop("inconclusive")
 
+    async def _confirm_once(self):
+        interval = self.confirm_interval
+        if not await self._wait_cooldown():
+            self.stop("insufficient_confirmation_budget")
+            return
+        allowed, reason = self._resource_budget(interval, CONFIRM_SECONDS, probe=False)
+        if not allowed:
+            self.budget_skips.append({"interval":interval, "reason":reason, "kind":"confirmation"})
+            self.stop("insufficient_confirmation_budget")
+            return
+        stage = await self._run_stage(interval, CONFIRM_SECONDS, "confirmation")
+        if stage.assessment()[0]:
+            self.confirmed_interval = interval
+            self.stop("single_confirmation_complete")
+        else:
+            self.failed_confirmations.add(interval)
+            self.stop("inconclusive")
+
     async def _progress(self):
         while True:
             await asyncio.sleep(30)
@@ -414,6 +445,8 @@ class SpeedSweep(base.Diagnostic):
             self.stop("absolute_expiry")
             return self.report()
         self.emit_status("sweep_started", maximum_seconds=duration, request_cap=self.config.max_requests,
+                         mode="single_interval_confirmation" if self.confirm_interval is not None else "bounded_speed_sweep",
+                         requested_interval_seconds=self.confirm_interval,
                          decoded_response_byte_cap=SWEEP_BYTE_CAP)
         self.progress_task = asyncio.create_task(self._progress())
         try:
@@ -441,7 +474,10 @@ class SpeedSweep(base.Diagnostic):
                 if any(state.successes != 1 for state in self.states):
                     self.stop("preflight_not_healthy")
                 else:
-                    await self._sweep()
+                    if self.confirm_interval is None:
+                        await self._sweep()
+                    else:
+                        await self._confirm_once()
         except TimeoutError:
             self.stop("deadline")
         except base.TrialStopped:
@@ -466,7 +502,8 @@ class SpeedSweep(base.Diagnostic):
 
     def report(self):
         aggregate = super().report()
-        aggregate["mode"] = "bounded_speed_sweep"
+        aggregate["mode"] = "single_interval_confirmation" if self.confirm_interval is not None else "bounded_speed_sweep"
+        aggregate["requested_interval_seconds"] = self.confirm_interval
         aggregate["routes"] = [{key: value for key, value in route.items() if key != "observations"}
                                for route in aggregate["routes"]]
         aggregate.pop("target_seconds_per_search", None)
@@ -480,6 +517,8 @@ class SpeedSweep(base.Diagnostic):
                           "confirmation_seconds": CONFIRM_SECONDS if self.confirmed_interval is not None else 0,
                           "result": "confirmed_for_observed_window" if self.confirmed_interval is not None else "inconclusive",
                           "conclusion": "The recommendation is the fastest successfully confirmed tested interval, not a guarantee of future acceptance or independent quotas."})
+        if self.confirm_interval is not None:
+            aggregate["conclusion"] = "This run tests only the requested interval for the observed window; it does not compare speeds or guarantee future acceptance or independent quotas."
         return aggregate
 
 
@@ -487,6 +526,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--confirm-interval", type=confirmation_interval, help="Run only one 300-second confirmation at this interval (5–60 seconds).")
     args = parser.parse_args()
     try:
         raw = args.config.read_text() if args.config else os.environ.get("MSJ_TWO_PROXY_DIAGNOSTIC_CONFIG", "")
@@ -497,7 +537,7 @@ def main():
         # Ensure a new report can be written before starting any network work.
         with args.output.open("x") as output:
             os.chmod(args.output, 0o600)
-            report = asyncio.run(SpeedSweep(config, expires_at=expires_at).run())
+            report = asyncio.run(SpeedSweep(config, expires_at=expires_at, confirm_interval=args.confirm_interval).run())
             json.dump(report, output, indent=2)
         print(json.dumps({"event":"sweep_finished", "report":report}, separators=(",", ":")), flush=True)
         return 0 if report["result"] == "confirmed_for_observed_window" else 2
