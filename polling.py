@@ -5,7 +5,7 @@ import os
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from email.utils import parsedate_to_datetime
 from functools import cached_property, partial
@@ -1247,6 +1247,18 @@ class Poller:
         phase = ((abs(query_id) * 2654435761) & 0xFFFFFFFF) / 2**32
         return base * (1 + phase)
 
+    def _wait_for_catalogue(self, now, hold):
+        """Collect finished pages immediately without advancing the dispatch clock."""
+        deadline = max(self.next_dispatch, self.next_check)
+        if hold:
+            deadline = now + hold
+        # No lock is held here. A completed future (including one that failed
+        # during tick) wakes us immediately. Only tick can start another read.
+        timeout = min(.1, max(0.0, deadline - now))
+        if timeout:
+            wait([entry[0] for entry in self.pending.values()],
+                 timeout=timeout, return_when=FIRST_COMPLETED)
+
     def run(self, *, stop_when_paused=False):
         try:
             while True:
@@ -1257,6 +1269,9 @@ class Poller:
                 if self.direct:
                     now = time.monotonic()
                     hold = budget.remaining()
+                    if self.routes and self.pending:
+                        self._wait_for_catalogue(now, hold)
+                        continue
                     if hold and not self.pending:
                         sleep = min(.5, hold)
                     else:

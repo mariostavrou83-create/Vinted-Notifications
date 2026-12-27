@@ -303,26 +303,29 @@ def process_items(queue):
     )
 
 
-def clear_item_queue(items_queue, new_items_queue):
+def clear_item_queue(items_queue, new_items_queue, *, timeout=0):
+    from queue import Empty
+
     import frontier_heartbeats
 
     # An idle extractor still commits its bounded freshness batch on time.
     frontier_heartbeats.flush(due=True)
-    # Idle checks need no database connection. A successful response shares one
-    # short-lived connection across its reads and independently committed writes.
-    if items_queue.empty():
+    # Wait on the pipe itself. Queue.empty() can race the multiprocessing
+    # feeder, and a fixed sleep delays a fresh listing by another tick.
+    try:
+        batch = items_queue.get(timeout=timeout)
+    except Empty:
         return
     with db.connection_scope():
-        return _clear_item_queue(items_queue, new_items_queue)
+        return _clear_item_queue(batch, new_items_queue)
 
 
-def _clear_item_queue(items_queue, new_items_queue):
+def _clear_item_queue(batch, new_items_queue):
     """
     Process items from the items_queue.
     This function is scheduled to run frequently.
     """
-    if not items_queue.empty():
-        batch = items_queue.get()
+    if batch is not None:
         data, query_id = batch[:2]
         from alert_controls import state
 

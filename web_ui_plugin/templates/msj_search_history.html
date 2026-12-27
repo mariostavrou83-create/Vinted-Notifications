@@ -1,0 +1,57 @@
+{% extends 'msj_base.html' %}
+{% block content %}
+<link rel="stylesheet" href="{{url_for('static',filename='msj_search_history.css',v=asset_version)}}">
+<div class="history">
+  <div class="page-heading">
+    <div><h1>Saved search history</h1><p class="muted">Private Vinted alerts sent to Telegram · UK time</p></div>
+    <a href="/" class="secondary">My searches</a>
+  </div>
+  <form method="get" class="history-range">
+    <label>From <input type="date" name="start" required value="{{start}}"></label>
+    <label>Through <input type="date" name="end" required value="{{end}}"></label>
+    <button class="primary">Show results</button>
+    {% if report %}<a class="secondary" href="{{url_for('search_history_page',start=start,end=end,format='csv')}}">Download CSV</a>{% endif %}
+  </form>
+  {% if error %}<p role="alert">{{error}}</p>{% endif %}
+  {% if report %}
+  <div class="workspace-stats">
+    <div><span>Alerts sent</span><strong>{{'{:,}'.format(report.sent)}}</strong><small>One per listing</small></div>
+    <div><span>Active searches</span><strong>{{report.rows|length}}</strong><small>{{report.matched}} generated alerts</small></div>
+    <div><span>Individual checks</span><strong>{{report.checks}}</strong><small>Includes keyword variations</small></div>
+  </div>
+  <div class="history-days">
+    {% for d,n in report.days %}<span>{{d.strftime('%a %d %b')}} <b>{{n}}</b></span>{% endfor %}
+  </div>
+  <p>Settings saved on {{ report.config_time.strftime('%d %b %Y at %H:%M') }}.
+    {% if report.settings.get("activation") %}The same set of search IDs was activated on {{report.settings.activation.strftime('%d %b %Y at %H:%M')}}.{% endif %}
+    {% if report.settings.get("query_refresh_delay") %}The target was {{report.settings.query_refresh_delay}}s per check.{% endif %}
+    {% if report.interval %}The median interval across the last recorded keyword checks was {{report.interval}}s.{% endif %}
+    {% if report.settings.get("items_per_query") %}Each check requested up to {{report.settings.items_per_query}} items.{% endif %}</p>
+  <p class="muted">The list shows a snapshot. Searches can change during a period. Sends come from the {{report.receipt_time.strftime('%d %b %Y at %H:%M')}} backup. Home, eBay and group copies are excluded. {% if report.other %}{{report.other}} sends came from searches outside this snapshot.{% endif %}</p>
+  <h2>Searches by alerts sent</h2>
+  <p class="muted">Open a search for its filters. A listing limit applies to the item price. A total limit includes estimated fees and postage.</p>
+  <input id="history-filter" type="search" aria-label="Find a brand, keyword or search number" placeholder="Find a brand, keyword or search number">
+  <p class="muted" id="history-count" role="status"></p>
+  <script defer src="{{url_for('static',filename='msj_search_history.js',v=asset_version)}}"></script>
+  <div class="history-list">
+  {% for r in report.rows %}
+    <details data-id="{{r.id}}">
+      <summary>
+        <span class="history-count">{{r.sent}}</span>
+        <span><b>{{r.name}}</b><small>{{r.keywords|join(' · ') or 'All keywords'}}</small></span>
+        <span class="history-price">{% if r.total != none %}£{{money(r.total)}} total{% elif r.price %}£{{r.price}} item{% else %}No cap{% endif %}</span>
+      </summary>
+      <div class="history-details">
+        <p>Search #{{r.id}} · {{r.checks}} {{'check' if r.checks==1 else 'checks'}} · {{r.order|replace('_',' ')|capitalize}} {{r.currency}}</p>
+        <p>Brand IDs {{r.brands or 'any'}} · Category IDs {{r.categories or 'any'}} · Size IDs {{r.sizes or 'any'}}{% if r.sizes == '2, 3, 4' %} (XS, S, M){% endif %}</p>
+        <p>Listing limit {{'£'+r.price if r.price else 'unset'}} · Total limit {{'£'+money(r.total) if r.total!=none else 'unset'}}{% if r.postage!=none %} · Postage estimate £{{money(r.postage)}}{% endif %}</p>
+        <p><b>Blocked phrases</b> {{r.exclusions|join(' · ') or 'None'}}</p>
+      </div>
+    </details>
+  {% endfor %}
+  </div>
+  {% else %}
+  <p>Select up to 31 days. The report uses the last saved snapshot in that period and a later backup for Telegram sends.</p>
+  {% endif %}
+</div>
+{% endblock %}
