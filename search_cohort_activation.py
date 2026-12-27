@@ -264,16 +264,16 @@ def preflight(routes):
             return {}  # Never propagate exception text containing a proxy URL.
 
     try:
-        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="proxy-activation-check") as pool:
+        with ThreadPoolExecutor(max_workers=len(routes), thread_name_prefix="proxy-activation-check") as pool:
             futures = [pool.submit(check, route) for route in routes]
             results = [future.result() for future in futures]
     except Exception:
         raise PreflightFailed() from None
     addresses = [result.get("ip") for result in results]
-    if len(addresses) != 5 or None in addresses or len(set(addresses)) != 5:
+    if None in addresses or len(set(addresses)) != len(routes):
         raise PreflightFailed({route.name:result["proxy_hold"] for route,result in zip(routes,results)
                               if "proxy_hold" in result}, max((r.get("provider_hold",0) for r in results),default=0))
-    return {"checked":5, "distinct_ipv4":5}
+    return {"checked":len(routes), "distinct_ipv4":len(routes)}
 
 
 def _preflight_holds(conn, names):

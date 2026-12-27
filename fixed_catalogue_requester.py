@@ -58,10 +58,13 @@ class FixedGuestSessionUnavailable(RuntimeError):
 class FixedGuestRequester:
     """Items-compatible requester, owned by one route worker for its lifetime."""
 
-    def __init__(self, fixed_proxy, *, client_factory=None):
+    def __init__(self, fixed_proxy, *, client_factory=None, private_budget=None):
         proxy = validate_fixed_proxy(fixed_proxy)
         self.locale = "www.vinted.co.uk"
         self.request_deadline = None
+        # Only the startup proxy check passes its own, so a bad new proxy cannot
+        # pause the working ones.
+        self.private_budget = private_budget
         try:
             self.session = (client_factory or httpx.Client)(
                 proxy=proxy, follow_redirects=False, trust_env=False,
@@ -72,6 +75,10 @@ class FixedGuestRequester:
             )
         except (ValueError, httpx.InvalidURL):
             raise ValueError("Fixed catalogue transport configuration failed") from None
+
+    @property
+    def _budget(self):
+        return self.private_budget or budget
 
     def set_locale(self, locale):
         if locale not in ("www.vinted.co.uk", "vinted.co.uk"):
@@ -95,12 +102,12 @@ class FixedGuestRequester:
 
     def _refuse(self, response, reason):
         self.session.cookies.clear()
-        budget.pause_auth_refusal(max(60, retry_after_seconds(response.headers.get("Retry-After"))))
+        self._budget.pause_auth_refusal(max(60, retry_after_seconds(response.headers.get("Retry-After"))))
         logger.warning("Fixed catalogue refused: status=%s reason=%s", response.status_code, reason)
         raise HTTPError("Fixed catalogue access refused", response=response)
 
     def _request(self, method, url, *, params=None, headers=None):
-        budget.check()
+        self._budget.check()
         seconds = 5.0
         if self.request_deadline is not None:
             if not isinstance(self.request_deadline, (int, float)) or not math.isfinite(self.request_deadline):
@@ -120,7 +127,7 @@ class FixedGuestRequester:
                     raise HTTPError("Assigned proxy authentication failed", response=response)
                 if status == 429 or status >= 500:
                     delay = max(60, retry_after_seconds(incoming.headers.get("Retry-After")))
-                    budget.pause(delay, rate_limited=status == 429)
+                    self._budget.pause(delay, rate_limited=status == 429)
                     raise HTTPError("Catalogue provider requested a wait", response=response)
                 if status != 200:
                     self._refuse(response, "unexpected_status")
@@ -132,7 +139,7 @@ class FixedGuestRequester:
                         raise httpx.ReadTimeout("Catalogue request deadline")
                     body.extend(chunk)
                     if len(body) > MAX_BYTES:
-                        budget.pause(60)
+                        self._budget.pause(60)
                         raise ValueError("Catalogue response exceeded the size limit")
                 response._content = bytes(body)
                 if restricted_body(response.content):
@@ -153,7 +160,7 @@ class FixedGuestRequester:
     def get(self, url, params=None):
         if url != CATALOGUE:
             raise ValueError("Fixed catalogue transport only permits its catalogue endpoint")
-        budget.check()
+        self._budget.check()
         self.session.cookies.jar.clear_expired_cookies()
         try:
             token = self.session.cookies.get("access_token_web")
@@ -169,13 +176,13 @@ class FixedGuestRequester:
                 token = None
             if not token:
                 self.session.cookies.clear()
-                budget.pause_auth_refusal(60)
+                self._budget.pause_auth_refusal(60)
                 raise FixedGuestSessionUnavailable("Anonymous catalogue token missing")
         try:
             anonymous_id = self.session.cookies.get("anon_id")
         except httpx.CookieConflict:
             self.session.cookies.clear()
-            budget.pause_auth_refusal(60)
+            self._budget.pause_auth_refusal(60)
             raise FixedGuestSessionUnavailable("Anonymous catalogue cookies conflicted") from None
         headers = {"Accept": "application/json", "Referer": ORIGIN,
                    "Origin": ORIGIN.rstrip("/"), "Authorization": "Bearer " + token}

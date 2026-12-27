@@ -458,6 +458,14 @@ if __name__ == "__main__":
         logger.info("Saved-search cohort startup: state=%s searches=%s routes=%s reason_code=%s",
                     cohort["state"], cohort.get("searches"), cohort.get("routes"),cohort.get("reason_code","none"))
 
+    # Splits the confirmed five routes across ten once five more proxies are added.
+    from search_route_expansion import startup as expand_search_routes
+
+    expanded = expand_search_routes()
+    if expanded["state"] != "not_requested":
+        logger.info("Saved-search route expansion: state=%s routes=%s reason_code=%s",
+                    expanded["state"], expanded["routes"], expanded.get("reason_code", "none"))
+
     # Runs after the cohort is confirmed and before any worker reads a search.
     from october_search_rebuild import startup as rebuild_october_searches
 

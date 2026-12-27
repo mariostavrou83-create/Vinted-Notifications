@@ -22,8 +22,9 @@ from test_search_controls import DatabaseFixture
 
 
 def configuration(count=2, *, expanded=False):
+    size = routes.ROUTE_SEARCHES.get(count, 20)
     return [{"name": f"route-{i + 1}", "proxy": f"http://private-user:private-password@proxy-{i + 1}.invalid:8080",
-             "searches": [(-q if expanded else q) for q in range(i * 20 + 1, i * 20 + 21)]}
+             "searches": [(-q if expanded else q) for q in range(i * size + 1, (i + 1) * size + 1)]}
             for i in range(count)]
 
 
@@ -36,13 +37,13 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn("private-password", repr(parsed))
         self.assertEqual(routes.parse_routes(None), ())
 
-    def test_only_reviewed_two_or_five_route_geometries_are_permitted(self):
-        for count in (2, 5):
+    def test_only_reviewed_route_geometries_are_permitted(self):
+        for count, total in ((2, 40), (5, 100), (10, 100)):
             with self.subTest(count=count):
                 parsed = routes.parse_routes(json.dumps(configuration(count, expanded=True)))
                 self.assertEqual(len(parsed), count)
-                self.assertEqual(len({q for route in parsed for q in route.searches}), count * 20)
-        for count in (0, 1, 3, 4, 6, 7):
+                self.assertEqual(len({q for route in parsed for q in route.searches}), total)
+        for count in (0, 1, 3, 4, 6, 7, 9, 11, 15):
             with self.subTest(count=count), self.assertRaises(routes.RouteConfigurationError):
                 routes.parse_routes(json.dumps(configuration(count)))
 
@@ -95,7 +96,7 @@ class FixedSchedulerFixture(DatabaseFixture):
         raw = json.dumps(configuration(self.route_count, expanded=self.expanded))
         self.enterContext(patch.dict(os.environ, MSJ_INDIVIDUAL_SEARCHES="1", MSJ_SEARCH_PROXY_ROUTES=raw))
         with closing(search_settings.connection()) as conn, conn:
-            count = self.route_count * 20
+            count = self.route_count * routes.ROUTE_SEARCHES[self.route_count]
             conn.execute("DELETE FROM queries WHERE id>?", (count,))
             conn.executemany("INSERT INTO queries(id,query,last_item,query_name) VALUES(?,?,100,?)",
                              [(q, f"https://www.vinted.co.uk/catalog?search_text=test{q}", f"Search {q}")

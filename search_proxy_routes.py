@@ -18,8 +18,9 @@ from requests.exceptions import ConnectionError, HTTPError, Timeout
 import db
 
 ENVIRONMENT_KEY = "MSJ_SEARCH_PROXY_ROUTES"
-SUPPORTED_ROUTE_COUNTS = (2, 5)
 SEARCHES_PER_ROUTE = 20
+# Ten clients split the same hundred searches, so each repeats twice as often.
+ROUTE_SEARCHES = {2: SEARCHES_PER_ROUTE, 5: SEARCHES_PER_ROUTE, 10: 10}
 REQUESTS_PER_ROUTE = 2.0
 MINIMUM_INTERVAL = 5.0
 ASSIGNMENT_KEY = "vinted_fixed_search_assignments_v1"
@@ -57,8 +58,8 @@ def parse_routes(raw):
         values = json.loads(raw)
     except (ValueError, TypeError):
         raise RouteConfigurationError("Fixed search routes must be valid JSON") from None
-    if not isinstance(values, list) or len(values) not in SUPPORTED_ROUTE_COUNTS:
-        raise RouteConfigurationError("Configure exactly two or five fixed search routes")
+    if not isinstance(values, list) or len(values) not in ROUTE_SEARCHES:
+        raise RouteConfigurationError("Configure exactly two, five or ten fixed search routes")
     routes, names, endpoints, assigned = [], set(), set(), set()
     automatic = all(isinstance(v, dict) and v.get("searches") == "assign-once" for v in values)
     for value in values:
@@ -81,10 +82,10 @@ def parse_routes(raw):
             raise RouteConfigurationError("Use distinct fixed HTTP proxy endpoints with ports")
         if automatic:
             searches = []
-        elif (not isinstance(searches, list) or len(searches) != SEARCHES_PER_ROUTE
+        elif (not isinstance(searches, list) or len(searches) != ROUTE_SEARCHES[len(values)]
                 or any(type(q) is not int or q == 0 for q in searches)
                 or len(set(searches)) != len(searches) or assigned.intersection(searches)):
-            raise RouteConfigurationError("Assign exactly twenty distinct expanded search IDs per route")
+            raise RouteConfigurationError("Assign the exact number of distinct expanded search IDs per route")
         routes.append(Route(name, proxy, tuple(searches)))
         names.add(name)
         endpoints.add(identity)
@@ -113,12 +114,13 @@ def resolve_routes(routes, queries, *, persist=False):
             except (ValueError, TypeError):
                 raise RouteConfigurationError("Saved fixed route assignment is invalid; explicit review is required") from None
         else:
-            if (len(queries) != len(routes) * SEARCHES_PER_ROUTE
+            size = ROUTE_SEARCHES[len(routes)]
+            if (len(queries) != len(routes) * size
                     or any(type(q) is not int or q == 0 for q in queries)):
                 raise RouteConfigurationError(
-                    "Initial fixed route assignment requires exactly twenty active expanded searches per route")
+                    "Initial fixed route assignment requires the exact number of active expanded searches per route")
             identifiers = sorted(queries)
-            saved = {route.name: identifiers[i * SEARCHES_PER_ROUTE:(i + 1) * SEARCHES_PER_ROUTE]
+            saved = {route.name: identifiers[i * size:(i + 1) * size]
                      for i, route in enumerate(routes)}
             if persist:
                 conn.execute("INSERT INTO parameters(key,value) VALUES(?,?)",
