@@ -468,6 +468,10 @@ if __name__ == "__main__":
     emit_october_report()
     emit_current()
 
+    from search_wording_probe import startup as probe_wording
+
+    probe_wording()
+
     # Plugin checker
     plugin_checker()
 
