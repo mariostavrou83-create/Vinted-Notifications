@@ -27,6 +27,8 @@ SETTING = "MSJ_OCTOBER_REBUILD"
 MARKER = "october_search_rebuild_v1"
 REWORD_SETTING = "MSJ_OCTOBER_REWORD"
 REWORD_MARKER = "october_search_reword_v1"
+SWAP_SETTING = "MSJ_SEARCH_SWAP"
+SWAP_MARKER = "saved_search_swap_v1"
 FILTERS = {f"{name}[]" for name in (
     "brand_ids", "catalog", "size_ids", "status_ids", "color_ids", "material_ids")} | {
     f"attribute_ids[{name}]" for name in ("brand", "catalog", "size", "status", "color", "material")}
@@ -238,10 +240,79 @@ def reword_once(raw=None):
     return dict(reworded=len(plan), active=len(schedulers))
 
 
+def swap_once(raw=None):
+    """Replace quiet searches: [slot, pattern, brand IDs, category ID, price, word, label].
+
+    The pattern is an active search whose sizes and blocked words are copied.
+    Its example photos and notes come too only when the brand is the same. The
+    word must appear in the listing, and the price limit covers the item only.
+    """
+    raw = os.environ.get(SWAP_SETTING) if raw is None else raw
+    if not raw:
+        return None
+    plan = json.loads(raw)
+    if (not isinstance(plan, list) or not 1 <= len(plan) <= 100
+            or any(not isinstance(r, list) or len(r) != 7 or type(r[0]) is not int or type(r[1]) is not int
+                   or not isinstance(r[2], list) or not r[2] or type(r[4]) is not int or not 1 <= r[4] <= 200
+                   or any(type(n) is not int or n <= 0 for n in [*r[2], r[3]])
+                   or any(not isinstance(v, str) or not v.strip() for v in r[5:]) for r in plan)
+            or len({r[0] for r in plan}) != len(plan)
+            or {r[0] for r in plan} & {r[1] for r in plan}):
+        raise ValueError("Invalid swap plan.")
+    with closing(sqlite3.connect(db.DB_PATH, timeout=5)) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        if conn.execute("SELECT 1 FROM parameters WHERE key=?", (SWAP_MARKER,)).fetchone():
+            return None
+        backup = _backup(conn)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cohort, schedulers, before, now = _cohort(conn), _active(conn), {}, time.time()
+            if not {q for r in plan for q in r[:2]} <= cohort:
+                raise ValueError("Only the current reviewed searches can be swapped.")
+            for slot, source, brands, category, price, keyword, label in plan:
+                old, pattern = _current(conn, slot), _current(conn, source)
+                before[slot] = old
+                exclusions = json.loads(pattern["exclusions"] or "[]")
+                if excluded_by(keyword, exclusions):
+                    raise ValueError(f"Search #{slot} would block its own keyword.")
+                params = parse_qsl(urlsplit(pattern["url"]).query)
+                own = {v for k, v in params if k in ("brand_ids[]", "attribute_ids[brand]")}
+                sizes = [(k, v) for k, v in params if k in ("size_ids[]", "attribute_ids[size]")]
+                url = "https://www.vinted.co.uk/catalog?" + urlencode(
+                    [("brand_ids[]", b) for b in brands] + [("catalog[]", category), *sizes,
+                     ("currency", "GBP"), ("order", "newest_first"), ("price_to", price)])
+                same = own == {str(b) for b in brands}
+                config = dict(DEFAULTS)
+                config.update(shared_alert_version=1, shared_keywords=[keyword])
+                prefix = old["name"].split(" · ", 1)[0] + " · " if " · " in old["name"] else ""
+                conn.execute("UPDATE queries SET query=?,query_name=?,last_item=NULL WHERE id=?",
+                             (url, prefix + label.strip(), slot))
+                conn.execute("INSERT OR REPLACE INTO search_preferences(query_id,reminder,exclusions) VALUES(?,?,?)",
+                             (slot, pattern["reminder"] if same else "", json.dumps(exclusions, ensure_ascii=False)))
+                conn.execute("INSERT OR REPLACE INTO vinted_search_budgets(query_id,max_total,postage_estimate) VALUES(?,NULL,?)",
+                             (slot, pattern["postage"] or 220))
+                conn.execute("UPDATE search_platforms SET ebay_config=? WHERE query_id=?",
+                             (json.dumps(config, sort_keys=True), slot))
+                conn.execute("""UPDATE search_dashboard SET reference_id=?,rebaseline=1,revision=revision+1
+                    WHERE query_id=?""", (pattern["reference"] if same else None, slot))
+                conn.execute("DELETE FROM search_reference_photos WHERE query_id=?", (slot,))
+                if same:
+                    conn.execute("""INSERT INTO search_reference_photos(query_id,position,media_id)
+                        SELECT ?,position,media_id FROM search_reference_photos WHERE query_id=?""", (slot, source))
+                _start_quietly(conn, slot, old["variant"], keyword, url, now)
+            _require_distinct(conn, cohort)
+            if _active(conn) != schedulers:
+                raise ValueError("The proxy assignment would change; nothing was swapped.")
+            conn.execute("INSERT INTO parameters(key,value) VALUES(?,?)", (SWAP_MARKER, json.dumps(
+                dict(applied_at=now, backup=backup, plan=plan, before=before), ensure_ascii=False)))
+    return dict(swapped=len(plan), active=len(schedulers))
+
+
 def startup():
     """Each step is independent, opt-in and applied once."""
     results = []
-    for setting, step in ((SETTING, apply_once), (REWORD_SETTING, reword_once)):
+    for setting, step in ((SETTING, apply_once), (REWORD_SETTING, reword_once),
+                          (SWAP_SETTING, swap_once)):
         if not os.environ.get(setting):
             continue
         try:

@@ -131,6 +131,41 @@ class RebuildTests(unittest.TestCase):
         self.assertEqual(self.variants(), variants)
         self.assertIsNone(rebuild.reword_once(plan))
 
+    def test_swap_copies_sizes_and_blocked_words_and_photos_only_within_a_brand(self):
+        rebuild.apply_once(json.dumps(self.plan))
+        source, same, other = self.ids[1], self.ids[2], self.ids[3]
+        with closing(sqlite3.connect(db.DB_PATH)) as conn, conn:
+            media = "photo"
+            conn.execute("INSERT INTO dashboard_media VALUES('photo','image/jpeg',X'00',1)")
+            conn.execute("DELETE FROM search_reference_photos WHERE query_id=?", (source,))
+            conn.execute("INSERT INTO search_reference_photos(query_id,position,media_id) VALUES(?,0,?)", (source, media))
+        variants, before = self.variants(), self.fixture.snapshot()
+        untouched = [search_settings.get_search(i) for i in self.ids if i not in (same, other)]
+        good = [[same, source, [77], 12, 15, "lace", "Brand — lace tops"],
+                [other, source, [5, 6], 13, 20, "wrap", "Another — wraps"]]
+        for bad in ([[same, source, [77], 12, 15, "christmas", "x"]], [[1, source, [77], 12, 15, "lace", "x"]],
+                    [good[0], [other, same, [5], 13, 20, "wrap", "x"]], [[same, source, [], 12, 15, "lace", "x"]],
+                    [good[0], [other, *good[0][1:]]], [[same, source, ["77"], 12, 15, "lace", "x"]]):
+            with self.subTest(bad=bad), patch.dict(os.environ, {rebuild.SWAP_SETTING: json.dumps(bad)}):
+                with self.assertLogs(rebuild.logger, "WARNING"):
+                    rebuild.startup()
+                self.assertEqual(self.fixture.snapshot(), before)
+        self.assertEqual(rebuild.swap_once(json.dumps(good)), {"swapped": 2, "active": 100})
+        first, second = search_settings.get_search(same), search_settings.get_search(other)
+        self.assertEqual((first["shared_keywords"], first["exclusions"], first["vinted_max_total"], first["query_name"]),
+                         (["lace"], ["christmas"], None, "003 · Brand — lace tops"))
+        for part in ("brand_ids%5B%5D=5&brand_ids%5B%5D=6", "catalog%5B%5D=13", "size_ids%5B%5D=2", "price_to=20"):
+            self.assertIn(part, second["query"])
+        self.assertIn("search_text=wrap", second["vinted_variants"][0]["url"])
+        self.assertEqual((first["vinted_variants"][0]["primed"], first["rebaseline"]), (0, True))
+        with closing(sqlite3.connect(db.DB_PATH)) as conn:
+            photos = [conn.execute("SELECT COUNT(*) FROM search_reference_photos WHERE query_id=?", (q,)).fetchone()[0]
+                      for q in (same, other)]
+        self.assertEqual(photos, [1, 0])
+        self.assertEqual([search_settings.get_search(i) for i in self.ids if i not in (same, other)], untouched)
+        self.assertEqual(self.variants(), variants)
+        self.assertIsNone(rebuild.swap_once(json.dumps(good)))
+
     def test_added_blocked_words_leave_womens_listings_alone(self):
         for title in ("Women's fur coat", "Womens fur coat", "Ladies jacket"):
             self.assertIsNone(search_settings.excluded_by(title, rebuild.BLOCKED) or None)
