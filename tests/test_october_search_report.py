@@ -83,6 +83,20 @@ class OctoberReportTests(DatabaseFixture, unittest.TestCase):
         self.assertNotIn("private", "".join(logs.output))
         self.assertEqual(dump(), before)
 
+    def test_recent_alerts_and_price_count_only_since_the_last_swap(self):
+        now = october.END + 86400
+        with closing(sqlite3.connect(db.DB_PATH)) as conn, conn:
+            self.alert(conn, "new", 1, now - 60)
+            conn.execute("UPDATE alert_outbox SET price='9.50' WHERE item_id='new'")
+        rows = {row["id"]: row["recent"] for row in october.build_current(now)}
+        self.assertEqual(rows[1], {"days": 7, "sent": 3, "price": 1.0})
+        self.assertEqual(rows[4]["sent"], 0)
+        with closing(sqlite3.connect(db.DB_PATH)) as conn, conn:
+            conn.execute("INSERT INTO parameters VALUES('saved_search_swap_v1:x',?)",
+                         (json.dumps({"applied_at": now - 86400 / 2, "plan": [[1, 2]]}),))
+        rows = {row["id"]: row["recent"] for row in october.build_current(now)}
+        self.assertEqual(rows[1], {"days": 0.5, "sent": 1, "price": 9.5})
+
 
 if __name__ == "__main__":
     unittest.main()

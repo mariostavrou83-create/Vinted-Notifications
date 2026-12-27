@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import sqlite3
+import statistics
+import time
 from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
@@ -26,6 +28,7 @@ CURRENT_SETTING = "MSJ_CURRENT_SEARCH_REPORT"
 LONDON = timezone(timedelta(hours=1))  # BST applied throughout these four days.
 START = datetime(2026, 10, 21, tzinfo=LONDON).timestamp()
 END = datetime(2026, 10, 25, tzinfo=LONDON).timestamp()
+WEEK = 7 * 86400
 COMPARED = ("query", "shared_keywords", "exclusions", "vinted_max_total")
 logger = logging.getLogger(__name__)
 
@@ -37,7 +40,37 @@ def _grouped(conn, sql):
     return result
 
 
-def build_current():
+def _price(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _recent(conn, now):
+    """Alerts sent and their typical price in the last week, or since the last swap."""
+    edited = {}
+    for (value,) in conn.execute("""SELECT value FROM parameters WHERE key LIKE 'saved_search_swap_v1%'
+            OR key IN ('october_search_rebuild_v1','october_search_reword_v1')"""):
+        saved = json.loads(value)
+        for row in saved["plan"]:
+            edited[row[0]] = max(edited.get(row[0], 0), saved["applied_at"])
+    prices = {}
+    for query_id, price, sent_at in conn.execute("""SELECT query_id,price,sent_at FROM alert_outbox
+            WHERE platform='vinted' AND sent_at>=? AND query_id IS NOT NULL
+            AND substr(content,1,1)!='🏠'""", (now - WEEK,)):
+        if sent_at >= edited.get(query_id, 0):
+            prices.setdefault(query_id, []).append(_price(price))
+
+    def summary(query_id):
+        found = prices.get(query_id, [])
+        known = [p for p in found if p is not None]
+        return {"days": round((now - max(edited.get(query_id, 0), now - WEEK)) / 86400, 1),
+                "sent": len(found), "price": round(statistics.median(known), 2) if known else None}
+    return summary
+
+
+def build_current(now=None):
     import search_settings
 
     path = Path(db.DB_PATH).resolve().as_uri() + "?mode=ro"
@@ -49,6 +82,7 @@ def build_current():
             FROM keyword_candidates WHERE platform='vinted' GROUP BY 1,2""")
         filtered = dict(conn.execute(
             "SELECT query_id,COUNT(*) FROM search_filtered_items GROUP BY query_id"))
+        recent = _recent(conn, time.time() if now is None else now)
     rows = []
     for query_id in sorted(row[0] for row in search_settings.active_queries()):
         search = search_settings.get_search(query_id)
@@ -57,7 +91,7 @@ def build_current():
             "keywords": search.get("vinted_keywords") or search.get("shared_keywords"),
             "exclusions": search.get("exclusions"), "max": search.get("vinted_max_total"),
             "alerts": alerts.get(query_id, {}), "candidates": candidates.get(query_id, {}),
-            "filtered": filtered.get(query_id, 0),
+            "filtered": filtered.get(query_id, 0), "recent": recent(query_id),
         })
     return rows
 

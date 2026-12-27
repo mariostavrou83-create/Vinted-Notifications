@@ -165,6 +165,13 @@ class RebuildTests(unittest.TestCase):
         self.assertEqual([search_settings.get_search(i) for i in self.ids if i not in (same, other)], untouched)
         self.assertEqual(self.variants(), variants)
         self.assertIsNone(rebuild.swap_once(json.dumps(good)))
+        later = json.dumps([[same, source, [77], 13, 18, "zip", "Brand — zip knitwear"]])
+        self.assertEqual(rebuild.swap_once(later), {"swapped": 1, "active": 100})
+        done = self.fixture.snapshot()
+        for plan in (later, json.dumps(good)):  # Neither plan can undo a newer change.
+            self.assertIsNone(rebuild.swap_once(plan))
+        self.assertEqual(self.fixture.snapshot(), done)
+        self.assertEqual(self.variants(), variants)
 
     def test_added_blocked_words_leave_womens_listings_alone(self):
         for title in ("Women's fur coat", "Womens fur coat", "Ladies jacket"):

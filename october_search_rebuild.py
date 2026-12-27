@@ -7,6 +7,7 @@ on 21-24 October 2026. Runs in the parent before workers start. It makes no
 requests; one verified backup is saved first and all edits commit together.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ MARKER = "october_search_rebuild_v1"
 REWORD_SETTING = "MSJ_OCTOBER_REWORD"
 REWORD_MARKER = "october_search_reword_v1"
 SWAP_SETTING = "MSJ_SEARCH_SWAP"
-SWAP_MARKER = "saved_search_swap_v1"
+SWAP_MARKER = "saved_search_swap_v1"  # The first swap; later ones add their plan's hash.
 FILTERS = {f"{name}[]" for name in (
     "brand_ids", "catalog", "size_ids", "status_ids", "color_ids", "material_ids")} | {
     f"attribute_ids[{name}]" for name in ("brand", "catalog", "size", "status", "color", "material")}
@@ -246,6 +247,7 @@ def swap_once(raw=None):
     The pattern is an active search whose sizes and blocked words are copied.
     Its example photos and notes come too only when the brand is the same. The
     word must appear in the listing, and the price limit covers the item only.
+    Each different plan is applied once, so searches can keep being improved.
     """
     raw = os.environ.get(SWAP_SETTING) if raw is None else raw
     if not raw:
@@ -261,7 +263,11 @@ def swap_once(raw=None):
         raise ValueError("Invalid swap plan.")
     with closing(sqlite3.connect(db.DB_PATH, timeout=5)) as conn:
         conn.execute("PRAGMA foreign_keys=ON")
-        if conn.execute("SELECT 1 FROM parameters WHERE key=?", (SWAP_MARKER,)).fetchone():
+        first = conn.execute("SELECT value FROM parameters WHERE key=?", (SWAP_MARKER,)).fetchone()
+        digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
+        marker = f"{SWAP_MARKER}:{digest}" if first else SWAP_MARKER
+        if first and (json.loads(first[0])["plan"] == plan
+                      or conn.execute("SELECT 1 FROM parameters WHERE key=?", (marker,)).fetchone()):
             return None
         backup = _backup(conn)
         with conn:
@@ -303,7 +309,7 @@ def swap_once(raw=None):
             _require_distinct(conn, cohort)
             if _active(conn) != schedulers:
                 raise ValueError("The proxy assignment would change; nothing was swapped.")
-            conn.execute("INSERT INTO parameters(key,value) VALUES(?,?)", (SWAP_MARKER, json.dumps(
+            conn.execute("INSERT INTO parameters(key,value) VALUES(?,?)", (marker, json.dumps(
                 dict(applied_at=now, backup=backup, plan=plan, before=before), ensure_ascii=False)))
     return dict(swapped=len(plan), active=len(schedulers))
 
