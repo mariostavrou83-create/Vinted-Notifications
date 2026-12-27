@@ -124,6 +124,9 @@ class WakeupTests(DatabaseFixture, unittest.TestCase):
             self.assertAlmostEqual(wait.call_args.kwargs['timeout'], .04)
             self.assertEqual(wait.call_args.kwargs['return_when'], polling.FIRST_COMPLETED)
             self.assertEqual(wait.call_args.args[0], [first, second])
+            worker.config_checked = 45.02
+            worker._wait_for_catalogue(45, 0)
+            self.assertAlmostEqual(wait.call_args.kwargs['timeout'], .02)
             worker._wait_for_catalogue(45, 60)
             self.assertLessEqual(wait.call_args.kwargs['timeout'], .1)
             self.assertEqual(worker.next_dispatch,45.04)
@@ -143,3 +146,22 @@ class WakeupTests(DatabaseFixture, unittest.TestCase):
         source.get.side_effect = None
         source.get.return_value = ([], 1)
         self.assertTrue(self.core.clear_item_queue(source, Queue(), timeout=.1))
+
+    def test_refresh_matches_complete_tables_for_parent_and_keyword_ids(self):
+        with closing(search_settings.connection()) as conn, conn:
+            for q in (2, 4, 9):
+                vinted_keywords.save(conn, q, f'https://www.vinted.co.uk/catalog?catalog[]={q}', ['zip', 'hood'])
+            conn.execute('UPDATE vinted_keyword_variants SET max_item_id=id*10,primed=1')
+        all_queries = search_settings.active_queries()
+        subset = [q for q in all_queries if q[0] in (1, 4)]
+        expected = {k:v for k,v in vinted_keywords.expand(all_queries).items() if v[0] in (1, 4)}
+        complete = search_settings.processing_states()
+        with patch.object(db, '_connect', wraps=db._connect) as connect, db.connection_scope():
+            scheduled = vinted_keywords.expand(iter(subset))
+            self.assertEqual(scheduled, expected)
+            self.assertEqual(set(scheduled), {1,-3,-4})
+            self.assertEqual(search_settings.processing_states(scheduled), {k:complete[k] for k in scheduled})
+            self.assertEqual(search_settings.processing_states({}), {})
+            self.assertEqual(db.get_parameter('items_per_query'), '96')
+            self.assertEqual(connect.call_count, 1)
+        self.assertIsNone(getattr(db._batch_connections, 'connection', None))

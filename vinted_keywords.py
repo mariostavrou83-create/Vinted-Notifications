@@ -105,10 +105,18 @@ def save(conn, query_id, url, words):
 
 def expand(queries):
     result = {}
+    queries = list(queries)
+    if not queries:
+        return result
+    # Only load variants of requested parents. Keep support for very large
+    # collections without relying on a raised SQLite parameter limit.
+    ids = [q[0] for q in queries] if len(queries) <= 800 else []
+    where = " WHERE query_id IN (" + ",".join("?" for _ in ids) + ")" if ids else ""
     with closing(connection()) as conn:
         variants = {}
         for row in conn.execute(
-            "SELECT * FROM vinted_keyword_variants ORDER BY position"
+            "SELECT id,query_id,url,last_item FROM vinted_keyword_variants" + where + " ORDER BY position,id",
+            ids,
         ):
             variants.setdefault(row["query_id"], []).append(row)
     for query in queries:

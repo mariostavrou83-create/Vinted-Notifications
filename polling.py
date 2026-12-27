@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import closing
+from contextlib import closing, nullcontext
 from email.utils import parsedate_to_datetime
 from functools import cached_property, partial
 from queue import Full
@@ -613,23 +613,29 @@ class Poller:
     def tick(self):
         now = time.monotonic()
         if now >= self.config_checked:
-            self.search_alerts_paused = alert_controls.state("search").paused
+            # The one-second settings refresh is on the dispatch path. Keep
+            # this batch read-only, and release the handle before any HTTP,
+            # queue waits, validation or status writes.
+            with db.connection_scope() if self.routes else nullcontext():
+                self.search_alerts_paused = alert_controls.state("search").paused
+                if self.search_alerts_paused:
+                    self.queries = {}
+                    self.processing_states = {}
+                else:
+                    self.queries = vinted_keywords.expand(search_settings.active_queries())
+                    self.processing_states = (search_settings.processing_states(self.queries)
+                                              if self.routes else search_settings.processing_states())
+                self.target = max(1.0, float(db.get_parameter("query_refresh_delay") or 15))
+                self.count = int(db.get_parameter("items_per_query") or 96)
+                self.request_rate = resource_controls.request_rate()
             if self.search_alerts_paused:
-                self.queries = {}
-                self.processing_states = {}
                 for future, *_ in self.pending.values():
                     future.cancel()
-            else:
-                self.queries = vinted_keywords.expand(search_settings.active_queries())
-                self.processing_states = search_settings.processing_states()
             self.processed_pages = {
                 key: value
                 for key, value in self.processed_pages.items()
                 if key in self.queries
             }
-            self.target = max(1.0, float(db.get_parameter("query_refresh_delay") or 15))
-            self.count = int(db.get_parameter("items_per_query") or 96)
-            self.request_rate = resource_controls.request_rate()
             self.direct = bool(self.individual and self.queries)
             if self.routes:
                 self.routes.validate_active(self.queries)
@@ -1252,6 +1258,10 @@ class Poller:
         deadline = max(self.next_dispatch, self.next_check)
         if hold:
             deadline = now + hold
+        # Read settings in the idle gap when the one-second refresh is due
+        # before the next slot, instead of charging both jobs to that slot.
+        if self.config_checked > now:
+            deadline = min(deadline, self.config_checked)
         # No lock is held here. A completed future (including one that failed
         # during tick) wakes us immediately. Only tick can start another read.
         timeout = min(.1, max(0.0, deadline - now))
