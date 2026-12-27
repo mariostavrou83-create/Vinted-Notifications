@@ -1,8 +1,13 @@
-"""Read-only report of the saved searches that sent alerts on 21-24 October 2026.
+"""Read-only owner reports for tuning saved searches.
 
-Set MSJ_OCTOBER_SEARCH_REPORT=1 to log it once per startup. It contains search
-IDs, counts and names of changed fields only: never search names, URLs,
-keywords or listing data. It makes no requests and opens the database read-only.
+MSJ_OCTOBER_SEARCH_REPORT=1 logs the searches that sent alerts on 21-24 October
+2026, as IDs, counts and names of changed fields only.
+
+MSJ_CURRENT_SEARCH_REPORT=1 logs the wording, filters and results of the active
+saved searches to the private service log, so it must stay off by default.
+
+Neither includes listing data, seller data or credentials. Both make no
+requests, open the database read-only and run once per startup.
 """
 
 import json
@@ -17,11 +22,58 @@ from pathlib import Path
 import db
 
 SETTING = "MSJ_OCTOBER_SEARCH_REPORT"
+CURRENT_SETTING = "MSJ_CURRENT_SEARCH_REPORT"
 LONDON = timezone(timedelta(hours=1))  # BST applied throughout these four days.
 START = datetime(2026, 10, 21, tzinfo=LONDON).timestamp()
 END = datetime(2026, 10, 25, tzinfo=LONDON).timestamp()
 COMPARED = ("query", "shared_keywords", "exclusions", "vinted_max_total")
 logger = logging.getLogger(__name__)
+
+
+def _grouped(conn, sql):
+    result = {}
+    for query_id, label, count in conn.execute(sql):
+        result.setdefault(query_id, {})[label or "none"] = count
+    return result
+
+
+def build_current():
+    import search_settings
+
+    path = Path(db.DB_PATH).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(path, uri=True, timeout=2)) as conn:
+        conn.execute("BEGIN")
+        alerts = _grouped(conn, """SELECT query_id,status,COUNT(*) FROM alert_outbox
+            WHERE platform='vinted' AND substr(content,1,1)!='🏠' GROUP BY query_id,status""")
+        candidates = _grouped(conn, """SELECT query_id,status||': '||COALESCE(reason,''),COUNT(*)
+            FROM keyword_candidates WHERE platform='vinted' GROUP BY 1,2""")
+        filtered = dict(conn.execute(
+            "SELECT query_id,COUNT(*) FROM search_filtered_items GROUP BY query_id"))
+    rows = []
+    for query_id in sorted(row[0] for row in search_settings.active_queries()):
+        search = search_settings.get_search(query_id)
+        rows.append({
+            "id": query_id, "name": search["query_name"], "url": search["query"],
+            "keywords": search.get("vinted_keywords") or search.get("shared_keywords"),
+            "exclusions": search.get("exclusions"), "max": search.get("vinted_max_total"),
+            "alerts": alerts.get(query_id, {}), "candidates": candidates.get(query_id, {}),
+            "filtered": filtered.get(query_id, 0),
+        })
+    return rows
+
+
+def emit_current():
+    if os.environ.get(CURRENT_SETTING) != "1":
+        return None
+    try:
+        rows = build_current()
+        logger.info("Current searches summary: searches=%s", len(rows))
+        for row in rows:
+            logger.info("Current search: %s", json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+        return rows
+    except Exception as exc:  # noqa: BLE001 -- a report must never stop startup
+        logger.warning("Current searches report unavailable: %s", type(exc).__name__)
+        return None
 
 
 def _normal(value):

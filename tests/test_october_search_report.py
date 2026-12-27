@@ -68,6 +68,21 @@ class OctoberReportTests(DatabaseFixture, unittest.TestCase):
             self.assertIsNone(october.emit())
         self.assertNotIn("private detail", "".join(logs.output))
 
+    def test_current_report_is_opt_in_read_only_and_has_no_listing_text(self):
+        def dump():
+            with closing(sqlite3.connect(db.DB_PATH)) as conn:
+                return list(conn.iterdump())
+        before = dump()
+        with patch.dict(os.environ, {october.CURRENT_SETTING: ""}):
+            self.assertIsNone(october.emit_current())
+        with patch.dict(os.environ, {october.CURRENT_SETTING: "1"}), self.assertLogs(october.logger) as logs:
+            rows = {row["id"]: row for row in october.emit_current()}
+        self.assertEqual(len(rows), len(search_settings.active_queries()))
+        self.assertEqual(rows[1]["alerts"], {"sent": 2})
+        self.assertIn("search_text=test1", rows[1]["url"])
+        self.assertNotIn("private", "".join(logs.output))
+        self.assertEqual(dump(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
