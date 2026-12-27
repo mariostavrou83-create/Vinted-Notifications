@@ -107,6 +107,30 @@ class RebuildTests(unittest.TestCase):
         with patch.dict(os.environ, {rebuild.SETTING: ""}):
             self.assertIsNone(rebuild.startup())
 
+    def test_reword_changes_only_the_word_and_restarts_quietly(self):
+        rebuild.apply_once(json.dumps(self.plan))
+        slot, variants = self.ids[1], self.variants()
+        with closing(sqlite3.connect(db.DB_PATH)) as conn, conn:
+            conn.execute("UPDATE vinted_keyword_variants SET primed=1,max_item_id=99")
+        old, other = search_settings.get_search(slot), search_settings.get_search(self.ids[0])
+        before = self.fixture.snapshot()
+        for bad in ([[slot, "coat", "wrap", "x"]], [[slot, "cable knit", "christmas", "x"]], [[1, "a", "b", "x"]], [[slot]]):
+            with self.subTest(bad=bad), patch.dict(os.environ, {rebuild.REWORD_SETTING: json.dumps(bad)}):
+                with self.assertLogs(rebuild.logger, "WARNING"):
+                    rebuild.startup()
+                self.assertEqual(self.fixture.snapshot(), before)
+        plan = json.dumps([[slot, "cable knit", "wrap", "Brand — wrap knitwear"]])
+        self.assertEqual(rebuild.reword_once(plan), {"reworded": 1, "active": 100})
+        new = search_settings.get_search(slot)
+        self.assertEqual((new["shared_keywords"], new["vinted_keywords"]), (["wrap"], ["wrap"]))
+        self.assertIn("search_text=wrap", new["vinted_variants"][0]["url"])
+        self.assertEqual((new["vinted_variants"][0]["primed"], new["query_name"]), (0, "002 · Brand — wrap knitwear"))
+        for key in ("query", "exclusions", "vinted_max_total", "reference_id", "reminder"):
+            self.assertEqual(new[key], old[key])
+        self.assertEqual(search_settings.get_search(self.ids[0]), other)
+        self.assertEqual(self.variants(), variants)
+        self.assertIsNone(rebuild.reword_once(plan))
+
     def test_added_blocked_words_leave_womens_listings_alone(self):
         for title in ("Women's fur coat", "Womens fur coat", "Ladies jacket"):
             self.assertIsNone(search_settings.excluded_by(title, rebuild.BLOCKED) or None)
