@@ -457,6 +457,10 @@ if __name__ == "__main__":
         logger.info("Saved-search cohort startup: state=%s searches=%s routes=%s reason_code=%s",
                     cohort["state"], cohort.get("searches"), cohort.get("routes"),cohort.get("reason_code","none"))
 
+    from october_search_report import emit as emit_october_report
+
+    emit_october_report()
+
     # Plugin checker
     plugin_checker()
 
