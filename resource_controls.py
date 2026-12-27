@@ -22,9 +22,10 @@ def individual_rate_ceiling(configured, checks, target, *, route_counts=None):
     Provider reductions are applied by RequestBudget after this ceiling.
     """
     if route_counts is not None:
-        maximum = 2.0 * len(route_counts)
+        from search_proxy_routes import REQUESTS_PER_ROUTE, revisit_floor
+        maximum = REQUESTS_PER_ROUTE * len(route_counts)
         return min(maximum, configured or maximum,
-                   len(route_counts) * max(route_counts, default=0) / max(10, target)
+                   len(route_counts) * max(route_counts, default=0) / max(revisit_floor(route_counts), target)
                    if any(route_counts) else maximum)
     return min(INDIVIDUAL_REQUESTS_PER_SECOND,
                configured or INDIVIDUAL_REQUESTS_PER_SECOND,
@@ -131,7 +132,8 @@ def summary():
             if set(queries) - assigned:
                 raise RouteConfigurationError("Active searches need an explicit fixed route assignment")
             route_counts = [sum(q in queries for q in route.searches) for route in routes]
-            target = max(10, target)
+            from search_proxy_routes import revisit_floor
+            target = max(revisit_floor(route_counts), target)
     effective_rate = individual_rate_ceiling(rate, checks, target, route_counts=route_counts) if individual else rate
     effective_checks = max(route_counts) * len(route_counts) if route_counts else checks
     options = [

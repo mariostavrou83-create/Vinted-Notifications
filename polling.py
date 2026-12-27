@@ -633,7 +633,7 @@ class Poller:
             self.direct = bool(self.individual and self.queries)
             if self.routes:
                 self.routes.validate_active(self.queries)
-                self.target = max(10.0, self.target)
+                self.target = max(self.routes.minimum_interval, self.target)
             if self.queries and not self.restored_backoff:
                 budget.restore_auth_backoff()
                 if not self.direct and not self.request_rate and len(self.queries) > DEFAULT_WORKERS:
@@ -644,9 +644,10 @@ class Poller:
                         logger.info("Individual saved searches: rules=%s target=%.1fs workers=%s",
                                     len(self.queries), self.target, self.workers)
                         if self.routes:
-                            logger.info("Fixed saved-search routes: routes=%s assignments=%s workers_per_route=1 minimum_interval=10s",
+                            logger.info("Fixed saved-search routes: routes=%s assignments=%s workers_per_route=1 minimum_interval=%gs",
                                         len(self.routes.routes),
-                                        "/".join(str(len(route.searches)) for route in self.routes.routes))
+                                        "/".join(str(len(route.searches)) for route in self.routes.routes),
+                                        self.routes.minimum_interval)
                     elif self.base_fetch is fetch_query and not self.individual:
                         # A slow read at a higher dispatch rate must not open
                         # a second guest session and stall the entire queue.

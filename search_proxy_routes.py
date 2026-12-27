@@ -21,9 +21,18 @@ ENVIRONMENT_KEY = "MSJ_SEARCH_PROXY_ROUTES"
 SUPPORTED_ROUTE_COUNTS = (2, 5)
 SEARCHES_PER_ROUTE = 20
 REQUESTS_PER_ROUTE = 2.0
-MINIMUM_INTERVAL = 10.0
+MINIMUM_INTERVAL = 5.0
 ASSIGNMENT_KEY = "vinted_fixed_search_assignments_v1"
 HOLD_KEY = "vinted_fixed_search_route_holds_v1"
+
+
+def revisit_floor(route_counts):
+    """Shortest repeat for the busiest route at an unchanged per-proxy rate.
+
+    Twenty active searches still need ten seconds. Ten or fewer can repeat
+    every five, because the same two requests a second cover them sooner.
+    """
+    return max(MINIMUM_INTERVAL, max(route_counts, default=0) / REQUESTS_PER_ROUTE)
 
 
 class RouteConfigurationError(ValueError):
@@ -134,6 +143,7 @@ class SearchProxyRoutes:
         self.until = [0.0] * len(routes)
         self.last_start = [float("-inf")] * len(routes)
         self.query_starts = {}
+        self.minimum_interval = SEARCHES_PER_ROUTE / REQUESTS_PER_ROUTE
         self.intervals = [[] for _ in routes]
         self.turn = 0
         self.lock = threading.Lock()
@@ -153,6 +163,8 @@ class SearchProxyRoutes:
             self.assignments = {q: index for index, route in enumerate(self.routes) for q in route.searches}
         if set(queries) - self.assignments.keys():
             raise RouteConfigurationError("Active searches need an explicit fixed route assignment")
+        self.minimum_interval = revisit_floor(
+            [sum(q in queries for q in route.searches) for route in self.routes])
         if queries and not self.holds_loaded:
             with closing(sqlite3.connect(db.DB_PATH, timeout=.05)) as conn:
                 row = conn.execute("SELECT value FROM parameters WHERE key=?", (HOLD_KEY,)).fetchone()
@@ -187,11 +199,11 @@ class SearchProxyRoutes:
         largest = max((sum(q in queries for q in route.searches) for route in self.routes), default=0)
         maximum = len(self.routes) * REQUESTS_PER_ROUTE
         return min(maximum, configured or maximum,
-                   len(self.routes) * largest / max(MINIMUM_INTERVAL, target) if largest else maximum)
+                   len(self.routes) * largest / max(revisit_floor([largest]), target) if largest else maximum)
 
     def cycle(self, rate, queries, target):
         largest = max((sum(q in queries for q in route.searches) for route in self.routes), default=0)
-        return max(MINIMUM_INTERVAL, target, largest * len(self.routes) / rate if rate else 0)
+        return max(revisit_floor([largest]), target, largest * len(self.routes) / rate if rate else 0)
 
     def select(self, eligible, pending, now):
         """Consume this route's slot even if it is slow, held, or has no due work."""
@@ -204,7 +216,7 @@ class SearchProxyRoutes:
         if any(self.assignments.get(q) == index for q in pending):
             return []
         return next(([row] for row in eligible if self.assignments.get(row[2]) == index
-                     and now >= self.query_starts.get(row[2], float("-inf")) + MINIMUM_INTERVAL), [])
+                     and now >= self.query_starts.get(row[2], float("-inf")) + self.minimum_interval), [])
 
     def submit(self, query_id, fetch, query, count, now):
         index = self.assignments[query_id]

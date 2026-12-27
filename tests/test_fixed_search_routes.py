@@ -247,10 +247,10 @@ class FixedSchedulerTests(FixedSchedulerFixture, unittest.TestCase):
             selected.clear()
             self.advance(2)
             selected[1] = all_queries[1]
-            self.advance(6)
+            self.advance(2)
             self.assertEqual(len(self.starts), 1)
             self.advance(3)
-            self.assertGreaterEqual(self.starts[1][0] - first, 10)
+            self.assertGreaterEqual(self.starts[1][0] - first, 5)
 
     def test_empty_or_paused_queries_do_not_dispatch_or_divide_by_zero(self):
         with patch.object(polling.vinted_keywords, "expand", return_value={}):
@@ -348,6 +348,35 @@ class FiveFixedSchedulerTests(FixedSchedulerFixture, unittest.TestCase):
             self.assertTrue(all(b - a >= .5 - 1e-8 for a, b in zip(stamps, stamps[1:])))
         self.assertTrue(all(b[0] - a[0] >= .1 - 1e-8 for a, b in zip(self.starts, self.starts[1:])))
         self.assertEqual(resource_controls.summary()["cycle"], 10)
+
+    def check_quieter_routes(self, per_route, expected):
+        all_queries = polling.vinted_keywords.expand(search_settings.active_queries())
+        kept = {q: row for q, row in all_queries.items() if (abs(q) - 1) % 20 < per_route}
+        with patch.object(polling.vinted_keywords, "expand", return_value=kept):
+            self.tick(self.now)
+            self.advance(36)
+            self.assertEqual(resource_controls.summary()["cycle"], expected)
+        by_query, by_route = defaultdict(list), defaultdict(list)
+        for at, key, index in self.starts:
+            by_query[key].append(at)
+            by_route[index].append(at)
+        self.assertEqual(set(by_query), set(kept))
+        for stamps in by_query.values():
+            gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+            self.assertTrue(gaps)
+            self.assertTrue(all(expected <= gap <= expected + .8 for gap in gaps[1:]), gaps)
+        # The per-proxy request rate must not rise when searches repeat sooner.
+        for stamps in by_route.values():
+            self.assertTrue(all(b - a >= .5 - 1e-8 for a, b in zip(stamps, stamps[1:])))
+
+    def test_ten_active_searches_per_route_repeat_every_five_seconds(self):
+        self.check_quieter_routes(10, 5)
+
+    def test_fourteen_active_searches_per_route_repeat_every_seven_seconds(self):
+        self.check_quieter_routes(14, 7)
+
+    def test_very_small_routes_never_repeat_faster_than_five_seconds(self):
+        self.check_quieter_routes(3, 5)
 
     def test_five_slow_clients_can_run_once_each_without_global_two_worker_bottleneck(self):
         self.budget.server_success(self.now)

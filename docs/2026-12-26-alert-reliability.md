@@ -48,6 +48,14 @@ Fixed-route rate limits and transport failures wait at least 60 seconds, with
 longer provider Retry-After values taking precedence. Proxy-specific holds
 remain attached to their assigned route and are persisted without credentials.
 
+### Shorter repeats for lightly used routes
+
+The repeat floor now follows the busiest route's active searches at the same two
+requests per second per proxy: 20 searches need ten seconds, 14 need seven, and
+ten or fewer repeat every five. Five seconds is the hard floor. An owner target
+above that floor still wins, so the saved interval must also be lowered. Route
+assignments, the twenty-search limit, cooldowns and Retry-After are unchanged.
+
 ## Home delivery
 
 `MSJ_FAST_HOME_ALERTS=1` enables the existing deferred-media delivery path for
