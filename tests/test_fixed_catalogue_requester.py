@@ -56,6 +56,7 @@ class FixedCatalogueTests(unittest.TestCase):
         for request in (first, second):
             self.assertEqual(request.url.host, "api.vinted.co.uk")
             self.assertEqual(request.headers["User-Agent"], "Mozilla/5.0")
+            self.assertEqual(request.headers["Accept-Language"], "en-GB,en;q=0.9")
             self.assertEqual(request.headers["Authorization"], "Bearer guest")
             self.assertEqual(request.headers["Origin"], fixed.ORIGIN.rstrip("/"))
             self.assertEqual(request.headers["Referer"], fixed.ORIGIN)

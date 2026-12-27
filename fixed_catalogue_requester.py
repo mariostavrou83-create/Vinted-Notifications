@@ -67,7 +67,8 @@ class FixedGuestRequester:
                 proxy=proxy, follow_redirects=False, trust_env=False,
                 limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
                 timeout=httpx.Timeout(5, connect=2, pool=1),
-                headers={"User-Agent": "Mozilla/5.0"},
+                # UK wording needs an English request; no language was sent before.
+                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-GB,en;q=0.9"},
             )
         except (ValueError, httpx.InvalidURL):
             raise ValueError("Fixed catalogue transport configuration failed") from None
