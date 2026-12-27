@@ -475,6 +475,26 @@ def create_app(test_config=None):
             return render_template("msj_search_drafts.html", result=result)
         return render_template("msj_search_drafts.html")
 
+    @app.get("/search-history")
+    def search_history_page():
+        import sqlite3
+        from search_history import export_csv, report
+
+        start, end = request.args.get("start", ""), request.args.get("end", "")
+        data, error = None, ""
+        if start or end:
+            try:
+                data = report(Path(db.DB_PATH), start, end)
+            except (ValueError, TypeError, OverflowError, OSError, sqlite3.Error):
+                error = ("Choose up to 31 days with a compatible backup within the dates "
+                         "and another after them for the send history.")
+        if data and request.args.get("format") == "csv":
+            return send_file(io.BytesIO(export_csv(data)), mimetype="text/csv",
+                             download_name=f"Vinted-{data['start']}-to-{data['end']}.csv",
+                             as_attachment=True)
+        return render_template("msj_search_history.html", report=data, error=error,
+                               start=start, end=end), 400 if error else 200
+
     @app.get("/search-review.json")
     def search_review_export():
         from search_review_export import bounded_view, collect

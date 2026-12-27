@@ -69,15 +69,16 @@ def item_extractor(items_queue, new_items_queue, stop_event):
     logger.info("Item extractor process started")
     try:
         while True:
-            # Check if there's an item in the queue
             try:
-                while core.clear_item_queue(items_queue, new_items_queue):
+                # Wake on arrival without keeping a SQLite connection open.
+                # Idle time is bounded for heartbeat and shutdown checks.
+                while core.clear_item_queue(items_queue, new_items_queue, timeout=.1):
                     pass
             except Exception as exc:  # noqa: BLE001
                 # The next poll retries unseen items after a failed atomic write.
                 logger.error("Item extraction will retry after %s", type(exc).__name__)
                 time.sleep(1)
-            if stop_event.wait(0.025):
+            if stop_event.is_set():
                 from frontier_heartbeats import flush
 
                 flush()

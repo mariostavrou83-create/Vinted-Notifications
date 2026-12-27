@@ -319,24 +319,39 @@ def active_queries(*, include_home=False):
                 (SELECT 1 FROM vinted_home_guides hg WHERE hg.query_id=q.id))""", (include_home,))]
 
 
-def processing_states():
+def processing_states(scheduler_ids=None):
     """Committed per-search frontiers for reusing unchanged catalogue pages.
 
     A frontier is written only after every item transaction succeeds. Unprimed
     searches and keyword alternatives must still reach the item extractor.
     """
+    # A negative key identifies one keyword variant, never its parent.
+    # Larger unbounded callers keep the original two complete queries.
+    selected = scheduler_ids is not None and len(scheduler_ids) <= 800
+    if selected and not scheduler_ids:
+        return {}
+    ordinary_ids = [q for q in scheduler_ids if q > 0] if selected else []
+    variant_ids = [-q for q in scheduler_ids if q < 0] if selected else []
+
+    def fetch(sql, key, ids):
+        if not selected:
+            return conn.execute(sql).fetchall()
+        if not ids:
+            return []
+        return conn.execute(sql + " WHERE " + key + " IN (" + ",".join("?" for _ in ids) + ")", ids).fetchall()
+
     with closing(connection()) as conn:
-        ordinary = conn.execute("""SELECT q.id AS scheduler_id, q.query AS url,
+        ordinary = fetch("""SELECT q.id AS scheduler_id, q.query AS url,
             COALESCE(d.revision,0) AS revision,
             (q.last_item IS NOT NULL AND COALESCE(d.rebaseline,0)=0
                 AND f.query_id IS NOT NULL) AS primed,
             COALESCE(f.max_item_id,0) AS max_item_id
             FROM queries q LEFT JOIN search_dashboard d ON d.query_id=q.id
-            LEFT JOIN listing_frontiers f ON f.query_id=q.id""").fetchall()
-        variants = conn.execute("""SELECT -v.id AS scheduler_id, v.url,
+            LEFT JOIN listing_frontiers f ON f.query_id=q.id""", "q.id", ordinary_ids)
+        variants = fetch("""SELECT -v.id AS scheduler_id, v.url,
             COALESCE(d.revision,0) AS revision, v.primed, v.max_item_id
             FROM vinted_keyword_variants v
-            LEFT JOIN search_dashboard d ON d.query_id=v.query_id""").fetchall()
+            LEFT JOIN search_dashboard d ON d.query_id=v.query_id""", "v.id", variant_ids)
     return {row["scheduler_id"]: dict(row) for row in (*ordinary, *variants)}
 
 
