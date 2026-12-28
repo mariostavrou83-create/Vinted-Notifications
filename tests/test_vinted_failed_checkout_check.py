@@ -46,7 +46,9 @@ class FailedCheckoutCheckTests(unittest.TestCase):
         self.assertEqual(buying.result("123"), self.attempt)
         self.assertEqual(buyer.settings(), before)
         self.assertEqual([c.args[:2] for c in self.client.request.call_args_list], [
-            ("POST", "/api/v2/conversations"), ("POST", "/api/v2/purchases/checkout/build"),
+            ("POST", "/messaging/main/inquiries"),
+            ("GET", "/messaging/main/conversations/7001"),
+            ("POST", "/api/v2/purchases/checkout/build"),
         ])
         self.assertEqual(self.saved()["checkout_id"], "checkout-123")
         self.assertEqual(self.saved()["transaction_id"], "456")
@@ -58,11 +60,11 @@ class FailedCheckoutCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(buyer.BuyerError, "already been checked"):
             self.run_check()
         self.connection.assert_called_once()
-        self.assertEqual(self.client.request.call_count, 2)
+        self.assertEqual(self.client.request.call_count, 3)
 
     def test_build_challenge_retains_transaction_and_never_retries_check(self):
         self.client.request.side_effect = [
-            {"conversation": {"transaction": {"id": 456}}},
+            {"conversation_id": "7001"}, fixtures.purchase_inquiry(),
             buyer.BuyerError("private challenge URL", status=403, reason="security_challenge"),
         ]
         with self.assertRaises(buyer.BuyerError) as error:
@@ -124,7 +126,7 @@ class FailedCheckoutCheckTests(unittest.TestCase):
 
     def test_pre_fix_explicit_refusal_can_be_checked_once_reusing_transaction(self):
         self.client.request.side_effect = [
-            {"conversation": {"transaction": {"id": 456}}},
+            {"conversation_id": "7001"}, fixtures.purchase_inquiry(),
             buyer.BuyerError("Blocked", status=403, reason="security_challenge"),
         ]
         with self.assertRaises(buyer.BuyerError):
@@ -156,7 +158,7 @@ class FailedCheckoutCheckTests(unittest.TestCase):
                 conn.commit()
                 with self.assertRaisesRegex(buyer.BuyerError, "already been checked"):
                     self.run_check()
-        self.assertEqual(self.client.request.call_count, 2)
+        self.assertEqual(self.client.request.call_count, 3)
 
 
 class FailedCheckoutOwnerTests(fixtures.DatabaseFixture, unittest.TestCase):

@@ -230,26 +230,10 @@ def review_latest(*, item_id=None):
                     transaction_id = draft["transaction_id"]
                     result["conversation_reused"] = True
                 else:
-                    data = client.request(
-                        "POST",
-                        "/api/v2/conversations",
-                        {
-                            "initiator": "buy",
-                            "item_id": row["item_id"],
-                            "opposite_user_id": seller,
-                        },
+                    transaction_id = buying.open_purchase_transaction(
+                        client, row["item_id"], seller, config["user_id"]
                     )
-                    transaction = (data.get("conversation") or {}).get(
-                        "transaction"
-                    ) or {}
-                    transaction_id = transaction.get("id")
-                    if not str(transaction_id).isdigit():
-                        raise buyer.BuyerError(
-                            "Vinted did not return a purchase transaction."
-                        )
                     result["conversation_created"] = True
-                    if transaction.get("is_reserved") is True:
-                        result["reservation"] = "reported_by_vinted"
                     draft = {
                         "item_id": row["item_id"],
                         "query_id": row["query_id"],

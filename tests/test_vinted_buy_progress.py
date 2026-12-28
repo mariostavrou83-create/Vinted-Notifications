@@ -162,9 +162,10 @@ class CheckoutEvidenceIntegrationTests(unittest.TestCase):
             [
                 call(
                     "POST",
-                    "/api/v2/conversations",
-                    {"initiator": "buy", "item_id": "123", "opposite_user_id": "100"},
+                    "/messaging/main/inquiries",
+                    {"item_ids": ["123"], "receiver_id": "100"},
                 ),
+                call("GET", "/messaging/main/conversations/7001"),
                 call(
                     "POST",
                     "/api/v2/purchases/checkout/build",

@@ -98,6 +98,26 @@ class MSJSharedTests(unittest.IsolatedAsyncioTestCase):
             await owner.purchase_status_command(update, self.context)
         update.effective_message.reply_text.assert_awaited_once()
 
+    async def test_group_reports_only_the_verified_reason_for_a_stopped_purchase(self):
+        for reason, expected in (
+            ("inquiry_unavailable", "could not open checkout"),
+            ("purchase_unverified", "did not confirm the purchase details"),
+            ("item_sold", "already sold"),
+            ("item_closed", "closed or hidden"),
+        ):
+            with self.subTest(reason=reason):
+                self.context.bot.send_message.reset_mock()
+                self.buy.return_value = {
+                    "state": "failed_before_payment",
+                    "reason": reason,
+                    "message": "private response",
+                }
+                await group_buy.callback(self.tap(self.group.owner), self.context)
+                self.context.bot.send_message.assert_awaited_once()
+                text = self.context.bot.send_message.await_args.kwargs["text"]
+                self.assertIn(expected, text)
+                self.assertNotIn("private response", text)
+
     async def test_owner_can_confirm_existing_group_payment_without_new_buy(self):
         self.result.return_value = {"item_id": "789", "state": "unknown", "updated": 33.0}
         offer = owner.descriptor(self.result.return_value, from_status=True, shared_group=self.group)

@@ -93,11 +93,9 @@ def check(item_id, expected_updated):
             transaction_id = saved.get("transaction_id")
             if transaction_id is None:
                 saved["stage"] = "conversation"
-                conversation = client.request("POST", "/api/v2/conversations", {
-                    "initiator": "buy", "item_id": item_id, "opposite_user_id": seller,
-                })
-                transaction = (conversation.get("conversation") or {}).get("transaction") or {}
-                transaction_id = transaction.get("id")
+                transaction_id = buying.open_purchase_transaction(
+                    client, item_id, seller, config["user_id"]
+                )
             if not re.fullmatch(r"[0-9]{1,24}", str(transaction_id)):
                 raise buyer.BuyerError("Vinted did not return a purchase transaction.")
             saved.update(transaction_id=str(transaction_id), stage="checkout_build")

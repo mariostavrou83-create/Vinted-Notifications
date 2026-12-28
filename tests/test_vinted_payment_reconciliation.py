@@ -8,7 +8,7 @@ from contextlib import closing
 from unittest.mock import Mock, patch
 
 from test_search_controls import DatabaseFixture
-from test_vinted_buying import DEVICE, web_checkout
+from test_vinted_buying import DEVICE, purchase_inquiry, web_checkout
 
 import search_settings
 import vinted_buyer as buyer
@@ -43,7 +43,7 @@ class PaymentReconciliationTests(DatabaseFixture, unittest.TestCase):
         }
         self.checkout = web_checkout()
         self.payment = {"payment": {"status": "success"}}
-        self.client = Mock()
+        self.client = Mock(account_role="buyer", _verified_session=("99", b"test", {}))
         self.client.request.side_effect = self.request
         self.client.listing_page.side_effect = lambda url, item_id: self.request(
             "GET", "/api/v2/items/" + str(item_id)
@@ -67,8 +67,10 @@ class PaymentReconciliationTests(DatabaseFixture, unittest.TestCase):
                     "price": {"amount": "15.00", "currency_code": "GBP"},
                 }
             }
-        if path == "/api/v2/conversations":
-            return {"conversation": {"transaction": {"id": 456}}}
+        if path == "/messaging/main/inquiries":
+            return {"conversation_id": "7001", "transaction_id": "456"}
+        if path == "/messaging/main/conversations/7001":
+            return purchase_inquiry()
         if path in (
             "/api/v2/purchases/checkout/build",
             "/api/v2/purchases/checkout-123/checkout",

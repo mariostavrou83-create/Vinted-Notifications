@@ -1192,6 +1192,7 @@ class Client:
         )
         self.csrf = ""
         self._verified_session = None
+        self._purchase_inquiry = False
         self._loaded_session_reference = None
         if saved:
             try:
@@ -2068,7 +2069,9 @@ class Client:
                     )
                 except Exception:  # noqa: BLE001,S110 -- optional payment evidence
                     pass
-            if self.retry_security_check(
+            # An owner tap allows only one purchase inquiry. Stop on a
+            # challenge even if the response to the write was ambiguous.
+            if not (messaging_gateway and self._purchase_inquiry) and self.retry_security_check(
                 response, data, error, payment=path.endswith("/payment"),
                 allow_checkout_followup=(method == "POST" and path == "/api/v2/purchases/checkout/build"),
             ):

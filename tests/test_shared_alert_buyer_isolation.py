@@ -11,7 +11,7 @@ from contextlib import closing
 from unittest.mock import Mock, patch
 
 from test_search_controls import DatabaseFixture
-from test_vinted_buying import DEVICE, checkout
+from test_vinted_buying import DEVICE, checkout, purchase_inquiry
 
 import dashboard_store
 import search_settings
@@ -200,7 +200,7 @@ class SharedCheckoutEdits(DatabaseFixture, unittest.TestCase):
             "price": "15.00",
             "currency": "GBP",
         }
-        self.client = Mock()
+        self.client = Mock(account_role="buyer", _verified_session=("99", b"test", {}))
         self.client.listing_page.return_value = {
             "item": {
                 "id": 123,
@@ -213,8 +213,10 @@ class SharedCheckoutEdits(DatabaseFixture, unittest.TestCase):
         self.on_choices = lambda: None
 
         def response(method, path, body=None):
-            if path == "/api/v2/conversations":
-                return {"conversation": {"transaction": {"id": 456}}}
+            if path == "/messaging/main/inquiries":
+                return {"conversation_id": "7001", "transaction_id": "456"}
+            if path == "/messaging/main/conversations/7001":
+                return purchase_inquiry()
             if path == "/api/v2/purchases/checkout/build":
                 return {"checkout": checkout()}
             if path == "/api/v2/purchases/checkout-123/checkout":

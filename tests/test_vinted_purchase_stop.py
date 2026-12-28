@@ -74,7 +74,8 @@ class StopTests(unittest.TestCase):
     def test_stop_during_each_inflight_request_stops_the_next_step(self):
         original = self.fixture.client.request.side_effect
         for path in (
-            "/api/v2/conversations",
+            "/messaging/main/inquiries",
+            "/messaging/main/conversations/7001",
             "/api/v2/purchases/checkout/build",
             "/api/v2/purchases/checkout-123/checkout",
         ):

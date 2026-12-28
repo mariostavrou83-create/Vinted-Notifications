@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import requests
 import test_dashboard
 from test_search_controls import DatabaseFixture
-from test_vinted_buying import DEVICE, web_checkout
+from test_vinted_buying import DEVICE, purchase_inquiry, web_checkout
 
 import photo_cards
 import search_settings
@@ -101,7 +101,7 @@ class CheckoutPreferencesTests(DatabaseFixture, unittest.TestCase):
         self.points = pickup_data()
         self.payment = {"payment": {"status": "success"}}
         self.corrupt = None
-        self.client = Mock()
+        self.client = Mock(account_role="buyer", _verified_session=("99", b"test", {}))
         self.client.request.side_effect = self.request
         self.client.listing_page.return_value = {
             "item": {
@@ -174,8 +174,10 @@ class CheckoutPreferencesTests(DatabaseFixture, unittest.TestCase):
                     "user": {"id": 100},
                 }
             }
-        if path == "/api/v2/conversations":
-            return {"conversation": {"transaction": {"id": 456}}}
+        if path == "/messaging/main/inquiries":
+            return {"conversation_id": "7001", "transaction_id": "456"}
+        if path == "/messaging/main/conversations/7001":
+            return purchase_inquiry()
         if path == "/api/v2/purchases/checkout/build":
             return {"checkout": copy.deepcopy(self.checkout)}
         raise AssertionError(path)

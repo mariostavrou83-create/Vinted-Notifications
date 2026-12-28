@@ -1390,6 +1390,151 @@ def verified_listing(client, row, config, limits):
     return current_price, seller
 
 
+def open_purchase_transaction(client, item_id, seller_id, buyer_id):
+    """Open one inquiry and bind its transaction to this buyer and listing."""
+    import vinted_offer_browser
+    from vinted_offer_inquiries import conversation_id
+
+    role = client.account_role
+
+    def check_account():
+        checkpoint()
+        session = client._verified_session
+        if (
+            role not in ("buyer", "seller")
+            or client.account_role != role
+            or not session
+            or session[0] != buyer_id
+            or (
+                role == "seller"
+                and not vinted_autobuy.can_submit(
+                    client, "POST", "/api/v2/purchases/checkout/build"
+                )
+            )
+        ):
+            raise buyer.BuyerError(
+                "The purchase account could not be verified. No payment was sent.",
+                reason="account_changed",
+            )
+
+    item_id = str(item_id)
+    if seller_id == buyer_id or not all(
+        isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,23}", value)
+        for value in (item_id, seller_id, buyer_id)
+    ):
+        _inquiry_mismatch("request")
+    check_account()
+    # Choose the configured transport once. Never switch or resend after a
+    # refusal or an uncertain result. Only the pinned MSJ account uses its worker.
+    native = role == "seller" and vinted_offer_browser.enabled()
+    client._purchase_inquiry = True
+    try:
+        if native:
+            created = vinted_offer_browser.create(
+                client,
+                {
+                    "id": "autobuy",
+                    "account_id": buyer_id,
+                    "item_id": item_id,
+                    "recipient_id": seller_id,
+                },
+            )
+        else:
+            created = client.request(
+                "POST",
+                "/messaging/main/inquiries",
+                {"item_ids": [item_id], "receiver_id": seller_id},
+            )
+        check_account()
+        cid = (
+            conversation_id(created.get("conversation_id"))
+            if isinstance(created, dict)
+            else None
+        )
+        if not cid or (cid.isdigit() and not int(cid)):
+            _inquiry_mismatch("conversation_id")
+        detail = client.request("GET", f"/messaging/main/conversations/{cid}")
+        check_account()
+    except buyer.BuyerError as exc:
+        if exc.status == 404 and exc.reason in (
+            "unreadable",
+            "http_error",
+            "not_confirmed",
+        ):
+            raise buyer.BuyerError(
+                "Vinted could not open the purchase conversation. No payment was sent.",
+                status=404,
+                reason="inquiry_unavailable",
+            ) from None
+        raise
+    finally:
+        client._purchase_inquiry = False
+
+    transaction_id = _checked_purchase_inquiry(
+        created, detail, cid, item_id, seller_id, buyer_id
+    )
+    logger.info("Autobuy inquiry: verified=True native=%s", native)
+    return transaction_id
+
+
+def _inquiry_mismatch(check):
+    # Fixed labels only. Conversation bodies can contain private messages.
+    logger.info("Autobuy inquiry: verified=False check=%s", check)
+    raise buyer.BuyerError(
+        "Vinted did not confirm the purchase details for this item. No payment was sent.",
+        reason="purchase_unverified",
+    )
+
+
+def _checked_purchase_inquiry(created, detail, cid, item_id, seller_id, buyer_id):
+    from vinted_offer_inquiries import conversation_id
+
+    if not isinstance(detail, dict) or conversation_id(detail.get("id")) != cid:
+        _inquiry_mismatch("conversation")
+    data = detail.get("data")
+    others = detail.get("opposite_users")
+    if (
+        detail.get("conversation_type") != "inquiry"
+        or detail.get("allow_reply") is not True
+        or not isinstance(data, dict)
+        or data.get("current_user_side") != "buyer"
+        or not isinstance(others, list)
+        or len(others) != 1
+        or not isinstance(others[0], dict)
+        or not isinstance(others[0].get("data"), dict)
+        or str(others[0]["data"].get("id")) != seller_id
+    ):
+        _inquiry_mismatch("participants")
+    items = data.get("items")
+    if (
+        not isinstance(items, list)
+        or len(items) != 1
+        or not isinstance(items[0], dict)
+        or str(items[0].get("inventory_item_id")) != item_id
+        or items[0].get("is_deleted") is not False
+    ):
+        _inquiry_mismatch("item")
+    tx = str(data.get("transaction_id"))
+    if not re.fullmatch(r"[1-9][0-9]{0,23}", tx):
+        _inquiry_mismatch("transaction")
+    for source in (created, detail, data, items[0]):
+        for key, expected in (
+            ("buyer_id", buyer_id),
+            ("seller_id", seller_id),
+            ("transaction_id", tx),
+        ):
+            if key in source and str(source[key]) != expected:
+                _inquiry_mismatch("conflicting_ids")
+        if any(
+            source.get(flag)
+            for flag in ("is_paid", "is_reserved", "is_closed", "is_sold", "is_hidden")
+        ):
+            _inquiry_mismatch("closed")
+        if "can_buy" in source and source["can_buy"] is not True:
+            _inquiry_mismatch("unavailable")
+    return int(tx)
+
+
 def checkout_link_id(url):
     """Accept only an ordinary, owner-supplied UK transaction checkout link."""
     message = "Paste the existing Vinted UK checkout link, including its purchase and order details."
@@ -2025,19 +2170,9 @@ def _buy(row):
             phase = "preparing the purchase"
             report("opening_checkout")
             checkpoint()
-            conversation = client.request(
-                "POST",
-                "/api/v2/conversations",
-                {"initiator": "buy", "item_id": item_id, "opposite_user_id": seller},
+            transaction_id = open_purchase_transaction(
+                client, item_id, seller, config["user_id"]
             )
-            transaction = (conversation.get("conversation") or {}).get(
-                "transaction"
-            ) or {}
-            transaction_id = transaction.get("id")
-            if not re.fullmatch(r"[0-9]{1,24}", str(transaction_id)):
-                raise buyer.BuyerError(
-                    "Vinted did not prepare a purchase for this item."
-                )
             phase = "building the checkout"
             checkpoint()
             built = client.request(

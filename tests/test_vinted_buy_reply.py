@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from telegram.error import NetworkError
 from test_search_controls import DatabaseFixture
-from test_vinted_buying import DEVICE, checkout
+from test_vinted_buying import DEVICE, checkout, purchase_inquiry
 
 import photo_cards
 import search_settings
@@ -71,7 +71,7 @@ class BuyReplyTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         )
         self.final = checkout()
         self.payment = {"payment": {"status": "success"}}
-        self.client = Mock()
+        self.client = Mock(account_role="buyer", _verified_session=("99", b"test", {}))
 
         def response(method, path, body=None):
             if path == "/api/v2/items/123":
@@ -82,8 +82,10 @@ class BuyReplyTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                         "price": {"amount": "15.00", "currency_code": "GBP"},
                     }
                 }
-            if path == "/api/v2/conversations":
-                return {"conversation": {"transaction": {"id": 456}}}
+            if path == "/messaging/main/inquiries":
+                return {"conversation_id": "7001", "transaction_id": "456"}
+            if path == "/messaging/main/conversations/7001":
+                return purchase_inquiry()
             if path in (
                 "/api/v2/purchases/checkout/build",
                 "/api/v2/purchases/checkout-123/checkout",

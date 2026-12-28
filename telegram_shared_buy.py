@@ -44,7 +44,11 @@ REASON_TEXT = {
     "shipping_over_limit": "Shipping costs £5 or more.",
     "shipping_unverified": "Finder could not confirm the shipping charge.",
     "item_unavailable": "This item is no longer available.",
+    "item_sold": "This item has already sold.",
+    "item_closed": "This listing is closed or hidden.",
     "item_reserved": "This item is reserved.",
+    "purchase_unverified": "Vinted did not confirm the purchase details. No payment was sent.",
+    "inquiry_unavailable": "Vinted could not open checkout for this item. No payment was sent.",
     "search_inactive": "The saved search is no longer active.",
     "disabled": "The account owner has turned off Autobuy.",
 }

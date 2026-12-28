@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import test_dashboard
 from test_search_controls import DatabaseFixture
-from test_vinted_buying import DEVICE, web_checkout
+from test_vinted_buying import DEVICE, purchase_inquiry, web_checkout
 
 import search_settings
 import vinted_buyer as buyer
@@ -21,7 +21,7 @@ import vinted_buying as buying
 import vinted_telegram_review as review
 from web_ui_plugin.web_ui import create_app
 
-PROXY = "http://offline-owner:offline-password@proxy.example.test:12323"
+PROXY = "http://proxy.example.test:12323"
 KEY = "CAP-offline-private-key"
 
 
@@ -49,7 +49,7 @@ class ReviewTests(DatabaseFixture, unittest.TestCase):
                 return_value={"outcome": "verified"},
             )
         )
-        self.client = Mock()
+        self.client = Mock(account_role="buyer", _verified_session=("99", b"test", {}))
         self.client.listing_page.return_value = {
             "item": {
                 "id": "123",
@@ -88,8 +88,10 @@ class ReviewTests(DatabaseFixture, unittest.TestCase):
                         "price": {"amount": "15.00", "currency_code": "GBP"},
                     }
                 }
-            if path == "/api/v2/conversations":
-                return {"conversation": {"transaction": {"id": 456}}}
+            if path == "/messaging/main/inquiries":
+                return {"conversation_id": "7001", "transaction_id": "456"}
+            if path == "/messaging/main/conversations/7001":
+                return purchase_inquiry()
             if path == "/api/v2/purchases/checkout/build":
                 return {"checkout": {"id": "checkout-123"}}
             if path == "/api/v2/purchases/checkout-123/checkout":
@@ -151,7 +153,7 @@ class ReviewTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(result["reservation"], "not_confirmed")
         self.assertFalse(result["payment_submitted"])
         self.assertFalse(buyer.settings()["enabled"])
-        self.assertEqual(len(self.posts("/conversations")), 1)
+        self.assertEqual(len(self.posts("/inquiries")), 1)
         self.assertEqual(len(self.posts("/checkout/build")), 1)
         self.assertEqual(self.posts("/payment"), [])
         with closing(search_settings.connection()) as conn:
@@ -187,7 +189,7 @@ class ReviewTests(DatabaseFixture, unittest.TestCase):
         result = self.quoted()
         self.assertTrue(result["reused_checkout"])
         self.assertFalse(review.public_review()["approved"])
-        self.assertEqual(len(self.posts("/conversations")), 1)
+        self.assertEqual(len(self.posts("/inquiries")), 1)
         self.assertEqual(len(self.posts("/checkout/build")), 1)
         self.assertEqual(self.posts("/payment"), [])
 
@@ -248,7 +250,7 @@ class ReviewTests(DatabaseFixture, unittest.TestCase):
         second = review.review_latest(item_id="123")
         self.assertEqual(second["outcome"], "quoted")
         self.assertTrue(second["conversation_reused"])
-        self.assertEqual(len(self.posts("/conversations")), 1)
+        self.assertEqual(len(self.posts("/inquiries")), 1)
         self.assertEqual(self.posts("/payment"), [])
 
     def test_uncertain_build_cannot_automatically_create_another_checkout(self):
@@ -264,7 +266,7 @@ class ReviewTests(DatabaseFixture, unittest.TestCase):
         second = review.review_latest(item_id="123")
         self.assertEqual(second["stage"], "checkout_reconciliation")
         self.assertEqual(len(self.posts("/checkout/build")), 1)
-        self.assertEqual(len(self.posts("/conversations")), 1)
+        self.assertEqual(len(self.posts("/inquiries")), 1)
         self.assertEqual(self.posts("/payment"), [])
 
     def blocked_draft(self):
@@ -273,7 +275,8 @@ class ReviewTests(DatabaseFixture, unittest.TestCase):
         )
         with patch.object(buying, "verified_listing", return_value=(1500, "100")):
             self.client.request.side_effect = [
-                {"conversation": {"transaction": {"id": 456}}},
+                {"conversation_id": "7001"},
+                purchase_inquiry(),
                 buyer.BuyerError(
                     "Checkout challenge", reason="security_challenge", status=403
                 ),
@@ -465,7 +468,7 @@ class ReviewTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(buying.buy(self.row)["state"], "paid")
         self.assertEqual(buying.buy(self.row)["state"], "paid")
         self.assertEqual(len(self.posts("/payment")), 1)
-        self.assertEqual(len(self.posts("/conversations")), 1)
+        self.assertEqual(len(self.posts("/inquiries")), 1)
         self.assertEqual(len(self.posts("/checkout/build")), 1)
         self.assertEqual(buying.result("123")["total"], 1884)
 

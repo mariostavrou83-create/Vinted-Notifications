@@ -31,6 +31,20 @@ DEVICE = {
 }
 
 
+def purchase_inquiry():
+    return {
+        "id": "7001",
+        "conversation_type": "inquiry",
+        "allow_reply": True,
+        "opposite_users": [{"data": {"id": "100"}}],
+        "data": {
+            "current_user_side": "buyer",
+            "transaction_id": "456",
+            "items": [{"inventory_item_id": "123", "is_deleted": False}],
+        },
+    }
+
+
 def checkout(total="19.00"):
     return {
         "id": "checkout-123",
@@ -120,12 +134,29 @@ class BuyingTests(DatabaseFixture, unittest.TestCase):
     def test_response_persistence_failure_after_payment_never_submits_again(self):
         from test_vinted_page_data import next_data, purchase_item
 
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute(
+                "UPDATE vinted_buyer SET session=?",
+                (
+                    buyer.encrypt(
+                        {
+                            "cookie_records": [
+                                {
+                                    "name": "access_token_web",
+                                    "value": "fictional-access-token-0123456789",
+                                    "domain": ".vinted.co.uk",
+                                }
+                            ],
+                        }
+                    ),
+                ),
+            )
         original = self.client.request.side_effect
         payment_posts = 0
 
         def response(method, url, **kwargs):
             nonlocal payment_posts
-            path = url.removeprefix(buyer.BASE)
+            path = url.removeprefix(buyer.BASE).removeprefix(buyer.PICKUP_BASE)
             cookies = requests.cookies.RequestsCookieJar()
             text = ""
             if path == "/api/v2/users/current":
@@ -218,7 +249,7 @@ class BuyingTests(DatabaseFixture, unittest.TestCase):
 
         def response(method, url, **kwargs):
             nonlocal identity_count, payment_posts, payment_gets
-            path = url.removeprefix(buyer.BASE)
+            path = url.removeprefix(buyer.BASE).removeprefix(buyer.PICKUP_BASE)
             cookies = requests.cookies.RequestsCookieJar()
             text = ""
             status = 200
@@ -244,7 +275,7 @@ class BuyingTests(DatabaseFixture, unittest.TestCase):
                     ("refresh_token_web", data["refresh_token"]),
                 ):
                     cookies.set(
-                        name, value, domain=".www.vinted.co.uk", path="/", secure=True
+                        name, value, domain=".vinted.co.uk", path="/", secure=True
                     )
             elif path == "/api/v2/items/123":
                 status = 404
@@ -319,7 +350,15 @@ class BuyingTests(DatabaseFixture, unittest.TestCase):
             "anon_id=fictional-anonymous-id; Domain=www.vinted.co.uk; Path=/; Secure; HttpOnly",
         )
         client = buyer.Client(
-            {"cookies": {"access_token_web": "fictional-access-token-0123456789"}}
+            {
+                "cookie_records": [
+                    {
+                        "name": "access_token_web",
+                        "value": "fictional-access-token-0123456789",
+                        "domain": ".vinted.co.uk",
+                    }
+                ]
+            }
         )
         requests.cookies.extract_cookies_to_jar(
             client.session.cookies,
@@ -334,7 +373,7 @@ class BuyingTests(DatabaseFixture, unittest.TestCase):
             conn.execute("UPDATE vinted_buyer SET enabled=1")
 
         def response(method, url, **kwargs):
-            path = url.removeprefix(buyer.BASE)
+            path = url.removeprefix(buyer.BASE).removeprefix(buyer.PICKUP_BASE)
             text = ""
             if path == "/api/v2/users/current":
                 data = {"user": {"id": 99, "login": "owner"}}
@@ -1247,7 +1286,7 @@ class BuyingTests(DatabaseFixture, unittest.TestCase):
                 "user": {"id": 100},
             }
         }
-        self.client = Mock()
+        self.client = Mock(account_role="buyer", _verified_session=("99", b"test", {}))
         self.client.listing_page.side_effect = lambda url, item_id: self.item
         self.final = checkout()
         self.payment = {"payment": {"status": "success"}}
@@ -1264,8 +1303,10 @@ class BuyingTests(DatabaseFixture, unittest.TestCase):
                         "purchase_id": "checkout-123",
                     }
                 }
-            if path == "/api/v2/conversations":
-                return {"conversation": {"transaction": {"id": 456}}}
+            if path == "/messaging/main/inquiries":
+                return {"conversation_id": "7001", "transaction_id": "456"}
+            if path == "/messaging/main/conversations/7001":
+                return purchase_inquiry()
             if path == "/api/v2/purchases/checkout/build":
                 return {"checkout": checkout()}
             if path == "/api/v2/purchases/checkout-123/checkout":
@@ -1288,6 +1329,128 @@ class BuyingTests(DatabaseFixture, unittest.TestCase):
             for c in self.client.request.call_args_list
             if c.args[1].endswith("/payment")
         ]
+
+    def test_verified_buyer_reads_the_exact_inquiry_without_sending_a_reply(self):
+        cid = "01a1a36a-3a23-7d6b-902b-bc85860d0ebf"
+        self.client.request.side_effect = [
+            {"conversation_id": cid, "transaction_id": 456},
+            dict(purchase_inquiry(), id=cid),
+        ]
+        with (
+            patch("vinted_offer_browser.enabled", return_value=True),
+            patch("vinted_offer_browser.create") as native,
+        ):
+            self.assertEqual(
+                buying.open_purchase_transaction(self.client, "123", "100", "99"), 456
+            )
+        native.assert_not_called()
+        self.assertEqual(
+            [c.args for c in self.client.request.call_args_list],
+            [
+                (
+                    "POST",
+                    "/messaging/main/inquiries",
+                    {"item_ids": ["123"], "receiver_id": "100"},
+                ),
+                ("GET", "/messaging/main/conversations/" + cid),
+            ],
+        )
+
+    def test_missing_or_changed_inquiry_evidence_never_reaches_checkout(self):
+        for change in (
+            lambda d: d.update(id="7999"),
+            lambda d: d.update(allow_reply=False),
+            lambda d: d.update(conversation_type="order"),
+            lambda d: d.update(opposite_users=[]),
+            lambda d: d["opposite_users"].append({"data": {"id": "101"}}),
+            lambda d: d["opposite_users"][0]["data"].update(id=101),
+            lambda d: d["data"].update(current_user_side="seller"),
+            lambda d: d["data"].update(buyer_id=17),
+            lambda d: d["data"].update(seller_id=101),
+            lambda d: d["data"].update(transaction_id="789"),
+            lambda d: d["data"].update(transaction_id=True),
+            lambda d: d["data"].pop("transaction_id"),
+            lambda d: d["data"].update(items=[]),
+            lambda d: d["data"]["items"].append({"inventory_item_id": "124"}),
+            lambda d: d["data"]["items"][0].update(inventory_item_id="124"),
+            lambda d: d["data"]["items"][0].update(is_deleted=True),
+            lambda d: d["data"]["items"][0].update(is_sold=True),
+            lambda d: d["data"].update(is_reserved=True),
+            lambda d: d["data"].update(is_paid=True),
+            lambda d: d["data"].update(can_buy=False),
+        ):
+            detail = purchase_inquiry()
+            change(detail)
+            with self.subTest(detail=detail):
+                self.client.request.reset_mock()
+                self.client.request.side_effect = [
+                    {"conversation_id": "7001", "transaction_id": "456"},
+                    detail,
+                ]
+                outcome = self.run_buy()
+                self.assertEqual(outcome["state"], "failed_before_payment")
+                self.assertEqual(outcome["reason"], "purchase_unverified")
+                self.assertEqual(self.client.request.call_count, 2)
+                self.assertEqual(self.payments(), [])
+
+    def test_invalid_inquiry_identifiers_are_never_followed(self):
+        for value in (None, True, 0, "../123", "123/replies", "123?extra", "1" * 25):
+            with self.subTest(value=value):
+                self.client.request.reset_mock()
+                self.client.request.return_value = {"conversation_id": value}
+                self.client.request.side_effect = None
+                self.assertEqual(self.run_buy()["reason"], "purchase_unverified")
+                self.client.request.assert_called_once()
+
+    def test_missing_conversation_is_not_claimed_to_be_a_sale_or_retried(self):
+        self.client.request.side_effect = buyer.BuyerError(
+            "private response", 404, reason="unreadable"
+        )
+        outcome = self.run_buy()
+        self.assertEqual(outcome["state"], "failed_before_payment")
+        self.assertEqual(outcome["reason"], "inquiry_unavailable")
+        self.assertNotIn("private", outcome["message"])
+        self.assertNotIn("sold", outcome["message"])
+        self.client.request.assert_called_once()
+
+    def test_mismatched_or_unbound_account_cannot_open_an_inquiry(self):
+        for role, identity in (("buyer", "88"), ("seller", "99")):
+            with self.subTest(role=role):
+                self.client.account_role = role
+                self.client._verified_session = (identity, b"test", {})
+                with patch("vinted_offer_browser.create") as native:
+                    self.assertEqual(self.run_buy()["reason"], "account_changed")
+                native.assert_not_called()
+                self.client.request.assert_not_called()
+
+    def test_buyer_inquiry_challenge_cannot_replay_the_write(self):
+        from test_vinted_network import CHALLENGE, response
+
+        client = buyer.Client(
+            {
+                "cookie_records": [
+                    {
+                        "name": "access_token_web",
+                        "value": "fictional-access-token-0123456789",
+                        "domain": ".vinted.co.uk",
+                    }
+                ]
+            }
+        )
+        self.addCleanup(client.session.close)
+        client._verified_session = ("99", b"test", {})
+        with (
+            patch.object(
+                client.session, "request", return_value=response(403, CHALLENGE)
+            ) as wire,
+            patch.object(client, "retry_security_check", return_value=False) as retry,
+            self.assertRaises(buyer.BuyerError) as error,
+        ):
+            buying.open_purchase_transaction(client, "123", "100", "99")
+        self.assertEqual(error.exception.status, 403)
+        wire.assert_called_once()
+        retry.assert_not_called()
+        self.assertFalse(client._purchase_inquiry)
 
     def test_valid_checkout_pays_once_and_duplicate_tap_is_idempotent(self):
         self.assertEqual(self.run_buy()["state"], "paid")
