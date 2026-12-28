@@ -845,7 +845,7 @@ def choice_id(value):
     )
 
 
-def nearest_pickup(client, components, *, required=None, shipping_maximum=None):
+def _pickup_inputs(components):
     address_component = components.get("shipping_address") or {}
     address = address_component.get("address") or {}
     shipping = components.get("shipping_pickup_details") or {}
@@ -874,6 +874,11 @@ def nearest_pickup(client, components, *, required=None, shipping_maximum=None):
         raise buyer.BuyerError(
             "Vinted did not provide coordinates for your saved address. Save a complete address in Vinted first."
         ) from None
+    return address, pickup, order_id, latitude, longitude
+
+
+def nearest_pickup(client, components, *, required=None, shipping_maximum=None):
+    address, pickup, order_id, latitude, longitude = _pickup_inputs(components)
     data = client.request(
         "GET",
         f"/shipping-estimation/external/shipping_orders/{order_id}/nearby_pickup_points",
@@ -1109,10 +1114,74 @@ def check_shipping_charge(components, maximum, *, selected_rate_price=None):
         )
 
 
-def configure_checkout_choices(client, checkout, config, *, shipping_maximum=None):
+def _checkout_components():
+    return {
+        "additional_service": {},
+        "payment_method": {},
+        "shipping_address": {},
+        "shipping_pickup_options": {},
+        "shipping_pickup_details": {},
+    }
+
+
+def _pickup_refresh_mode(checkout, item_id, price, preferences):
+    """Decide only whether this build can supply a fresh pickup lookup.
+
+    No build is used for payment. The selected point, rate and all payment
+    data must still come back on a new checkout response for this purchase.
+    """
+    if not preferences.get("required_inpost_point") or not vinted_autobuy.in_purchase():
+        return "standard"
+    components = checkout.get("components")
+    if not isinstance(components, dict) or not checkout.get("checksum"):
+        return "incomplete"
+    if checkout.get("errors") or any(
+        isinstance(c, dict) and c.get("errors") for c in components.values()
+    ):
+        return "incomplete"
+    button = components.get("pay_button_v2")
+    if not isinstance(button, dict):
+        return "item"
+    summary = components.get("order_summary_v2") or button.get("order_summary_v2")
+    if not isinstance(summary, dict):
+        return "item"
+    missing = "item"
+    try:
+        item = checkout_item_details(components, summary, item_id=item_id)
+        if item["id"] != str(item_id) or item["price"] != price:
+            return "item"
+        missing = "delivery"
+        address, _, order, _, _ = _pickup_inputs(components)
+        if not all(
+            re.fullmatch(r"[1-9][0-9]{0,23}", str(i)) for i in (address["id"], order)
+        ):
+            return "delivery"
+        missing = "payment"
+        last4 = preferences["preferred_card_last4"]
+        if last4:
+            preferred_payment(components["payment_method"], last4)
+    except (
+        buyer.BuyerError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        # No network request has been made here. Get the full set of fields
+        # using the usual load when the build is partial or ambiguous.
+        return missing
+    return "combined"
+
+
+def configure_checkout_choices(
+    client, checkout, config, *, shipping_maximum=None, refresh_with_pickup=False
+):
     """Select only the owner's preferences through the current first-party API."""
     checkpoint()
     preferences = choice_preferences(config)
+    if refresh_with_pickup and not preferences.get("required_inpost_point"):
+        raise buyer.BuyerError("Your collection settings changed. No payment was sent.")
     if preferences == {"pickup_mode": "saved", "preferred_card_last4": ""}:
         if shipping_maximum is not None:
             check_shipping_charge(checkout.get("components") or {}, shipping_maximum)
@@ -1133,11 +1202,14 @@ def configure_checkout_choices(client, checkout, config, *, shipping_maximum=Non
         )
         quoted_order = str(components["shipping_pickup_details"].get("shipping_order_id"))
         expected = address_id, pickup_type, point
-        details = (components.get("shipping_pickup_details") or {}).get(
-            "pickup_details"
-        ) or {}
+        details = (
+            {}
+            if refresh_with_pickup
+            else (components.get("shipping_pickup_details") or {}).get("pickup_details")
+            or {}
+        )
         current_point = details.get("shipping_point") or {}
-        if (
+        if refresh_with_pickup or (
             details.get("selected_rate_uuid"),
             current_point.get("uuid"),
             current_point.get("code"),
@@ -1159,6 +1231,10 @@ def configure_checkout_choices(client, checkout, config, *, shipping_maximum=Non
         change = preferred_payment(payment, last4)
         if change:
             changes["payment_method"] = change
+    if refresh_with_pickup:
+        # Request the same fresh components as the normal load, together
+        # with the exact selection. Never pay using the initial checksum.
+        changes = {**_checkout_components(), **changes}
     if changes:
         checkpoint()
         updated = client.request(
@@ -1177,6 +1253,13 @@ def configure_checkout_choices(client, checkout, config, *, shipping_maximum=Non
     if expected:
         address_id, pickup_type, point = expected
         address = (components.get("shipping_address") or {}).get("address") or {}
+        if refresh_with_pickup and (
+            not isinstance(components.get("pay_button_v2"), dict)
+            or address.get("country_code") != "GB"
+        ):
+            raise buyer.BuyerError(
+                "Vinted did not confirm a current UK checkout. No payment was sent."
+            )
         details = (components.get("shipping_pickup_details") or {}).get(
             "pickup_details"
         ) or {}
@@ -2188,40 +2271,37 @@ def _buy(row):
             phase = "loading delivery and payment choices"
             report("loading_choices")
             checkpoint()
-            updated = client.request(
-                "PUT",
-                f"/api/v2/purchases/{purchase_id}/checkout",
-                {
-                    "components": {
-                        "additional_service": {},
-                        "payment_method": {},
-                        "shipping_address": {},
-                        "shipping_pickup_options": {},
-                        "shipping_pickup_details": {},
-                    }
-                },
+            mode = _pickup_refresh_mode(
+                checkout, item_id, current_price, initial_preferences
             )
-            checkout = updated.get("checkout") or {}
-            if str(checkout.get("id")) != purchase_id:
-                raise buyer.BuyerError(
-                    "Vinted returned a different checkout. No payment was sent."
+            logger.info("Autobuy checkout refresh: mode=%s", mode)
+            if mode != "combined":
+                updated = client.request(
+                    "PUT",
+                    f"/api/v2/purchases/{purchase_id}/checkout",
+                    {"components": _checkout_components()},
                 )
-            try:
-                from copy import deepcopy
+                checkout = updated.get("checkout") or {}
+                if str(checkout.get("id")) != purchase_id:
+                    raise buyer.BuyerError(
+                        "Vinted returned a different checkout. No payment was sent."
+                    )
+                try:
+                    from copy import deepcopy
 
-                from vinted_checkout_diagnostics import observe_build
+                    from vinted_checkout_diagnostics import observe_build
 
-                # Observe isolated snapshots only; optional evidence never
-                # removes this load or changes the live payment checksum.
-                observe_build(
-                    deepcopy(built.get("checkout")),
-                    deepcopy(checkout),
-                    item_id=item_id,
-                    item_price=current_price,
-                    maximum=limits.total_maximum,
-                )
-            except Exception:  # noqa: BLE001,S110 -- diagnostics cannot affect buying
-                pass
+                    # Observe isolated snapshots only; optional evidence never
+                    # removes this load or changes the live payment checksum.
+                    observe_build(
+                        deepcopy(built.get("checkout")),
+                        deepcopy(checkout),
+                        item_id=item_id,
+                        item_price=current_price,
+                        maximum=limits.total_maximum,
+                    )
+                except Exception:  # noqa: BLE001,S110 -- diagnostics cannot affect buying
+                    pass
             phase = "checking the final total and delivery choice"
             # Read the current controls again immediately before payment.
             current = buyer.settings()
@@ -2236,7 +2316,13 @@ def _buy(row):
                 )
             report("selecting_delivery")
             checkpoint()
-            checkout = configure_checkout_choices(client, checkout, config, shipping_maximum=limits.shipping_maximum)
+            checkout = configure_checkout_choices(
+                client,
+                checkout,
+                config,
+                shipping_maximum=limits.shipping_maximum,
+                refresh_with_pickup=mode == "combined",
+            )
             current = buyer.settings()
             if (
                 not current["enabled"]

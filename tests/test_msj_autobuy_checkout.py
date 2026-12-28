@@ -1,5 +1,6 @@
 """Offline account-switch checks using isolated SQLite and a simulated Vinted client."""
 
+import copy
 import json
 import os
 import time
@@ -8,7 +9,8 @@ from contextlib import closing
 from unittest.mock import patch
 
 import test_vinted_telegram_review as review_fixture
-from test_vinted_buying import DEVICE
+from test_vinted_buying import DEVICE, web_checkout
+from test_vinted_checkout_preferences import pickup_data
 
 import search_settings
 import vinted_accounts as accounts
@@ -78,6 +80,219 @@ class SelectedBuyerTests(unittest.TestCase):
         payments = self.fixture.posts("/payment")
         self.assertEqual(len(payments), 1)
         self.assertEqual(payments[0].args[2]["payment_options"]["browser_info"], DEVICE)
+
+    def setup_collection(self):
+        self.fixture.stack.enter_context(
+            patch.dict(
+                os.environ,
+                {
+                    "MSJ_AUTOBUY_PRICE_POLICY": "postage_under_5",
+                    "MSJ_INPOST_POINT_CODE": "TEST-SHOP",
+                    "MSJ_INPOST_POINT_NAME": "Example Shop",
+                    "MSJ_INPOST_POINT_POSTCODE": "AA1 1AA",
+                },
+            )
+        )
+        self.delivery = pickup_data()
+        self.point = self.delivery["shipping_points"][0]["point"]
+        self.point.update(
+            code="TEST-SHOP",
+            name="Example Shop",
+            postcode="AA11AA",
+            carrier_name="InPost",
+        )
+        self.loaded = web_checkout()
+        components = self.loaded["components"]
+        components["shipping_address"]["address"].update(
+            country_code="GB", coordinates={"latitude": 51.0, "longitude": -0.1}
+        )
+        components["shipping_pickup_details"]["shipping_order_id"] = 300
+        self.build = copy.deepcopy(self.loaded)
+        self.build["checksum"] = "build-only"
+        self.selected = copy.deepcopy(self.loaded)
+        self.selected["checksum"] = "confirmed-selection"
+        self.selected["components"]["shipping_pickup_details"]["pickup_details"].update(
+            shipping_point=copy.deepcopy(self.point),
+            selected_rate_uuid=self.point["rate_uuid"],
+        )
+        self.puts = []
+        self.lookups = 0
+        previous = self.fixture.client.request.side_effect
+
+        def request(method, path, body=None, **kwargs):
+            if path.endswith("/checkout/build"):
+                self.assertTrue(autobuy.can_submit(self.fixture.client, method, path))
+                return {"checkout": copy.deepcopy(self.build)}
+            if path.endswith("/nearby_pickup_points"):
+                self.assertEqual(method, "GET")
+                self.assertIn("/300/", path)
+                self.lookups += 1
+                return copy.deepcopy(self.delivery)
+            if method == "PUT":
+                self.assertTrue(autobuy.can_submit(self.fixture.client, method, path))
+                self.puts.append(body["components"])
+                if not body["components"].get("shipping_pickup_details"):
+                    return {"checkout": copy.deepcopy(self.loaded)}
+                if isinstance(self.selected, Exception):
+                    raise self.selected
+                return {"checkout": copy.deepcopy(self.selected)}
+            return previous(method, path, body)
+
+        self.fixture.client.request.side_effect = request
+
+    def test_one_refresh_with_live_pickup_uses_only_the_final_payment_checksum(self):
+        self.setup_collection()
+        self.assertEqual(buying.buy(self.row)["state"], "paid")
+        self.assertEqual(buying.buy(self.row)["state"], "paid")
+        self.assertEqual(self.lookups, 1)
+        self.assertEqual(
+            self.puts,
+            [
+                {
+                    "additional_service": {},
+                    "payment_method": {},
+                    "shipping_address": {},
+                    "shipping_pickup_options": {"pickup_type": "pickup"},
+                    "shipping_pickup_details": {
+                        "rate_uuid": "far-rate",
+                        "point_code": "TEST-SHOP",
+                        "point_uuid": "far-point",
+                    },
+                }
+            ],
+        )
+        payments = self.fixture.posts("/payment")
+        self.assertEqual(len(payments), 1)
+        self.assertEqual(payments[0].args[2]["checksum"], "confirmed-selection")
+
+    def test_already_selected_shop_still_gets_a_fresh_quote(self):
+        self.setup_collection()
+        self.build["components"] = copy.deepcopy(self.selected["components"])
+        self.assertEqual(buying.buy(self.row)["state"], "paid")
+        self.assertEqual(self.lookups, 1)
+        self.assertEqual(len(self.puts), 1)
+        self.assertEqual(
+            self.fixture.posts("/payment")[0].args[2]["checksum"], "confirmed-selection"
+        )
+
+    def test_partial_build_keeps_full_load_and_existing_selection(self):
+        self.setup_collection()
+        self.build["components"].pop("shipping_address")
+        self.assertEqual(buying.buy(self.row)["state"], "paid")
+        self.assertEqual(len(self.puts), 2)
+        self.assertTrue(all(value == {} for value in self.puts[0].values()))
+        self.assertEqual(
+            self.puts[1]["shipping_pickup_details"]["point_code"], "TEST-SHOP"
+        )
+        self.assertEqual(self.lookups, 1)
+        self.assertEqual(len(self.fixture.posts("/payment")), 1)
+
+    def test_combined_refresh_requires_fresh_item_delivery_address_and_price(self):
+        self.setup_collection()
+        original = self.selected
+        for field, change in (
+            ("checkout", lambda c: c.update(id="different")),
+            ("checksum", lambda c: c.pop("checksum")),
+            (
+                "item",
+                lambda c: c["components"]["order_summary_v2"]["order_items"][0].update(
+                    id=555
+                ),
+            ),
+            (
+                "price",
+                lambda c: c["components"]["order_summary_v2"]["order_items"][0][
+                    "pricing"
+                ]["final_price"].update(amount="15.01"),
+            ),
+            ("button", lambda c: c["components"].pop("pay_button_v2")),
+            (
+                "country",
+                lambda c: c["components"]["shipping_address"]["address"].update(
+                    country_code="FR"
+                ),
+            ),
+            (
+                "address",
+                lambda c: c["components"]["shipping_address"]["address"].update(id=91),
+            ),
+            (
+                "order",
+                lambda c: c["components"]["shipping_pickup_details"].update(
+                    shipping_order_id=456
+                ),
+            ),
+            (
+                "shop",
+                lambda c: c["components"]["shipping_pickup_details"]["pickup_details"][
+                    "shipping_point"
+                ].update(code="elsewhere"),
+            ),
+            (
+                "rate",
+                lambda c: c["components"]["shipping_pickup_details"][
+                    "pickup_details"
+                ].update(selected_rate_uuid="unverified"),
+            ),
+            (
+                "postage",
+                lambda c: c["components"]["order_summary_v2"].update(
+                    shipping={"amount": "5.00", "currency_code": "GBP"}
+                ),
+            ),
+            (
+                "expired",
+                lambda c: c["components"]["payment_method"]["selected_payment_method"][
+                    "credit_card"
+                ].update(expired=True),
+            ),
+        ):
+            with self.subTest(field=field):
+                self.selected = copy.deepcopy(original)
+                change(self.selected)
+                self.puts.clear()
+                outcome = buying.buy(self.row)
+                self.assertEqual(outcome["state"], "failed_before_payment")
+                self.assertEqual(len(self.puts), 1)
+                self.assertFalse(self.fixture.posts("/payment"))
+
+    def test_uncertain_selection_stops_with_no_repeat_or_payment(self):
+        self.setup_collection()
+        self.selected = buyer.BuyerError("No response", reason="network")
+        self.assertEqual(buying.buy(self.row)["state"], "failed_before_payment")
+        self.assertEqual(len(self.puts), 1)
+        self.assertFalse(self.fixture.posts("/payment"))
+
+    def test_stop_during_collection_lookup_blocks_refresh_and_payment(self):
+        from vinted_purchase_control import PurchaseControl, bind_control
+
+        self.setup_collection()
+        control = PurchaseControl("123")
+        lookup = buying.nearest_pickup
+
+        def stop_after_lookup(*args, **kwargs):
+            point = lookup(*args, **kwargs)
+            self.assertEqual(control.stop(), "stopping")
+            return point
+
+        with (
+            bind_control(control),
+            patch.object(buying, "nearest_pickup", side_effect=stop_after_lookup),
+        ):
+            self.assertEqual(buying.buy(self.row)["state"], "cancelled")
+        self.assertEqual(self.lookups, 1)
+        self.assertFalse(self.puts)
+        self.assertFalse(self.fixture.posts("/payment"))
+
+    def test_payment_still_pending_after_combined_update_is_not_replayed(self):
+        self.setup_collection()
+        self.fixture.payment = buyer.BuyerError(
+            "Unknown payment outcome", reason="network"
+        )
+        self.assertEqual(buying.buy(self.row)["state"], "unknown")
+        self.assertEqual(buying.buy(self.row)["state"], "unknown")
+        self.assertEqual(len(self.puts), 1)
+        self.assertEqual(len(self.fixture.posts("/payment")), 1)
 
     def test_msj_purchase_reuses_verified_session_without_starting_offer_browser(self):
         events = []
