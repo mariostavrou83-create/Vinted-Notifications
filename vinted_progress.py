@@ -7,6 +7,8 @@ STAGE_LABELS = {
     "waiting": "Waiting for the buyer connection…",
     "checking_account": "Checking your Vinted account…",
     "checking_item": "Checking item availability…",
+    "requesting_purchase": "Requesting purchase details from Vinted…",
+    "checking_purchase": "Verifying the seller and item…",
     "opening_checkout": "Opening the checkout…",
     "loading_choices": "Loading delivery and payment choices…",
     "selecting_delivery": "Checking delivery, payment and total…",

@@ -51,6 +51,8 @@ class StopTests(unittest.TestCase):
             "waiting",
             "checking_account",
             "checking_item",
+            "requesting_purchase",
+            "checking_purchase",
             "opening_checkout",
             "loading_choices",
             "selecting_delivery",

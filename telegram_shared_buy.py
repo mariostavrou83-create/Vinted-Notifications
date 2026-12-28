@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
@@ -22,11 +23,15 @@ logger = get_logger(__name__)
 RETRYABLE = {"preparing", "failed_before_payment", "cancelled"}
 PROGRESS_HEADING = "<b>Autobuy progress</b>\n"
 STOPPING_LABEL = "Stopping Autobuy…"
+SLOW_AFTER = 15
+SLOW_SUFFIX = " (15s+)"
 CONFIRM_PROMPT = (
     "<b>Confirm purchase</b>\nDid you get this item? Choose Yes or No once you know the outcome."
 )
 DISPLAY_SECTIONS = {
-    f"{PROGRESS_HEADING}{escape(label)}" for label in (*STAGE_LABELS.values(), STOPPING_LABEL)
+    f"{PROGRESS_HEADING}{escape(label)}{suffix}"
+    for label in (*STAGE_LABELS.values(), STOPPING_LABEL)
+    for suffix in ("", SLOW_SUFFIX)
 } | {CONFIRM_PROMPT}
 UNCONFIRMED = {"unknown", "needs_action", "paying"}
 RESULT_TEXT = {
@@ -49,6 +54,11 @@ REASON_TEXT = {
     "item_reserved": "This item is reserved.",
     "purchase_unverified": "Vinted did not confirm the purchase details. No payment was sent.",
     "inquiry_unavailable": "Vinted could not open checkout for this item. No payment was sent.",
+    "forbidden": "Vinted declined this request. No payment was sent.",
+    "security_challenge": "Vinted requested a security check. No payment was sent.",
+    "network": "The connection to Vinted failed before payment. No payment was sent.",
+    "rate_limited": "Vinted asked us to wait. No payment was sent.",
+    "api_cookie_scope": "The owner needs to reconnect Vinted in Finder. No payment was sent.",
     "search_inactive": "The saved search is no longer active.",
     "disabled": "The account owner has turned off Autobuy.",
 }
@@ -83,6 +93,7 @@ def insert_status(body, status, limit=None):
 
 
 async def callback(update, context):
+    received_at = time.monotonic()
     query, group = update.callback_query, shared.current()
     message, sender = query.message, query.from_user
     if (
@@ -121,6 +132,8 @@ async def callback(update, context):
         if not authorised():
             return
         label = STOPPING_LABEL if state == "stopping" else STAGE_LABELS.get(stage)
+        if stage and label and time.monotonic() - received_at >= SLOW_AFTER:
+            label += SLOW_SUFFIX
         offer = None
         if state in UNCONFIRMED:
             saved = buying.result(item_id)
@@ -234,6 +247,11 @@ async def callback(update, context):
         role = "owner" if sender.id == group.owner else "partner"
         logger.info("Telegram shared Autobuy tap: role=%s", role)
         progress = TelegramProgress(context.bot, message, item_id, display=display, authorise=authorised)
+        # The target is for feedback only. Never time out, retry or replace a
+        # purchase when it crosses the threshold, particularly after payment.
+        refresh = asyncio.get_running_loop().call_later(
+            max(0, SLOW_AFTER - (time.monotonic() - received_at)), progress.refresh_display
+        )
         acknowledgement = asyncio.create_task(photo_cards.answer(query, "Checking this listing for Autobuy…"))
         try:
             try:
@@ -244,6 +262,7 @@ async def callback(update, context):
                 logger.warning("Telegram shared Autobuy stopped: %s", type(exc).__name__)
                 outcome = buying.result(item_id) or {"state": "unknown", "message": "Check the payment result in Finder."}
             finally:
+                refresh.cancel()
                 await progress.finish()
             state = outcome["state"]
             await progress.settle(queue_buy_failure(row, outcome, query.id))
@@ -262,7 +281,10 @@ async def callback(update, context):
                         )
                     except TelegramError as exc:
                         logger.info("Telegram shared purchase note deferred: %s", type(exc).__name__)
-            logger.info("Telegram shared Autobuy outcome: state=%s", state)
+            logger.info(
+                "Telegram shared Autobuy outcome: state=%s elapsed_ms=%.0f",
+                state, (time.monotonic() - received_at) * 1000,
+            )
         finally:
             progress.close()
             await acknowledgement

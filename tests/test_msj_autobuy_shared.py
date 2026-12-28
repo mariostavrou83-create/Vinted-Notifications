@@ -1,4 +1,6 @@
 """An existing shared-alert permission never grants MSJ spending authority."""
+import asyncio
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -102,6 +104,11 @@ class MSJSharedTests(unittest.IsolatedAsyncioTestCase):
         for reason, expected in (
             ("inquiry_unavailable", "could not open checkout"),
             ("purchase_unverified", "did not confirm the purchase details"),
+            ("forbidden", "declined this request"),
+            ("security_challenge", "security check"),
+            ("network", "connection to Vinted failed"),
+            ("rate_limited", "asked us to wait"),
+            ("api_cookie_scope", "reconnect Vinted"),
             ("item_sold", "already sold"),
             ("item_closed", "closed or hidden"),
         ):
@@ -126,3 +133,46 @@ class MSJSharedTests(unittest.IsolatedAsyncioTestCase):
         self.resolve.assert_called_once_with("789", "33.0", "got", from_purchase_status=True,
                                              shared_group=self.group)
         self.buy.assert_not_called()
+
+    async def test_slow_purchase_refreshes_same_card_without_starting_again(self):
+        release = threading.Event()
+        slow = asyncio.Event()
+        self.result.return_value = {"state": "preparing", "updated": 0}
+        displayed = []
+
+        def purchase(row, *, progress):
+            progress("checking_purchase")
+            if not release.wait(5):
+                raise AssertionError("Delayed card was not rendered")
+            with payment_gate():
+                self.result.return_value = {"state": "paying"}
+            return {"state": "paid"}
+
+        async def edit(**kwargs):
+            buttons = kwargs["reply_markup"].inline_keyboard
+            displayed.append(buttons)
+            if group_buy.SLOW_SUFFIX in buttons[1][0].text:
+                slow.set()
+
+        self.buy.side_effect = purchase
+        self.context.bot.edit_message_reply_markup.side_effect = edit
+        with patch.object(group_buy, "SLOW_AFTER", 0.15):
+            task = asyncio.create_task(
+                group_buy.callback(self.tap(self.group.owner), self.context)
+            )
+            try:
+                await asyncio.wait_for(slow.wait(), 3)
+                self.assertTrue(
+                    displayed[-1][-1][0].callback_data.startswith("shared:stop:")
+                )
+                self.assertEqual(
+                    displayed[0][-1][0].callback_data,
+                    displayed[-1][-1][0].callback_data,
+                )
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                await task
+        self.buy.assert_called_once()
+        self.assertIn("Bought", displayed[-1][1][0].text)
+        self.assertNotIn(group_buy.SLOW_SUFFIX, displayed[-1][1][0].text)

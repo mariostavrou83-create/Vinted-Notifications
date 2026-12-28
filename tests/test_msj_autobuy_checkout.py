@@ -21,6 +21,7 @@ import vinted_telegram_review as review
 
 class SelectedBuyerTests(unittest.TestCase):
     def setUp(self):
+        self.real_connect = buyer.connected_client
         self.fixture = review_fixture.ReviewTests()
         self.fixture.setUp()
         self.addCleanup(self.fixture.tearDown)
@@ -42,6 +43,7 @@ class SelectedBuyerTests(unittest.TestCase):
             return client
 
         response = self.fixture.client.request.side_effect
+        self.response = response
 
         def checked_request(method, path, body=None):
             if (accounts.current_role() == "seller" and method != "GET"
@@ -77,43 +79,135 @@ class SelectedBuyerTests(unittest.TestCase):
         self.assertEqual(len(payments), 1)
         self.assertEqual(payments[0].args[2]["payment_options"]["browser_info"], DEVICE)
 
-    def test_native_inquiry_uses_only_pinned_owner_and_rechecks_the_buyer_side(self):
-        with patch.dict(os.environ, {"MSJ_OFFERS_NATIVE_INQUIRIES": "1"}), patch(
-            "vinted_offer_browser.create", return_value={"conversation_id": "7001"}
-        ) as create:
+    def test_msj_purchase_reuses_verified_session_without_starting_offer_browser(self):
+        events = []
+        with (
+            patch.dict(os.environ, {"MSJ_OFFERS_NATIVE_INQUIRIES": "1"}),
+            patch("vinted_offer_browser.prepare_worker") as prepare,
+            patch("vinted_offer_browser.create") as create,
+        ):
+            self.assertEqual(
+                buying.buy(self.row, progress=events.append)["state"], "paid"
+            )
             self.assertEqual(buying.buy(self.row)["state"], "paid")
-            self.assertEqual(buying.buy(self.row)["state"], "paid")
-        create.assert_called_once_with(
-            self.fixture.client,
-            {
-                "id": "autobuy",
-                "account_id": "99",
-                "item_id": "123",
-                "recipient_id": "100",
-            },
-        )
-        self.assertEqual(self.fixture.posts("/inquiries"), [])
-        self.assertEqual(
-            self.fixture.client.request.call_args_list[0].args,
-            ("GET", "/messaging/main/conversations/7001"),
-        )
-        self.assertEqual(len(self.fixture.posts("/payment")), 1)
+        prepare.assert_not_called()
+        create.assert_not_called()
         self.assertEqual(self.roles, ["seller"])
+        self.assertEqual(
+            events[3:6],
+            ["requesting_purchase", "checking_purchase", "opening_checkout"],
+        )
+        self.assertEqual(
+            [c.args for c in self.fixture.client.request.call_args_list[:2]],
+            [
+                (
+                    "POST",
+                    "/messaging/main/inquiries",
+                    {"item_ids": ["123"], "receiver_id": "100"},
+                ),
+                ("GET", "/messaging/main/conversations/7001"),
+            ],
+        )
+        self.assertEqual(len(self.fixture.posts("/inquiries")), 1)
+        self.assertEqual(len(self.fixture.posts("/payment")), 1)
 
-    def test_native_inquiry_refusal_never_switches_account_or_resends(self):
-        with patch.dict(os.environ, {"MSJ_OFFERS_NATIVE_INQUIRIES": "1"}), patch(
-            "vinted_offer_browser.create",
-            side_effect=buyer.BuyerError("Declined", status=403, reason="forbidden"),
-        ) as create:
+    def test_msj_inquiry_refusal_never_switches_transport_account_or_retries(self):
+        self.fixture.client.request.side_effect = buyer.BuyerError(
+            "Declined", status=403, reason="forbidden"
+        )
+        with (
+            patch.dict(os.environ, {"MSJ_OFFERS_NATIVE_INQUIRIES": "1"}),
+            patch("vinted_offer_browser.create") as create,
+        ):
             outcome = buying.buy(self.row)
         self.assertEqual(outcome["state"], "failed_before_payment")
         self.assertEqual(outcome["reason"], "forbidden")
-        create.assert_called_once()
+        create.assert_not_called()
         self.assertEqual(self.roles, ["seller"])
-        self.fixture.client.request.assert_not_called()
+        self.fixture.client.request.assert_called_once_with(
+            "POST",
+            "/messaging/main/inquiries",
+            {"item_ids": ["123"], "receiver_id": "100"},
+        )
 
-    def test_session_change_during_native_inquiry_stops_before_build(self):
-        def changed(client, job):
+    def test_msj_real_client_one_session_including_checkout_and_slow_payment(self):
+        from test_vinted_network import response
+        from test_vinted_page_data import next_data, purchase_item
+
+        saved = {
+            "cookie_records": [
+                {
+                    "name": "access_token_web",
+                    "value": "fictional-test-session",
+                    "domain": ".vinted.co.uk",
+                }
+            ]
+        }
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute(
+                "UPDATE vinted_seller SET session=?,network=NULL WHERE id=1",
+                (buyer.encrypt(saved),),
+            )
+        sessions, paths = [], []
+        elapsed = [0.0]
+
+        def request(session, method, url, **kwargs):
+            sessions.append(session)
+            path = url.removeprefix(buyer.BASE).removeprefix(buyer.PICKUP_BASE)
+            paths.append(path)
+            elapsed[0] += 3.0
+            if path == "/api/v2/users/current":
+                return response(data={"user": {"id": 99, "login": "owner"}})
+            if path == "/items/123":
+                return response(text=next_data(purchase_item(seller_id="100")))
+            if path.startswith("/messaging/"):
+                self.assertEqual(url, buyer.PICKUP_BASE + path)
+            if path == "/messaging/main/inquiries":
+                self.assertEqual(
+                    kwargs["json"], {"item_ids": ["123"], "receiver_id": "100"}
+                )
+                return response(
+                    data={
+                        "conversation_id": "7001",
+                        "read_after_write_token": "test-only",
+                    }
+                )
+            if path == "/messaging/main/conversations/7001":
+                self.assertEqual(
+                    kwargs["headers"]["Read-After-Write-Token"], "test-only"
+                )
+            if path.endswith("/payment"):
+                self.assertEqual(buying.result("123")["state"], "paying")
+            return response(data=self.response(method, path, kwargs.get("json")))
+
+        with (
+            patch.dict(os.environ, {"MSJ_OFFERS_NATIVE_INQUIRIES": "1"}),
+            patch.object(buyer, "connected_client", self.real_connect),
+            patch("vinted_offer_browser.create") as native,
+            patch("requests.Session.request", autospec=True, side_effect=request),
+            patch("time.monotonic", side_effect=lambda: 1000.0 + elapsed[0]),
+        ):
+            outcome = buying.buy(self.row)
+            self.assertEqual(outcome["state"], "paid", outcome.get("message"))
+            self.assertEqual(buying.buy(self.row)["state"], "paid")
+        self.assertGreater(elapsed[0], 15)
+        native.assert_not_called()
+        self.assertTrue(all(session is sessions[0] for session in sessions))
+        self.assertEqual(
+            paths,
+            [
+                "/api/v2/users/current",
+                "/items/123",
+                "/messaging/main/inquiries",
+                "/messaging/main/conversations/7001",
+                "/api/v2/purchases/checkout/build",
+                "/api/v2/purchases/checkout-123/checkout",
+                "/api/v2/purchases/checkout-123/checkout/payment",
+            ],
+        )
+
+    def test_session_change_during_msj_inquiry_stops_before_build(self):
+        def changed(method, path, body):
             with closing(search_settings.connection()) as conn, conn:
                 conn.execute(
                     "UPDATE vinted_seller SET session=?",
@@ -121,14 +215,13 @@ class SelectedBuyerTests(unittest.TestCase):
                 )
             return {"conversation_id": "7001"}
 
-        with patch.dict(os.environ, {"MSJ_OFFERS_NATIVE_INQUIRIES": "1"}), patch(
-            "vinted_offer_browser.create",
-            side_effect=changed,
-        ):
+        self.fixture.client.request.side_effect = changed
+        with patch.dict(os.environ, {"MSJ_OFFERS_NATIVE_INQUIRIES": "1"}):
             outcome = buying.buy(self.row)
         self.assertEqual(outcome["state"], "failed_before_payment")
         self.assertEqual(outcome["reason"], "account_changed")
-        self.fixture.client.request.assert_not_called()
+        self.fixture.client.request.assert_called_once()
+        self.assertEqual(self.fixture.posts("/payment"), [])
 
     def test_review_uses_selected_buyer_and_leaves_other_account_untouched(self):
         with patch.dict(os.environ, {"MSJ_TELEGRAM_REVIEW_ONLY": "1"}):

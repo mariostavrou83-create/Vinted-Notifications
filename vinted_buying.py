@@ -1392,7 +1392,6 @@ def verified_listing(client, row, config, limits):
 
 def open_purchase_transaction(client, item_id, seller_id, buyer_id):
     """Open one inquiry and bind its transaction to this buyer and listing."""
-    import vinted_offer_browser
     from vinted_offer_inquiries import conversation_id
 
     role = client.account_role
@@ -1423,28 +1422,20 @@ def open_purchase_transaction(client, item_id, seller_id, buyer_id):
         for value in (item_id, seller_id, buyer_id)
     ):
         _inquiry_mismatch("request")
+    # The selected MSJ account is the buyer on this tap. Use the same
+    # verified client for listing, inquiry, checkout and payment. The separate
+    # browser setting belongs to outbound seller offers only.
+    report("requesting_purchase")
     check_account()
-    # Choose the configured transport once. Never switch or resend after a
-    # refusal or an uncertain result. Only the pinned MSJ account uses its worker.
-    native = role == "seller" and vinted_offer_browser.enabled()
+    started = time.monotonic()
     client._purchase_inquiry = True
     try:
-        if native:
-            created = vinted_offer_browser.create(
-                client,
-                {
-                    "id": "autobuy",
-                    "account_id": buyer_id,
-                    "item_id": item_id,
-                    "recipient_id": seller_id,
-                },
-            )
-        else:
-            created = client.request(
-                "POST",
-                "/messaging/main/inquiries",
-                {"item_ids": [item_id], "receiver_id": seller_id},
-            )
+        created = client.request(
+            "POST",
+            "/messaging/main/inquiries",
+            {"item_ids": [item_id], "receiver_id": seller_id},
+        )
+        report("checking_purchase")
         check_account()
         cid = (
             conversation_id(created.get("conversation_id"))
@@ -1456,6 +1447,7 @@ def open_purchase_transaction(client, item_id, seller_id, buyer_id):
         detail = client.request("GET", f"/messaging/main/conversations/{cid}")
         check_account()
     except buyer.BuyerError as exc:
+        checkpoint()
         if exc.status == 404 and exc.reason in (
             "unreadable",
             "http_error",
@@ -1473,7 +1465,10 @@ def open_purchase_transaction(client, item_id, seller_id, buyer_id):
     transaction_id = _checked_purchase_inquiry(
         created, detail, cid, item_id, seller_id, buyer_id
     )
-    logger.info("Autobuy inquiry: verified=True native=%s", native)
+    logger.info(
+        "Autobuy inquiry: verified=True elapsed_ms=%.0f",
+        (time.monotonic() - started) * 1000,
+    )
     return transaction_id
 
 
@@ -2168,12 +2163,12 @@ def _buy(row):
             checkpoint()
             current_price, seller = verified_listing(client, row, config, limits)
             phase = "preparing the purchase"
-            report("opening_checkout")
             checkpoint()
             transaction_id = open_purchase_transaction(
                 client, item_id, seller, config["user_id"]
             )
             phase = "building the checkout"
+            report("opening_checkout")
             checkpoint()
             built = client.request(
                 "POST",

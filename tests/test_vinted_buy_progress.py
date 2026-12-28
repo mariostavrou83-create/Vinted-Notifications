@@ -47,6 +47,8 @@ class PurchaseProgressTests(unittest.TestCase):
                 "waiting",
                 "checking_account",
                 "checking_item",
+                "requesting_purchase",
+                "checking_purchase",
                 "opening_checkout",
                 "loading_choices",
                 "selecting_delivery",
@@ -66,7 +68,7 @@ class PurchaseProgressTests(unittest.TestCase):
         self.assertEqual(outcome["state"], "paid")
         self.assertEqual(len(self.fixture.payments()), 1)
         self.assertEqual(buyer.settings(), before)
-        self.assertEqual(reporter.call_count, 7)
+        self.assertEqual(reporter.call_count, 9)
 
     def test_listing_refusal_never_announces_checkout_or_payment(self):
         self.fixture.item["item"]["is_reserved"] = True

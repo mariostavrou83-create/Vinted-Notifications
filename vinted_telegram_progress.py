@@ -195,6 +195,12 @@ class TelegramProgress:
         self._pending = event
         self._wake.set()
 
+    def refresh_display(self):
+        """Repaint the current stage through the normal Stop and payment guards."""
+        if self.running and not self.closed and self.latest and not self._pending:
+            self._pending = self.latest
+            self._wake.set()
+
     def close(self):
         """Stop accepting stages before rendering the durable final result."""
         self._closed.set()
