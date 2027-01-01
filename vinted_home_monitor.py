@@ -741,6 +741,13 @@ class Monitor:
                             self.speedup_at = self.rate_recovery_at[role]
                             self.fast_checks = 0
                             self.next_detail_at[role] = self.retry_at[role] + min(15, self.detail_spacing(role))
+                    elif (
+                        self.target and isinstance(exc, HomeReadTimeout) and exc.stage == "identity"
+                        and exc.status is None and exc.retry_after == 0 and not self.rate_limit_level[role]
+                    ):
+                        # Reopen Home with a fresh identity check. Failure in the
+                        # middle of a listing must not reset the Home backoff.
+                        self.retry_at[role] = self.clock() + self.next_read_delay(role, "home", exc)
                     elif temporary_read:
                         self.retry_at[role] = self.clock() + max(self.next_read_delay(role, stage, exc), delay)
                     else:

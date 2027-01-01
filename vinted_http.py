@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import requests
 from curl_cffi import CurlInfo
 from curl_cffi import requests as curl_requests
+from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from curl_cffi.requests import exceptions as curl_errors
 from requests.cookies import RequestsCookieJar, extract_cookies_to_jar
 from requests.hooks import dispatch_hook
@@ -221,6 +222,41 @@ class _ResponseBody:
     release_conn = close
 
 
+class PageLimitExceeded(requests.RequestException):
+    """The bounded Home read exceeded its decoded byte limit."""
+
+
+class _PageBuffer:
+    def __init__(self, limit):
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("A positive page size limit is required.")
+        self.limit = limit
+        self.data = bytearray()
+        self.exceeded = False
+
+    def write(self, chunk):
+        if self.exceeded or len(self.data) + len(chunk) > self.limit:
+            self.exceeded = True
+            return CURL_WRITEFUNC_ERROR
+        self.data.extend(chunk)
+        return len(chunk)
+
+    def failure(self, error):
+        # Preserve a provider wait even when a slow/error body never finishes.
+        # Never pass the SDK response, URL, body or cookies to the caller.
+        failed = PageLimitExceeded("Home page exceeded its limit.") if self.exceeded else _request_error(error)
+        raw = getattr(error, "response", None)
+        status = getattr(raw, "status_code", None)
+        headers = getattr(raw, "headers", None) or {}
+        if (type(status) is int and 100 <= status <= 599) or "Retry-After" in headers:
+            response = requests.Response()
+            response.status_code = status if type(status) is int and 100 <= status <= 599 else None
+            if "Retry-After" in headers:
+                response.headers["Retry-After"] = headers["Retry-After"]
+            failed.response = response
+        return failed
+
+
 class BrowserSession(requests.Session):
     """Use one verified Chrome-profile connection while preserving Requests APIs.
 
@@ -244,10 +280,22 @@ class BrowserSession(requests.Session):
         # environment default overriding trust_env=False on individual calls.
         self._browser.verify = True
 
+    def get_home_page(self, url, *, headers, timeout, max_bytes):
+        """One bounded GET on this client's own connection with a total timeout."""
+        request = self.prepare_request(requests.Request("GET", url, headers=headers))
+        settings = self.merge_environment_settings(request.url, {}, False, None, None)
+        return self.send(
+            request, timeout=timeout, allow_redirects=False,
+            home_page_buffer=_PageBuffer(max_bytes), **settings,
+        )
+
     def send(self, request, **kwargs):
         if not isinstance(request, requests.PreparedRequest):
             raise TypeError("You can only send PreparedRequests.")
         streaming = kwargs.get("stream", self.stream)
+        page = kwargs.pop("home_page_buffer", None)
+        if page is not None and (streaming or request.method != "GET" or request.body is not None):
+            raise ValueError("Bounded Home reads require a bodyless GET.")
         verify = kwargs.get("verify", self.verify)
         if verify is False or not verify:
             raise requests.exceptions.SSLError("Vinted TLS verification is required.")
@@ -291,9 +339,19 @@ class BrowserSession(requests.Session):
                 proxies={"all": proxy or ""},
                 stream=streaming,
                 allow_redirects=False,
+                **({"content_callback": page.write} if page is not None else {}),
             )
         except curl_errors.RequestException as error:
-            safe_error = _request_error(error)
+            safe_error = page.failure(error) if page is not None else _request_error(error)
+            if request.method == "GET" and isinstance(safe_error, requests.Timeout):
+                # Carry one bit through the normalised error, never the SDK
+                # response. Missing diagnostics are not evidence of no reply.
+                raw = getattr(error, "response", None)
+                status = getattr(raw, "status_code", None)
+                safe_error.unanswered_get = (
+                    type(status) is int and status == 0 and getattr(raw, "headers", None) is not None
+                    and not raw.headers
+                )
             code = getattr(error, "code", None)
             logger.warning(
                 "Vinted HTTP transport failure: category=%s curl_code=%s elapsed_ms=%s proxy=%s",
@@ -303,6 +361,10 @@ class BrowserSession(requests.Session):
                 bool(proxy),
             )
             raise safe_error from None
+        if page is not None:
+            if page.exceeded:
+                raise PageLimitExceeded("Home page exceeded its limit.")
+            result.content = bytes(page.data)
         message = HTTPMessage()
         for name, value in result.headers.multi_items():
             if value is not None:

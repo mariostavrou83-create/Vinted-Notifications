@@ -15,15 +15,16 @@ import vinted_seller as seller
 from search_settings import connection
 from vinted_accounts import account_scope, client_account, current_role, separated
 from vinted_buyer_priority import yield_to_purchase
-from vinted_http import NAVIGATION_HEADERS
+from vinted_http import NAVIGATION_HEADERS, BrowserSession, PageLimitExceeded
 
 MAX_HTML_BYTES = 4 * 1024 * 1024
+PAGE_TIMEOUT = (4, 8)
 # Every read also checks the exact saved account and session before and after use.
 VERIFY_SECONDS = 120
 
 
 class HomeReadTimeout(buyer.BuyerError):
-    """A Home or listing GET timed out before receiving response headers."""
+    """A read-only Home request timed out before receiving response headers."""
 
     def __init__(self, stage):
         super().__init__("Home discovery read timed out.", reason="network", stage=stage)
@@ -68,7 +69,21 @@ class HomeReader:
             try:
                 if self.clock() >= self.verify_at or self.client is None or self.client.account_role != role or not self.current_session():
                     self.close()
-                    self.client = account.connected_client(solve_challenges=False, allow_refresh=False)
+                    try:
+                        self.client = account.connected_client(solve_challenges=False, allow_refresh=False)
+                    except buyer.BuyerError as exc:
+                        # The account client wraps transport failures in BuyerError.
+                        # Only a positively identified, unanswered identity GET
+                        # may recheck sooner. A new client must still pass identity.
+                        cause = exc.__context__
+                        if (
+                            exc.reason == "network" and exc.stage == "identity"
+                            and exc.status is None and exc.retry_after == 0
+                            and isinstance(cause, requests.Timeout)
+                            and getattr(cause, "unanswered_get", False) is True
+                        ):
+                            raise HomeReadTimeout("identity") from None
+                        raise
                     self.verify_at = self.clock() + VERIFY_SECONDS
                     if self.client.account_role != role or not self.current_session():
                         raise buyer.BuyerError("Home account did not match.", reason="account_changed")
@@ -194,6 +209,25 @@ def response_time(headers, started):
         ) from None
 
 
+def _get_page(session, url, *, reuse_connection):
+    headers = {
+        **NAVIGATION_HEADERS,
+        "Content-Type": None,
+        "Origin": None,
+        "Cache-Control": "no-cache",
+    }
+    if reuse_connection and isinstance(session, BrowserSession):
+        # Streaming in the pinned SDK clones the handle for each request and
+        # only bounds low-speed periods. The callback path reuses the verified
+        # client's connection and enforces connect + read as a total deadline.
+        return session.get_home_page(
+            url, headers=headers, timeout=PAGE_TIMEOUT, max_bytes=MAX_HTML_BYTES
+        )
+    return session.get(
+        url, headers=headers, timeout=PAGE_TIMEOUT, allow_redirects=False, stream=True
+    )
+
+
 @client_account
 def read_html(client, url, *, persist=True):
     """One GET, no redirects, renewal, solver tasks, checkout or payment."""
@@ -221,21 +255,10 @@ def read_html(client, url, *, persist=True):
     try:
         with client.accepted_response_cookies("home_discovery"):
             reading_page = True
-            response = client.session.get(
-                url,
-                headers={
-                    **NAVIGATION_HEADERS,
-                    "Content-Type": None,
-                    "Origin": None,
-                    "Cache-Control": "no-cache",
-                },
-                timeout=(4, 8),
-                allow_redirects=False,
-                stream=True,
-            )
+            # The passive comparison uses a disposable, read-only snapshot.
+            response = _get_page(client.session, url, reuse_connection=persist)
             if response.status_code == 429:
-                # The status and headers are sufficient. A stalled error body
-                # must never postpone recording the provider's cooldown.
+                # The status and headers are sufficient to enforce the wait.
                 raise _incomplete_read(response, "request")
             body = bytearray()
             for chunk in response.iter_content(65536):
@@ -283,7 +306,17 @@ def read_html(client, url, *, persist=True):
         return html, observed_at
     except (requests.RequestException, UnicodeError) as exc:
         failed_response = response if response is not None else getattr(exc, "response", None)
-        if reading_page and failed_response is None and isinstance(exc, requests.Timeout):
+        if isinstance(exc, PageLimitExceeded) and (
+            failed_response is None
+            or (failed_response.status_code == 200 and "Retry-After" not in failed_response.headers)
+        ):
+            raise buyer.BuyerError(
+                "Home discovery page exceeded its bound.", reason="response_too_large"
+            ) from None
+        if (
+            reading_page and failed_response is None and isinstance(exc, requests.Timeout)
+            and getattr(exc, "unanswered_get", True) is True
+        ):
             raise HomeReadTimeout(page_stage) from None
         # Identity and session maintenance errors never acquire listing scope.
         raise _incomplete_read(failed_response, page_stage if reading_page else "request") from None

@@ -1063,6 +1063,35 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.worker.tick()
         self.assertEqual(self.status()["retry_at"], 1300)
 
+    def test_unanswered_identity_rechecks_with_backoff_until_home_success(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.fetch.side_effect = home.HomeReadTimeout("identity")
+        for count, delay in enumerate((5, 10, 20), 1):
+            self.worker.tick()
+            self.assertEqual(self.status()["retry_at"], self.now + delay)
+            self.assertEqual(self.status()["reconnect_wait_since"], 0)
+            self.now += delay - 1
+            self.worker.tick()
+            self.assertEqual(self.fetch.call_count, count)
+            self.now += 1
+        self.fetch.side_effect = None
+        self.fetch.return_value = ("page", self.now)
+        self.worker.tick()
+        self.assertEqual(self.status()["code"], "checked")
+        self.assertEqual(self.status()["read_delays"]["home"], 0)
+
+    def test_identity_timeout_during_rate_recovery_keeps_full_hold(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.worker.rate_limit_level["seller"] = 1
+        self.fetch.side_effect = home.HomeReadTimeout("identity")
+        self.worker.tick()
+        self.assertEqual(self.status()["retry_at"], self.now + 300)
+        self.assertEqual(self.status()["reconnect_wait_since"], 0)
+
     def test_timed_out_home_backs_off_across_restart_then_resets_after_success(self):
         home.controls.save_target("1")
         self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
