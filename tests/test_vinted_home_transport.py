@@ -80,6 +80,29 @@ class HomeTransportTests(unittest.TestCase):
             replacement.session.close.assert_called_once()
             self.assertIsNone(reader.client)
 
+    def test_clean_timeout_closes_client_and_next_tick_verifies_again(self):
+        first, second = self.client(), self.client()
+        first.account_role = second.account_role = "seller"
+        first.session.get.side_effect = requests.Timeout()
+        reader = transport.HomeReader()
+        self.addCleanup(reader.close)
+        url = "https://www.vinted.co.uk/"
+        with patch.object(transport.seller, "exclusive", side_effect=lambda: account_scope("seller")), patch.object(
+            transport.seller, "connected_client", side_effect=[first, second]
+        ) as connect, patch.object(reader, "current_session", return_value=True), patch.object(
+            transport, "yield_to_purchase"
+        ), patch.object(transport.time, "time", return_value=1795212002):
+            with self.assertRaises(transport.HomeReadTimeout):
+                reader.fetch("seller", url)
+            first.session.close.assert_called_once()
+            self.assertIsNone(reader.client)
+            first.persist_session.assert_not_called()
+            second.session.get.assert_not_called()
+            self.assertIn("Home", reader.fetch("seller", url)[0])
+            self.assertEqual(connect.call_count, 2)
+            connect.assert_called_with(solve_challenges=False, allow_refresh=False)
+            second.session.get.assert_called_once()
+
     def test_foreign_urls_and_unverified_sessions_cannot_read(self):
         for url in (
             "https://example.com/",
@@ -124,12 +147,35 @@ class HomeTransportTests(unittest.TestCase):
             client.session.get.side_effect = requests.ConnectTimeout()
             with self.assertRaises(BuyerError) as caught:
                 self.read(client, url)
+            self.assertIsInstance(caught.exception, transport.HomeReadTimeout)
             self.assertEqual((caught.exception.reason, caught.exception.stage), ("network", expected))
             client.session.get.assert_called_once()
         client = self.client(status=503)
         with self.assertRaises(BuyerError) as caught:
             self.read(client, item_url)
         self.assertEqual((caught.exception.status, caught.exception.stage), (503, "listing_page"))
+
+    def test_timeout_with_headers_or_incomplete_stream_is_not_a_clean_timeout(self):
+        for status in (200, 429, 503):
+            with self.subTest(status=status):
+                client = self.client(status=status)
+                response = client.session.get.return_value
+                if status != 200:
+                    response.headers["Retry-After"] = "180"
+                client.session.get.side_effect = requests.Timeout(response=response)
+                with self.assertRaises(BuyerError) as caught:
+                    self.read(client)
+                self.assertNotIsInstance(caught.exception, transport.HomeReadTimeout)
+                if status != 200:
+                    self.assertEqual((caught.exception.status, caught.exception.retry_after), (status, 180))
+                client.persist_session.assert_not_called()
+        client = self.client()
+        client.session.get.return_value.iter_content = Mock(side_effect=requests.Timeout())
+        with self.assertRaises(BuyerError) as caught:
+            self.read(client)
+        self.assertNotIsInstance(caught.exception, transport.HomeReadTimeout)
+        self.assertEqual(caught.exception.reason, "network")
+        client.persist_session.assert_not_called()
 
     def test_provider_wait_survives_unreadable_error_bodies(self):
         item_url = "https://www.vinted.co.uk/items/500-top"

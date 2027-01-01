@@ -29,7 +29,7 @@ import vinted_home_activity as activity
 import vinted_home_comparison as comparison
 from vinted_home_matching import match_candidate, womens_clothing
 from vinted_home_sizes import over_limit
-from vinted_home_transport import HomeReader, read_html
+from vinted_home_transport import HomeReader, HomeReadTimeout, read_html
 from vinted_home_handoff import HomeHandoff
 
 logger = get_logger(__name__)
@@ -51,6 +51,7 @@ MAX_RATE_LIMIT_LEVEL = 4
 WORKER_STALL_SECONDS = 180
 MAX_AGE = 180
 STORAGE_RETRY_SECONDS = 1
+TIMEOUT_RETRY_SECONDS = 5
 ROLES = ("seller",)
 COUNTERS = (
     "candidates",
@@ -441,8 +442,20 @@ class Monitor:
             return self.scheduled_seconds
         return min(INTERVAL, DETAIL_SPACING_SECONDS * 2 ** self.rate_limit_level[role])
 
-    def next_read_delay(self, role, stage):
-        delay = min(300, max(INTERVAL, self.read_delays[role][stage] * 2))
+    def read_retry_minimum(self, role, exc):
+        # Only a timeout before headers qualifies. Partial bodies, provider
+        # responses and active rate recovery keep their normal waits.
+        if (self.target and isinstance(exc, HomeReadTimeout)
+                and exc.status is None and exc.retry_after == 0
+                and not self.rate_limit_level[role]):
+            # The scheduler may use fractional steps during recovery. Saved
+            # read delays are integer seconds, including across a restart.
+            return max(TIMEOUT_RETRY_SECONDS, math.ceil(self.scheduled_seconds))
+        return INTERVAL
+
+    def next_read_delay(self, role, stage, exc=None):
+        minimum = self.read_retry_minimum(role, exc)
+        delay = min(300, max(minimum, self.read_delays[role][stage] * 2))
         self.read_delays[role][stage] = delay
         return delay
 
@@ -729,12 +742,22 @@ class Monitor:
                             self.fast_checks = 0
                             self.next_detail_at[role] = self.retry_at[role] + min(15, self.detail_spacing(role))
                     elif temporary_read:
-                        self.retry_at[role] = self.clock() + max(self.next_read_delay(role, stage), delay)
+                        self.retry_at[role] = self.clock() + max(self.next_read_delay(role, stage, exc), delay)
                     else:
                         failure_at = self.clock()
                         self.retry_at[role] = failure_at + max(300, delay)
                         if code == "credentials" and exc.status == 401 and delay == 0:
                             self.reconnect_wait_since[role] = failure_at
+                        elif (self.target and code == "network" and exc.stage == "identity"
+                              and exc.status is None and exc.retry_after == 0
+                              and not self.rate_limit_level[role] and self.empty_home_at[role] is None):
+                            # Keep the account hold unless another worker verifies
+                            # this role after the outage. Home still verifies
+                            # its own new client before it can read a page.
+                            self.reconnect_wait_since[role] = failure_at
+                            self.next_reconnect_check[role] = failure_at + max(
+                                TIMEOUT_RETRY_SECONDS, self.scheduled_seconds
+                            )
                     self.finish_empty_home_window(role)
                     self.next_home[role] = self.retry_at[role]
                 else:
@@ -1049,7 +1072,7 @@ class Monitor:
                 if not self.target:
                     self.pending[role].clear()
                 previous_delay = self.detail_retry_at[role] - self.last_detail_failure[role]
-                delay = min(300, max(INTERVAL, previous_delay * 2))
+                delay = min(300, max(self.read_retry_minimum(role, exc), previous_delay * 2))
                 self.last_detail_failure[role] = self.clock()
                 self.detail_retry_at[role] = self.last_detail_failure[role] + delay
                 self.status(role, "listing_deferred", "listing", exc.status)

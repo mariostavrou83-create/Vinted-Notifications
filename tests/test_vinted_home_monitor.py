@@ -1063,6 +1063,85 @@ class HomeMonitorTests(DatabaseFixture, unittest.TestCase):
         self.worker.tick()
         self.assertEqual(self.status()["retry_at"], 1300)
 
+    def test_timed_out_home_backs_off_across_restart_then_resets_after_success(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.fetch.side_effect = home.HomeReadTimeout("request")
+        for i, delay in enumerate((5, 10, 20, 40, 80, 160, 300, 300), 1):
+            self.worker.tick()
+            self.assertEqual(self.status()["retry_at"], self.now + delay)
+            if i == 3:
+                self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+            self.now += delay - 1
+            self.worker.tick()
+            self.assertEqual(self.fetch.call_count, i)
+            self.now += 1
+        self.fetch.side_effect = None
+        self.fetch.return_value = ("page", self.now)
+        self.worker.tick()
+        self.assertEqual(self.status()["read_delays"]["home"], 0)
+        self.assertEqual(self.status()["code"], "checked")
+
+    def test_timeout_on_one_listing_leaves_home_active_and_keeps_age_deadline(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.worker.tick()
+        deadline = self.worker.pending["seller"][0]["_home_verify_until"]
+        self.now += 1
+        self.fetch.side_effect = home.HomeReadTimeout("listing_page")
+        self.worker.tick()
+        self.assertEqual(self.status()["detail_retry_at"], self.now + 5)
+        self.assertEqual(self.status()["retry_at"], 0)
+        self.now += 1
+        self.fetch.side_effect = None
+        self.fetch.return_value = ("page", self.now)
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_args.args[1], home.buyer.BASE + "/")
+        self.assertEqual(self.worker.pending["seller"][0]["_home_verify_until"], deadline)
+        self.now += 4
+        self.worker.tick()
+        self.assertEqual(self.status()["detail_retry_at"], 0)
+        self.assertEqual([row["item_id"] for row in self.rows()], ["500"])
+
+    def test_identity_outage_waits_for_independent_same_role_verification(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.fetch.side_effect = home.buyer.BuyerError("timeout", reason="network", stage="identity")
+        self.worker.tick()
+        self.assertEqual(self.status()["retry_at"], self.now + 300)
+        self.save_verified_home_session("seller", self.now)
+        self.save_verified_home_session("buyer", self.now + 2)
+        self.now += 5
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 1)
+        self.save_verified_home_session("seller", self.now + 1)
+        self.now += 2
+        self.fetch.side_effect = None
+        self.fetch.return_value = ("page", self.now)
+        self.worker.tick()
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(self.status()["code"], "checked")
+        self.assertEqual(self.status()["reconnect_wait_since"], 0)
+
+    def test_fast_recovery_excludes_provider_waits_and_rate_recovery(self):
+        home.controls.save_target("1")
+        self.worker = home.Monitor(clock=lambda: self.now, fetch=self.fetch)
+        self.worker.scheduled_seconds = 1
+        self.fetch.side_effect = home.buyer.BuyerError(
+            "wait", reason="network", stage="identity", retry_after=360
+        )
+        self.worker.tick()
+        self.assertEqual(self.status()["retry_at"], self.now + 360)
+        self.assertEqual(self.status()["reconnect_wait_since"], 0)
+        self.now += 360
+        self.worker.rate_limit_level["seller"] = 1
+        self.fetch.side_effect = home.HomeReadTimeout("request")
+        self.worker.tick()
+        self.assertEqual(self.status()["retry_at"], self.now + 60)
+
     def test_optional_listing_failures_cannot_silence_verified_home_cards(self):
         first = dict(self.item, id="700", home_available=True, home_created_at=1055)
         second = dict(first, id="701", home_created_at=1115)

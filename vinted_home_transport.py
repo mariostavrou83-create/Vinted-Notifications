@@ -22,6 +22,13 @@ MAX_HTML_BYTES = 4 * 1024 * 1024
 VERIFY_SECONDS = 120
 
 
+class HomeReadTimeout(buyer.BuyerError):
+    """A Home or listing GET timed out before receiving response headers."""
+
+    def __init__(self, stage):
+        super().__init__("Home discovery read timed out.", reason="network", stage=stage)
+
+
 class HomeReader:
     """Reuse a recently verified connection only for the same selected Home account."""
 
@@ -276,6 +283,8 @@ def read_html(client, url, *, persist=True):
         return html, observed_at
     except (requests.RequestException, UnicodeError) as exc:
         failed_response = response if response is not None else getattr(exc, "response", None)
+        if reading_page and failed_response is None and isinstance(exc, requests.Timeout):
+            raise HomeReadTimeout(page_stage) from None
         # Identity and session maintenance errors never acquire listing scope.
         raise _incomplete_read(failed_response, page_stage if reading_page else "request") from None
     finally:
