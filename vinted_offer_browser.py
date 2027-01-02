@@ -42,6 +42,10 @@ class WorkerUnavailable(Exception):
     """No inquiry was submitted because the private worker was not ready."""
 
 
+class ConversationTimeout(Exception):
+    """The browser timed out opening this chat. The inquiry must not be replayed."""
+
+
 class VintedRefused(Exception):
     pass
 
@@ -123,6 +127,10 @@ def call(path, payload=None, *, readiness=_UNPREPARED):
                                     timeout=(5, 100), allow_redirects=False)
         if response.status_code != 200 or len(response.content) > 65536:
             logger.info("Private inquiry worker response: http=%s", response.status_code)
+            if (path == "/inquiry" and response.status_code == 408 and len(response.content) < 1024
+                    and "Retry-After" not in response.headers
+                    and response.json() == {"error": "conversation_timeout"}):
+                raise ConversationTimeout()
             if response.status_code == 403 and len(response.content) < 1024:
                 if (path == "/inquiry" and response.json() ==
                         {"error": "vinted_refused", "stage": "inquiry_post"}):
@@ -186,6 +194,8 @@ def create(client, job, *, readiness=_UNPREPARED):
         records = returned_records(result.get("cookies"))
         if not cid:
             raise ValueError("Conversation not confirmed")
+    except ConversationTimeout:
+        raise BuyerError("The chat timed out", reason="chat_timeout", stage="conversation") from None
     except WorkerUnavailable:
         raise BuyerError("The private browser is waking up", 503, reason="network", stage="browser_start") from None
     except InquiryPostRefused:

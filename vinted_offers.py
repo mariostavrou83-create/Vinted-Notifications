@@ -19,6 +19,8 @@ from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+import requests
+
 import vinted_seller as buyer
 from search_settings import connection
 from vinted_accounts import seller_role, seller_table as account_table, seller_verified_after
@@ -53,6 +55,7 @@ MESSAGES = {
     "not_owned": "Vinted did not confirm that this item belongs to your connected account.",
     "price": "A valid GBP price could not be confirmed, or the discounted price is below £1.",
     "browser_retry": "The cloud browser timed out before opening this chat. MSJ will check it again automatically.",
+    "chat_timeout": "Skipped because this chat timed out before an offer was sent. Other offers will continue.",
     "inquiry_review": "Vinted did not confirm this chat. It is held for review so other offers can continue.",
     "incomplete_history": "Skipped because the full negotiation history was unavailable.",
     "existing_offer": "This conversation already contains an offer or negotiation.",
@@ -939,6 +942,25 @@ def _restore_offer_spacing(conn, config, now):
         logger.info("Vinted offers restored normal spacing after skipped chat")
 
 
+def _skip_chat_timeout(job, now):
+    """Close only the claimed item/buyer pair, without changing any queue controls."""
+    with closing(connection()) as conn, conn:
+        changed = conn.execute(
+            """UPDATE vinted_offer_jobs SET status='skipped',reason='chat_timeout',
+            checked_at=?,lease_until=0 WHERE id=? AND account_id=? AND item_id=? AND recipient_id=?
+            AND status='checking' AND sent_at IS NULL AND offer_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM vinted_offer_events WHERE job_id=?
+                            AND action IN ('sending','sent','uncertain','opened_on_vinted'))""",
+            (now, job["id"], job["account_id"], job["item_id"], job["recipient_id"], job["id"]),
+        ).rowcount
+        if changed:
+            event(conn, "skipped", "chat_timeout", job["id"], now)
+    if changed:
+        logger.info("Vinted offers skipped timed-out chat: queue_id=%s", job["id"])
+    else:
+        logger.warning("Vinted offers chat timeout left changed job untouched: queue_id=%s", job["id"])
+
+
 def _hold_declined_inquiry(job, config, now):
     """Quarantine the exact denied chat, even across process restarts."""
     with closing(connection()) as conn, conn:
@@ -1727,6 +1749,7 @@ class OfferWorker:
 
     def process(self, client, config, job):
         sending = False
+        reading_chat = False
         stage = "inventory"
         info = {}
         try:
@@ -1768,9 +1791,10 @@ class OfferWorker:
                         (conv_id, job["id"]),
                     )
             yield_to_purchase()
-            conv_id, transaction_id = checked_inquiry(
-                client.request("GET", f"/messaging/main/conversations/{conv_id}"), conv_id, job
-            )
+            reading_chat = True
+            conversation = client.request("GET", f"/messaging/main/conversations/{conv_id}")
+            reading_chat = False
+            conv_id, transaction_id = checked_inquiry(conversation, conv_id, job)
             if job.get("transaction_id") is not None and job["transaction_id"] != transaction_id:
                 raise OfferCheck("recipient", pause=True)
             yield_to_purchase()
@@ -1880,6 +1904,18 @@ class OfferWorker:
             if exc.pause or sending:
                 pause("uncertain" if sending else exc.reason)
         except buyer.BuyerError as exc:
+            # Only the explicit worker signal or a confirmed unanswered chat
+            # GET can skip one job. Never infer this from a generic 422, a
+            # refused request, a session check or a pending offer write.
+            if (not sending and stage == "conversation" and config["mode"] in SEND_MODES
+                    and exc.status is None and exc.retry_after == 0 and (
+                        (exc.reason == "chat_timeout" and exc.stage == "conversation")
+                        or (reading_chat and exc.reason == "network" and exc.stage == "request"
+                            and isinstance(exc.__context__, requests.Timeout)
+                            and getattr(exc.__context__, "unanswered_get", False) is True)
+                    )):
+                _skip_chat_timeout(job, self.clock())
+                return
             if (not sending and stage == "conversation" and config["mode"] == "live"
                     and exc.stage == "inquiry_post" and exc.status == 403
                     and exc.reason == "forbidden" and not exc.retry_after):

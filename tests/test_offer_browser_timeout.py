@@ -96,10 +96,9 @@ class StartupTests(unittest.TestCase):
 
     def test_conversation_timeout_is_never_classified_as_startup(self):
         self.page.goto.side_effect = [Mock(status=200), BrowserTimeout()]
-        with self.assertRaises(BrowserTimeout):
-            server.inquiry(self.job, self.report)
+        server.inquiry(self.job, self.report)
         self.page.expect_response.assert_called_once()
-        self.report.assert_not_called()
+        self.report.assert_called_once_with(408, {"error": "conversation_timeout"})
         self.browser.close.assert_called_once()
 
     def test_timeout_after_confirmed_post_started_never_retries(self):
@@ -115,7 +114,65 @@ class StartupTests(unittest.TestCase):
             return open_chat() if "/inbox/" in url else Mock(status=200)
 
         self.page.goto.side_effect = navigate
+        server.inquiry(self.job, self.report)
+        self.page.expect_response.assert_called_once()
+        self.report.assert_called_once_with(408, {"error": "conversation_timeout"})
+        self.assertEqual(self.page.goto.call_count, 2)
+
+    def test_chat_loaded_but_no_inquiry_response_reports_skip_without_payload(self):
+        self.page.expect_response.return_value.__exit__.side_effect = BrowserTimeout("private detail")
+        server.inquiry(self.job, self.report)
+        self.report.assert_called_once_with(408, {"error": "conversation_timeout"})
+        self.assertEqual(self.page.goto.call_count, 2)
+        self.assertNotIn("private detail", str(self.output.call_args_list))
+
+    def test_conversation_timeout_with_provider_wait_or_refusal_keeps_hold(self):
+        for status, headers in (
+            (429, {}), (403, {}), (401, {}), (200, {"retry-after": "100"}),
+            (200, {"cf-mitigated": "challenge"}), (503, {}),
+        ):
+            with self.subTest(status=status, headers=headers):
+                self.page.reset_mock()
+
+                def navigate(url, **kwargs):
+                    if "/inbox/" not in url:
+                        return Mock(status=200)
+                    response = Mock(status=status, headers=headers, url=url)
+                    response.request.is_navigation_request.return_value = True
+                    for registration in self.page.on.call_args_list:
+                        if registration.args[0] == "response":
+                            registration.args[1](response)
+                    raise BrowserTimeout()
+
+                self.page.goto.side_effect = navigate
+                with self.assertRaises(BrowserTimeout):
+                    server.inquiry(self.job, self.report)
+                self.report.assert_not_called()
+
+    def test_chat_timeout_after_session_write_is_ambiguous(self):
+        def navigate(url, **kwargs):
+            if "/inbox/" not in url:
+                return Mock(status=200)
+            route = Mock(request=Mock(method="POST", post_data=None,
+                                      url="https://www.vinted.co.uk/web/api/auth/refresh"))
+            self.context.route.call_args.args[1](route)
+            route.continue_.assert_called_once()
+            raise BrowserTimeout()
+
+        self.page.goto.side_effect = navigate
         with self.assertRaises(BrowserTimeout):
             server.inquiry(self.job, self.report)
-        self.page.expect_response.assert_called_once()
+        self.report.assert_not_called()
+
+    def test_slow_read_after_terminal_response_is_not_a_missing_chat(self):
+        def navigate(url, **kwargs):
+            if "/inbox/" in url:
+                listener = self.page.expect_response.call_args.args[0]
+                listener(Mock(url=server.INQUIRY_URL, status=403, request=Mock(method="POST")))
+                raise BrowserTimeout()
+            return Mock(status=200)
+
+        self.page.goto.side_effect = navigate
+        with self.assertRaises(BrowserTimeout):
+            server.inquiry(self.job, self.report)
         self.report.assert_not_called()
