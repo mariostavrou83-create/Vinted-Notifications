@@ -304,9 +304,38 @@ def inquiry_context(browser, data, cookies, proxy, report, *, prepared=False):
             raise VintedRefused()
         if startup_errors:
             raise ValueError("startup_response")
-        # From here on even a navigation timeout may follow an actual POST.
-        with measured("inquiry_response"):
-            cid = action.open(page)
+        # A chat can time out after the inquiry POST. Tell the offer queue to
+        # skip this pair permanently, never to re-open it as a startup retry.
+        # Session changes, provider waits and refusals retain the existing hold.
+        protected = False
+
+        def observe_chat(response):
+            nonlocal protected
+            try:
+                if (response.status in (401, 403, 429)
+                        or any(key in response.headers for key in (
+                            "retry-after", "www-authenticate", "cf-mitigated", "x-datadome"
+                        ))
+                        or (response.status >= 400 and (
+                            response.request.is_navigation_request()
+                            or response.request.method == "POST"
+                            or response.url == INQUIRY_URL
+                        ))):
+                    protected = True
+            except Exception:
+                protected = True
+
+        page.on("response", observe_chat)
+        try:
+            with measured("inquiry_response"):
+                cid = action.open(page)
+        except PlaywrightTimeout:
+            if (protected or action.refresh_started or not action.started
+                    or action.stopped or startup_errors):
+                raise
+            action.stopped = True
+            report(408, {"error": "conversation_timeout"})
+            return
         returned = [c for c in context.cookies() if c["name"] in COOKIE_NAMES]
         report(200, {"conversation_id": cid, "cookies": returned})
     except InquiryPostRefused:
