@@ -277,6 +277,9 @@ def add_item_to_db(
             from search_match_audit import record
 
             record(conn, id, query_id, alert.get("match_audit"), canonical=True)
+            from alert_taste import gate
+
+            gate(conn, id)
         conn.commit()
         return True
     except (sqlite3.Error, OSError):

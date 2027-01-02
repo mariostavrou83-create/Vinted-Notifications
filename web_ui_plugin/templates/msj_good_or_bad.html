@@ -1,0 +1,46 @@
+{% extends 'msj_base.html' %}
+{% block content %}
+<div class="page-heading">
+  <div>
+    <h1>Good or bad?</h1>
+    <p class="muted">Claude's pick on alerts from the last 2 days. Tap Yes if you'd buy it or No if you wouldn't, then save. Future alerts learn from your answers.</p>
+  </div>
+</div>
+<nav class="shortlist-filters" aria-label="Claude's picks">
+  <a href="{{url_for('good_or_bad')}}" {% if view=='buy' %}aria-current="page"{% endif %}>Claude would buy <span>{{counts.buy}}</span></a>
+  <a href="{{url_for('good_or_bad', view='skip')}}" {% if view=='skip' %}aria-current="page"{% endif %}>Claude would skip <span>{{counts.skip}}</span></a>
+</nav>
+{% if not ready %}<div class="notice error">The resale prices aren't set yet, so these picks are only a guess.</div>{% endif %}
+<p class="shortlist-meta">{% if filtering %}Skipped items are not sent to Telegram.{% else %}Filtering is off, so every alert still goes to Telegram.{% endif %}
+{% if told.answers %} You've answered {{told.answers}}, and agreed with Claude on {{told.agreed}}.{% endif %}
+{% if good %} You like: {{good|join(', ')}}.{% endif %}{% if bad %} You skip: {{bad|join(', ')}}.{% endif %}</p>
+{% if cards %}
+<form method="post" action="{{url_for('good_or_bad_answers')}}">
+  <input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="view" value="{{view}}">
+  <div class="finds-grid shortlist-grid">
+    {% for card in cards %}
+    <article class="search-card find-card shortlist-card">
+      {% if card.photo %}<a class="find-photo" {% if card.url %}href="{{card.url}}"{% endif %} target="_blank" rel="noopener noreferrer" aria-label="Open {{card.title}} on Vinted"><img src="{{card.photo}}" alt="" loading="lazy"></a>{% endif %}
+      <div class="card-body">
+        <div class="shortlist-meta">{{card.search_name if card.query_id else 'Vinted Home'}}</div>
+        <h2>{% if card.url %}<a href="{{card.url}}" target="_blank" rel="noopener noreferrer">{{card.title}}</a>{% else %}{{card.title}}{% endif %}</h2>
+        {% if card.brand or card.size %}<p class="shortlist-meta">{{card.brand}}{% if card.brand and card.size %} · {% endif %}{{card.size}}</p>{% endif %}
+        <p class="shortlist-reason"><strong>{{'Buy' if card.good else 'Skip'}}.</strong> {{card.reason}}</p>
+        <dl class="shortlist-prices">
+          <div><dt>Est. all-in</dt><dd>£{{money(card.total)}}</dd></div>
+          {% if card.profit is not none %}<div><dt>Est. profit</dt><dd>{{'-' if card.profit < 0}}£{{money(card.profit|abs)}}</dd></div>{% endif %}
+        </dl>
+        <fieldset class="taste-answer"><legend>Would you buy it?</legend>
+          <label><input type="radio" name="item-{{card.item_id}}" value="yes"><span>Yes</span></label>
+          <label><input type="radio" name="item-{{card.item_id}}" value="no"><span>No</span></label>
+        </fieldset>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  <div class="taste-save"><button class="primary">Save my answers</button></div>
+</form>
+{% else %}
+<div class="empty"><h2>Nothing left to answer here</h2></div>
+{% endif %}
+{% endblock %}

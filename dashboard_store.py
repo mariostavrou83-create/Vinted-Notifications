@@ -698,6 +698,10 @@ def set_find_status(item_id, status):
             "UPDATE alert_outbox SET user_status=? WHERE item_id=?", (status, item_id)
         ).rowcount:
             raise ValueError("Find not found.")
+        if status in ("interested", "bought", "pass"):
+            from alert_taste import answer
+
+            answer(conn, item_id, status != "pass")
 
 
 def safe_photo_url(value):

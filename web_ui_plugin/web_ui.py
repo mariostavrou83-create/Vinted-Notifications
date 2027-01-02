@@ -1526,6 +1526,39 @@ def create_app(test_config=None):
             collection="november-picks" if historical else None,
         )
 
+    @app.get("/good-or-bad")
+    def good_or_bad():
+        import alert_taste
+        from alert_images import safe_listing_photo
+        from vinted_home_feed import item_url
+
+        view = "skip" if request.args.get("view") == "skip" else "buy"
+        with closing(search_settings.connection()) as conn, conn:
+            cards, counts, told = alert_taste.page(conn, view)
+            good, bad = alert_taste.lessons(conn)
+        for card in cards:
+            card["url"] = item_url(card["url"], card["item_id"])
+            card["photo"] = safe_listing_photo(card["photo_url"])
+        return render_template(
+            "msj_good_or_bad.html", cards=cards, counts=counts, told=told, view=view,
+            good=good, bad=bad, filtering=alert_taste.enabled(), ready=bool(alert_taste.guide()),
+        )
+
+    @app.post("/good-or-bad")
+    def good_or_bad_answers():
+        import alert_taste
+
+        saved = 0
+        with closing(search_settings.connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for name, value in list(request.form.items())[:100]:
+                if name.startswith("item-") and value in ("yes", "no"):
+                    saved += alert_taste.answer(conn, name[5:], value == "yes")
+        flash(f"Saved {saved} answer{'s' if saved != 1 else ''}. New alerts use them straight away."
+              if saved else "Tap Yes or No on an item first.", "success" if saved else "error")
+        view = "skip" if request.form.get("view") == "skip" else "buy"
+        return redirect(url_for("good_or_bad", view=view))
+
     @app.get("/finds/updates")
     def find_updates():
         filters = find_filters(request.args)
